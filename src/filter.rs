@@ -165,6 +165,7 @@ fn single_row_is_placeholder(bytes: &[u8]) -> Result<bool> {
 pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
     let (mut archive, mut index) = RewriteInput::open(input)?;
     crate::reject_legacy_tof_delta(input, index.pointer("/metadata/ims_calibration"))?;
+    normalize_archive_contacts(&mut index)?;
     validate_grid_json(&index)?;
     let mut grid_migrated = migrate_grid_json(&mut index);
     let allow_legacy_scale = historical_scale_writer(&index);
@@ -439,6 +440,59 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
     }
     w.finish_preserving_index(index).with_context(|| format!("finalizing {}", output.display()))?;
     tmp_guard.finish(output)?;
+    Ok(())
+}
+
+/// Move the two contact CV terms into their Draft 6 fields. Ambiguous legacy
+/// metadata stays in its original archive if the singular string cannot express it.
+fn normalize_archive_contacts(index: &mut serde_json::Value) -> Result<()> {
+    use serde_json::Value;
+    let Some(contacts) = index.pointer_mut("/metadata/file_description/contacts").and_then(Value::as_array_mut) else {
+        return Ok(());
+    };
+    for (i, contact) in contacts.iter_mut().enumerate() {
+        let Some(contact) = contact.as_object_mut() else { continue };
+        for (field, accession, names) in [
+            ("contact_name", "MS:1000586", &["contact name"][..]),
+            ("contact_affiliation", "MS:1000590", &["contact affiliation", "contact organization"][..]),
+        ] {
+            let mut dedicated = match contact.get(field) {
+                None | Some(Value::Null) => None,
+                Some(Value::String(text)) => Some(text.clone()),
+                Some(_) => bail!("file_description.contacts[{i}].{field} must be a string"),
+            };
+            let parameters = contact.entry("parameters").or_insert_with(|| Value::Array(Vec::new()));
+            let Some(parameters) = parameters.as_array_mut() else {
+                bail!("file_description.contacts[{i}].parameters must be an array");
+            };
+            let is_special = |param: &Value| param.get("accession").and_then(Value::as_str) == Some(accession);
+            for param in parameters.iter().filter(|param| is_special(param)) {
+                let Some(value) = param.get("value").and_then(Value::as_str) else {
+                    bail!("file_description.contacts[{i}] {accession} cannot be represented as {field}: expected a string value");
+                };
+                let attributes = param.as_object().expect("an accession is an object property");
+                if param.get("unit").is_some_and(|unit| !unit.is_null())
+                    || param.get("name").is_some_and(|name| !name.is_null() && !name.as_str().is_some_and(|name| names.contains(&name)))
+                    || attributes.keys().any(|key| !matches!(key.as_str(), "name" | "accession" | "unit" | "value"))
+                {
+                    bail!("file_description.contacts[{i}] {accession} cannot be represented as {field}: nonstandard name, unit or extension");
+                }
+                if let Some(existing) = &dedicated {
+                    if existing != value {
+                        bail!("file_description.contacts[{i}] has conflicting values for {field} ({accession})");
+                    }
+                } else {
+                    dedicated = Some(value.to_owned());
+                }
+            }
+            parameters.retain(|param| !is_special(param));
+            if let Some(value) = dedicated {
+                contact.insert(field.into(), Value::String(value));
+            } else {
+                contact.remove(field);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -3285,6 +3339,61 @@ mod tests {
         assert_eq!(accessions, [Some("MS:1001581"), Some("MS:1001580")]);
         let units: Vec<_> = values.column_by_name("unit").unwrap().as_string::<i32>().iter().collect();
         assert_eq!(units, [Some("UO:0000218"), None]);
+    }
+
+    #[test]
+    fn contact_rewrite_promotes_special_terms_and_refuses_conflicts_before_publication() {
+        use serde_json::json;
+
+        let tmp = std::env::temp_dir().join(format!("mzpc-contact-rewrite-{}", std::process::id()));
+        let source = tmp.join("unpacked.mzpeak");
+        let destination = tmp.join("rewritten.mzpeak");
+        std::fs::create_dir_all(&source).unwrap();
+
+        let name = json!({"accession":"MS:1000586", "name":"contact name", "value":"Ä. Researcher", "unit":null});
+        let organization = json!({"accession":"MS:1000590", "name":"contact organization", "value":"A & B"});
+        let other = json!({"accession":null, "name":"role", "value":"PI", "application_extension":["as", "stated"]});
+        let input = json!({
+            "files": [],
+            "metadata": {"file_description": {
+                "contents": [], "source_files": [],
+                "contacts": [
+                    {"contact_affiliation":null, "parameters":[name, other, name, organization], "untouched":true},
+                    {"contact_name":"Other", "contact_affiliation":"A & B", "parameters":[organization]},
+                    {"contact_name":null, "parameters":[]}
+                ]
+            }}
+        });
+        let manifest = source.join("mzpeak_index.json");
+        std::fs::write(&manifest, input.to_string()).unwrap();
+        run(&source, &destination, &FilterOpts::default()).unwrap();
+        let (_, rewritten) = RewriteInput::open(&destination).unwrap();
+        assert_eq!(rewritten["metadata"]["file_description"]["contacts"], json!([
+            {"contact_name":"Ä. Researcher", "contact_affiliation":"A & B", "parameters":[other], "untouched":true},
+            {"contact_name":"Other", "contact_affiliation":"A & B", "parameters":[]},
+            {"parameters":[]}
+        ]));
+        let published = std::fs::read(&destination).unwrap();
+
+        for (field, member, replacement, diagnostic) in [
+            ("contact_affiliation", "value", json!("Another institute"), "conflicting values for contact_affiliation"),
+            ("contact_name", "unit", json!("UO:0000010"), "nonstandard name, unit or extension"),
+            ("contact_name", "value", json!(17), "expected a string value"),
+            ("contact_name", "extra", json!({"original":true}), "nonstandard name, unit or extension"),
+        ] {
+            let mut malformed = input.clone();
+            let entry = if field == "contact_affiliation" {
+                &mut malformed["metadata"]["file_description"]["contacts"][1]["parameters"][0]
+            } else {
+                &mut malformed["metadata"]["file_description"]["contacts"][0]["parameters"][0]
+            };
+            entry[member] = replacement;
+            std::fs::write(&manifest, malformed.to_string()).unwrap();
+            let err = run(&source, &destination, &FilterOpts::default()).unwrap_err();
+            assert!(err.to_string().contains(diagnostic), "{err:#}");
+            assert_eq!(std::fs::read(&destination).unwrap(), published);
+        }
+        std::fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]
