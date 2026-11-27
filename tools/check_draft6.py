@@ -45,9 +45,11 @@ Checked
             (peaks) — point layout, and chunk layout via an untransformed
             chunk_secondary list column.
 
-Not checked (needs a CV-aware validator or decoding): CV ancestry of
-data_type/array_type/unit, CV-mapping rules (semantic_rules.json,
-table_rules.json), chunk value decoding (delta/numpress/grid) and parallel
+Optional --obo checks ancestry of array-index data_type, array_type and unit
+terms using local ontology snapshots. Without --obo, no ontology is loaded.
+
+Not checked: CV-mapping rules (semantic_rules.json, table_rules.json),
+chunk value decoding (delta/numpress/grid) and parallel
 lengths inside chunks, auxiliary arrays, provenance signatures, encryption,
 imaging pixel rules beyond the IMS declaration, CURIEs inside Parquet values.
 
@@ -82,6 +84,81 @@ CURIE = re.compile(r"^([A-Za-z][A-Za-z0-9_.-]*):\S+$")
 CURIE_KEYS = {"accession", "unit", "data_type", "array_type", "transform"}
 BATCH = 1 << 16
 MAX_MSGS = 20  # per error code; the count is always complete
+
+
+SIGNAL_TERM_ROOTS = {
+    "data_type": "MS:1000518",   # binary data type
+    "array_type": "MS:1000513",  # binary data array
+    "unit": "UO:0000000",       # includes PSI-MS unit terms linked to the UO root
+}
+
+
+class SignalOntology:
+    """The is_a graph of the supplied OBO term stanzas."""
+
+    def __init__(self, paths):
+        self.parents = defaultdict(set)
+        self.aliases = {}
+        self.obsolete = set()
+        self.prefixes = set()
+        self.ancestors = {}
+        for path in paths:
+            inside_term = False
+            tags = defaultdict(list)
+            with Path(path).open(encoding="utf-8-sig") as source:
+                for line in source:
+                    line = line.strip()
+                    if line.startswith("[") and line.endswith("]"):
+                        self._record(tags)
+                        tags.clear()
+                        inside_term = line == "[Term]"
+                    elif inside_term:
+                        tag, _, value = line.partition(":")
+                        if tag in {"id", "alt_id", "is_a", "is_obsolete"} and value.strip():
+                            # CURIEs and booleans are one token; comments and qualifiers may follow.
+                            token = value.strip().split(maxsplit=1)[0]
+                            tags[tag].append(token)
+            self._record(tags)
+
+    def _record(self, tags):
+        if not tags.get("id"):
+            return
+        term = tags["id"][0]
+        self.parents[term].update(tags["is_a"])
+        self.prefixes.add(term.split(":", 1)[0])
+        self.aliases.update((alias, term) for alias in tags["alt_id"])
+        if "true" in tags["is_obsolete"]:
+            self.obsolete.add(term)
+
+    def is_descendant(self, term, root):
+        if term not in self.ancestors:
+            seen = set()
+            pending = list(self.parents[term])
+            while pending:
+                parent = pending.pop()
+                parent = self.aliases.get(parent, parent)
+                if parent not in seen:
+                    seen.add(parent)
+                    pending.extend(self.parents.get(parent, ()))
+            self.ancestors[term] = seen
+        return root in self.ancestors[term]
+
+    def check_entry(self, entry, member, rep):
+        for field, root in SIGNAL_TERM_ROOTS.items():
+            value = entry.get(field)
+            if not value:
+                continue
+            term = self.aliases.get(value, value)
+            prefix = term.split(":", 1)[0]
+            detail = f"{entry['path']} {field}={value}"
+            if prefix not in self.prefixes:
+                rep.error("cv_ontology_missing", member, f"{detail}: no ontology supplied for {prefix}")
+            elif term not in self.parents:
+                rep.error("cv_term_unknown", member, f"{detail}: absent from supplied ontology")
+            elif term in self.obsolete:
+                rep.error("cv_term_obsolete", member, f"{detail}: obsolete term ({term})")
+            elif not ((field == "unit" and term == root) or self.is_descendant(term, root)):
+                rep.error("cv_term_ancestry", member, f"{detail}: expected a descendant of {root}")
 
 
 class Report:
@@ -304,7 +381,7 @@ def sha512(buf):
 
 # ---------------------------------------------------------------- checks
 
-def check_archive(path, spec):
+def check_archive(path, spec, ontology=None):
     rep = Report(path)
     try:
         arc = DirArchive(path, rep) if os.path.isdir(path) else ZipArchive(path, rep)
@@ -312,7 +389,7 @@ def check_archive(path, spec):
         rep.error("archive_unreadable", None, str(e))
         return rep.as_dict()
     try:
-        _check(arc, spec, rep)
+        _check(arc, spec, rep, ontology)
     except Exception as e:  # noqa: BLE001 - a gate must report, not crash, on hostile input
         rep.error("checker_exception", None, f"{type(e).__name__}: {e}")
     finally:
@@ -320,7 +397,7 @@ def check_archive(path, spec):
     return rep.as_dict()
 
 
-def _check(arc, spec, rep):
+def _check(arc, spec, rep, ontology):
     names = set(arc.names())
     if "mzpeak_index.json" not in names:
         rep.error("index_missing", None, "mzpeak_index.json not at archive root (conformance.md)")
@@ -372,7 +449,7 @@ def _check(arc, spec, rep):
     ranges = {}
     order = sorted((f for f in files if f["name"] in names and f.get("data_kind") in PARQUET_KINDS),
                    key=lambda f: f.get("data_kind") != "metadata")
-    ctx = {"spec": spec, "ranges": ranges, "spaces": spaces, "counts": {}}
+    ctx = {"spec": spec, "ranges": ranges, "spaces": spaces, "counts": {}, "ontology": ontology}
     for f in order:
         pf = open_parquet(arc, f, rep)
         if pf is None:
@@ -624,6 +701,8 @@ def check_signal(pf, f, ctx, prefixes, rep):
     paths = _leaf_paths(schema)
     shape_bad = False
     for e in entries:
+        if ctx["ontology"] is not None:
+            ctx["ontology"].check_entry(e, name, rep)
         if not e["path"].startswith(prefix + "."):
             rep.error("array_path_prefix", name, f"{e['path']} not under {prefix}")
             shape_bad = True
@@ -830,14 +909,22 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--spec", required=True, help="pinned mzPeak specification checkout")
     ap.add_argument("--json", help="write the machine-readable report here")
+    ap.add_argument("--obo", action="append", default=[], metavar="PATH",
+                    help="local ontology snapshot for signal CURIE validation (repeatable)")
     ap.add_argument("archives", nargs="+", metavar="ARCHIVE")
     a = ap.parse_args(argv)
     spec = Spec(a.spec)
+    try:
+        ontology = SignalOntology(a.obo) if a.obo else None
+    except (OSError, UnicodeError) as e:
+        ap.error(f"cannot load ontology: {e}")
     out = {"spec": str(Path(a.spec).resolve()), "spec_refs_checked": spec.n_refs,
            "spec_ref_errors": spec.ref_errors, "archives": []}
+    if a.obo:
+        out["obo"] = [str(Path(path).resolve()) for path in a.obo]
     # a spec whose $refs don't resolve can't validate anything: report and stop
     for p in ([] if spec.ref_errors else a.archives):
-        out["archives"].append(check_archive(p, spec))
+        out["archives"].append(check_archive(p, spec, ontology))
     out["ok"] = not spec.ref_errors and all(r["ok"] for r in out["archives"])
     for r in out["archives"]:
         print(f"{'PASS' if r['ok'] else 'FAIL'} {r['archive']}  errors={r['n_errors']} warnings={r['n_warnings']}")

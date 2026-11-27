@@ -16,9 +16,7 @@ A unified converter from mass-spectrometry formats to the **mzPeak** format
 reference `mzpeak_prototyping` writer (vendored under `vendor/`).
 
 
-The 0.19.0 release candidate targets mzPeak 0.9 Draft 6. The conformance plan
-records the specification revision, known draft conflicts and validation procedures.
-[Draft 6 conformance](docs/DRAFT6-CONFORMANCE.md)
+The 0.19.0 release candidate targets mzPeak 0.9 Draft 6. The review records the fixes, corpus results, interoperability findings and limits of the compliance claim. [Release review](docs/DRAFT6-RESULTS.md) · [Conformance plan](docs/DRAFT6-CONFORMANCE.md)
 
 ## The mzPeak format
 

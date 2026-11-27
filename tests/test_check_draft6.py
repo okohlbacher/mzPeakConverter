@@ -252,6 +252,102 @@ class CheckDraft6(unittest.TestCase):
         build(p, point_members(), index=idx)
         self.assertFails(check_draft6.check_archive(p, self.spec), "cv_undeclared")
 
+    def test_signal_ontology_mutations(self):
+        ms = self.tmp / "psi-ms.obo"
+        uo = self.tmp / "uo.obo"
+        ms.write_text("""format-version: 1.2
+
+[Term]
+id: MS:1000513
+
+[Term]
+id: MS:1000514
+is_a: MS:1000513 ! binary data array
+
+[Term]
+id: MS:1000515
+is_a: MS:1000513
+
+[Term]
+id: MS:1003870
+is_a: MS:1000513
+
+[Term]
+id: MS:1000518
+
+[Term]
+id: MS:1000521
+is_a: MS:1000518
+
+[Term]
+id: MS:1000522
+is_a: MS:1000518
+
+[Term]
+id: MS:1000523
+alt_id: MS:1900523
+is_a: MS:1000518 {source="fixture"} ! binary data type
+
+[Term]
+id: MS:1000040
+is_a: UO:0000000
+
+[Term]
+id: MS:1000043
+is_a: UO:0000000
+
+[Term]
+id: MS:1000131
+is_a: MS:1000043
+
+[Term]
+id: MS:1900521
+is_a: MS:1000518
+is_obsolete: true ! obsolete test term
+
+[Typedef]
+id: MS:1900998
+""", encoding="utf-8")
+        uo.write_text("""[Term]
+id: UO:0000000
+
+[Term]
+id: UO:0000031
+is_a: UO:0000000
+""", encoding="utf-8")
+        p = self.tmp / "ontology.mzpeak"
+        ontology = check_draft6.SignalOntology([ms, uo])
+        for field, term, expected in [
+            ("data_type", "MS:1900523", None),  # an alias of the 64-bit dtype
+            ("unit", "UO:0000031", None),
+            ("data_type", "MS:1000514", "cv_term_ancestry"),
+            ("array_type", "MS:1000523", "cv_term_ancestry"),
+            ("unit", "MS:1000514", "cv_term_ancestry"),
+            ("data_type", "MS:1900521", "cv_term_obsolete"),
+            ("data_type", "MS:1900998", "cv_term_unknown"),  # a Typedef, not a Term
+        ]:
+            with self.subTest(field=field, term=term):
+                ai = {"prefix": "point", "entries": [dict(e) for e in POINT_AI["entries"]]}
+                ai["entries"][1][field] = term
+                build(p, point_members(ai=ai))
+                self.assertTrue(check_draft6.check_archive(p, self.spec)["ok"])
+                result = check_draft6.check_archive(p, self.spec, ontology)
+                if expected:
+                    self.assertFails(result, expected)
+                else:
+                    self.assertTrue(result["ok"], result["errors"])
+
+        ai = {"prefix": "point", "entries": [dict(e) for e in POINT_AI["entries"]]}
+        ai["entries"][1]["unit"] = "UO:0000031"
+        build(p, point_members(ai=ai))
+        self.assertFails(check_draft6.check_archive(p, self.spec, check_draft6.SignalOntology([ms])),
+                         "cv_ontology_missing")
+        completed = subprocess.run(
+            [sys.executable, str(TOOL), "--spec", str(SPEC), "--obo", str(ms), "--obo", str(uo), str(p)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+
     def test_missing_page_index(self):
         self.assertFails(self.run_on(point_members(page_index=False)), "no_column_index")
 

@@ -287,6 +287,9 @@ fn force() -> bool {
 /// header's `<contact>` into the archive and the exports ([`mzml_contact`]). Default off: dropped.
 static KEEP_CONTACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
+/// Whether any mzML output route may add derived TIC and BPC traces.
+static SYNTHESIZE_MZML_CHROMATOGRAMS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
 fn keep_contact() -> bool {
     *KEEP_CONTACT.get().unwrap_or(&false)
 }
@@ -1492,6 +1495,7 @@ fn run(cli: &Cli, cfg: &Settings) -> Result<i32> {
     let _ = LOSSLESS.set(cfg.lossless);
     let _ = FORCE.set(cfg.force);
     let _ = KEEP_CONTACT.set(cfg.keep_contact);
+    let _ = SYNTHESIZE_MZML_CHROMATOGRAMS.set(cfg.chromatograms);
     let verbose = cfg.verbose > 0;
 
     // Inspection report: always when there is no output (the whole job is "inspect"), and also as a
@@ -1963,7 +1967,7 @@ fn inert_flags_for(lane: Lane) -> &'static [&'static str] {
         Lane::FilterToMzml => &[
             "--layout", "--no-numpress", "--keep-zero-runs", "--keep-contact", "--no-mz-lattice", "--chunk-size", "--zstd-level",
             "--no-ims-compact", "--representation", "--ims-chunked", "--no-ims-chunked", "--bruker-sdk",
-            "--no-tims-recalibration", "--no-chromatograms", "--tof-grid", "--agilent-grid",
+            "--no-tims-recalibration", "--tof-grid", "--agilent-grid",
             "--via-msconvert", "--msconvert-path",
         ],
         // `--no-tims-recalibration` stays inert here although a TDF's mobility params go through the
@@ -1973,7 +1977,7 @@ fn inert_flags_for(lane: Lane) -> &'static [&'static str] {
         // diaPASEF run outside their window), which a precursor-assigning reader cannot see.
         Lane::MzmlExport => &[
             "--layout", "--no-numpress", "--keep-zero-runs", "--no-mz-lattice", "--chunk-size", "--zstd-level",
-            "--no-ims-compact", "--ims-chunked", "--no-ims-chunked", "--no-tims-recalibration", "--no-chromatograms",
+            "--no-ims-compact", "--ims-chunked", "--no-ims-chunked", "--no-tims-recalibration",
             "--tof-grid", "--agilent-grid",
         ],
         Lane::AgilentGrid => &["--layout", "--no-numpress", "--chunk-size"],
@@ -4318,12 +4322,13 @@ fn write_source_chromatograms_mzml<W: std::io::Write, I: Iterator<Item = Chromat
     }
     let carried = |kind: ChromatogramType| kept.iter().any(|c| c.chromatogram_type() == kind);
     let mut ids: std::collections::HashSet<String> = kept.iter().map(|c| c.id().to_string()).collect();
+    let synthesize = *SYNTHESIZE_MZML_CHROMATOGRAMS.get().unwrap_or(&true);
     let mut summaries: Vec<Chromatogram> = [
         (ChromatogramType::TotalIonCurrentChromatogram, &w.tic_collector),
         (ChromatogramType::BasePeakChromatogram, &w.bic_collector),
     ]
     .into_iter()
-    .filter(|(kind, _)| !carried(*kind))
+    .filter(|(kind, _)| synthesize && !carried(*kind))
     .filter_map(|(_, collector)| summary_over_stated_times(collector.to_chromatogram()))
     .map(time_sorted_summary)
     .filter(|c| c.arrays.get(&ArrayType::TimeArray).and_then(|t| t.data_len().ok()).unwrap_or(0) > 0)
@@ -4347,7 +4352,7 @@ fn write_source_chromatograms_mzml<W: std::io::Write, I: Iterator<Item = Chromat
             "chromatograms: {} from source, {} summed over the MS1 spectra ({})",
             kept.len(),
             summaries.len(),
-            if summaries.is_empty() { "the source carries its own TIC and base-peak chromatograms".to_string() }
+            if !synthesize { "summary synthesis disabled".to_string() } else if summaries.is_empty() { "no additional summary trace".to_string() }
             else { summaries.iter().map(|c| c.id().to_string()).collect::<Vec<_>>().join(", ") }
         );
     }

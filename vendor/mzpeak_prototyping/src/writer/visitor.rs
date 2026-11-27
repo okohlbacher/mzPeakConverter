@@ -1318,7 +1318,9 @@ impl StructVisitor<(u64, u64, &mzdata::spectrum::ScanEvent)> for ScanBuilder {
         }
         self.parameters
             .append_iter(item.params().iter().filter(|p| {
-                if let Some(c) = p.curie() {
+                if crate::param::restore_precursor_window_param(p).is_some() {
+                    false
+                } else if let Some(c) = p.curie() {
                     !self.curies_to_mask.contains(&c)
                 } else {
                     true
@@ -1836,7 +1838,7 @@ fn mobility_window_parameters(ions: &[mzdata::spectrum::SelectedIon]) -> Option<
             hi - target,
         ),
         Param::builder()
-            .name("ion mobility isolation window target derivation")
+            .name(crate::param::MOBILITY_WINDOW_DERIVATION)
             .value("arithmetic midpoint of the calibrated inverse reduced ion mobility bounds")
             .build(),
     ])
@@ -1848,7 +1850,12 @@ impl StructVisitor<(u64, Option<u64>, &mzdata::spectrum::Precursor)> for Precurs
         self.source_index.append_value(*i);
         self.precursor_index.append_option(*j);
         self.precursor_id.append_option(item.precursor_id.as_ref());
-        if let Some(parameters) = mobility_window_parameters(&item.ions) {
+        let stated: Vec<_> = item.activation.params().iter()
+            .filter_map(crate::param::restore_precursor_window_param)
+            .collect();
+        if !stated.is_empty() {
+            self.isolation_window.append_with_parameters(&item.isolation_window, &stated);
+        } else if let Some(parameters) = mobility_window_parameters(&item.ions) {
             self.isolation_window.append_with_parameters(&item.isolation_window, &parameters);
         } else {
             self.isolation_window.append_value(&item.isolation_window);

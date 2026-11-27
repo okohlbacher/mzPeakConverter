@@ -139,6 +139,15 @@ fn an_archive_export_carries_the_stored_chromatograms_and_sorts_what_it_sums() {
     convert(&archive, &mzml, &[], &[]);
     let chroms = chromatograms(&mzml);
     assert_eq!(chroms.iter().map(|c| c.id()).collect::<Vec<_>>(), ["tic", "sic", "BPC"]);
+    for (name, input) in [("archive", archive.as_path()), ("source", Path::new(TINY))] {
+        let out = dir.join(format!("{name}-stored-only.mzML"));
+        convert(input, &out, &["--no-chromatograms"], &[]);
+        let traces = chromatograms(&out);
+        assert_eq!(traces.iter().map(|c| c.id()).collect::<Vec<_>>(), ["tic", "sic"], "{name}");
+        for (c, (_, t, y)) in traces.iter().zip(&stored) {
+            assert_eq!((&times(c), &intensities(c)), (t, y), "{name}");
+        }
+    }
     for (id, t, i) in &stored {
         let c = chroms.iter().find(|c| c.id() == id).unwrap();
         assert_eq!((&times(c), &intensities(c)), (t, i), "{id}: not the archive's arrays");

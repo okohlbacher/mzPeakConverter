@@ -2039,6 +2039,45 @@ impl<'a> MzPrecursorVisitor<'a> {
 
     fn visit_isolation_window(&mut self, spec_arr: &StructArray, index: usize) {
         let root = spec_arr.column(index).as_struct();
+        if let Some(parameters) = root.column_by_name("parameters") {
+            use crate::param::{
+                LiteralCvParam, MOBILITY_WINDOW_DERIVATION, carry_precursor_window_param, curie_to_string,
+                precursor_mobility_accession,
+            };
+            macro_rules! visit_parameters {
+                ($list:expr) => {
+                    for (i, descr) in self.iter_instances() {
+                        if root.is_null(i) || $list.is_null(i) {
+                            continue;
+                        }
+                        let row = $list.value(i);
+                        let Some(row) = row.as_struct_opt() else { continue };
+                        for param in ParameterVisitor::new(row).build() {
+                            let literal = LiteralCvParam::decode_name(&param.name).unwrap_or_else(|| {
+                                LiteralCvParam {
+                                    name: param.name.clone(),
+                                    accession: param.curie().map(|c| curie_to_string(&c)),
+                                    unit: param.unit.to_curie().map(|c| curie_to_string(&c)),
+                                }
+                            });
+                            if literal.accession.as_deref().is_some_and(precursor_mobility_accession)
+                                || (literal.accession.is_none() && literal.name == MOBILITY_WINDOW_DERIVATION)
+                            {
+                                descr.description_mut().activation.add_param(
+                                    carry_precursor_window_param(literal, param.value),
+                                );
+                            }
+                        }
+                    }
+                };
+            }
+            if let Some(list) = parameters.as_list_opt::<i64>() {
+                visit_parameters!(list);
+            } else if let Some(list) = parameters.as_list_opt::<i32>() {
+                visit_parameters!(list);
+            }
+        }
+
         if let Some(isolation_window_map) = self.metadata_map().member("isolation_window") {
             for (field, arr) in root.fields().iter().zip(root.columns()) {
                 if let Some(col) = isolation_window_map.traverse::<&str>(&[], field.name().as_str())

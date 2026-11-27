@@ -12,6 +12,7 @@ from concurrent.futures import ProcessPoolExecutor
 from functools import partial
 import gzip
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -105,7 +106,8 @@ def file_hash(path):
 def reference_entities(path, cache):
     # Pin the extraction code as well as the actual local reference export.
     stat = path.stat()
-    key = [file_hash(Path(__file__)), stat.st_size, stat.st_mtime_ns]
+    extractor = inspect.getsource(entities) + inspect.getsource(signature) + repr(sorted(TYPES.items())) + repr(sorted(PRIMARY))
+    key = [hashlib.sha256(extractor.encode()).hexdigest(), stat.st_size, stat.st_mtime_ns]
     if cache.exists():
         with gzip.open(cache, "rt") as source:
             saved = json.load(source)
@@ -125,17 +127,18 @@ def check(path, *, args, sha, tool, tool_sha):
     dest = args.work / rel.with_suffix("")
     dest.mkdir(parents=True, exist_ok=True)
     report = dest / "public-result.json"
+    input_sha = file_hash(path)
     if report.exists() and not args.prepare_reference:
         old = json.loads(report.read_text())
-        if old.get("binary_sha256") == sha and old.get("harness_sha256") == args.harness_sha and old.get("openms_sha256") == tool_sha and "comparison" in old:
+        if old.get("input_sha256") == input_sha and old.get("binary_sha256") == sha and old.get("harness_sha256") == args.harness_sha and old.get("openms_sha256") == tool_sha and "comparison" in old:
             return old
-    result = {"file": str(rel), "bytes": path.stat().st_size, "input_sha256": file_hash(path),
+    result = {"file": str(rel), "bytes": path.stat().st_size, "input_sha256": input_sha,
               "binary_sha256": sha, "openms_sha256": tool_sha, "harness_sha256": args.harness_sha}
     try:
         output = dest / "release.mzML"
         if not args.prepare_reference:
             with (dest / "release-export.log").open("w") as log:
-                status = subprocess.run([args.binary, path, "-o", output, "--force"], stdout=log, stderr=subprocess.STDOUT)
+                status = subprocess.run([args.binary, path, "-o", output, "--force", "--no-chromatograms"], stdout=log, stderr=subprocess.STDOUT)
             result["candidate_exit"] = status.returncode
         reference = dest / "independent.mzML"
         legacy = dest / "result.json"

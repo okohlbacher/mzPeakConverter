@@ -326,6 +326,40 @@ impl LiteralCvParam {
     }
 }
 
+/// A mzML user parameter on the enclosing activation carries an isolation-window term through
+/// mzdata, whose IsolationWindow type has no parameter list.
+pub const MOBILITY_WINDOW_DERIVATION: &str = "ion mobility isolation window target derivation";
+const PRECURSOR_WINDOW_PARAM: &str = "mzPeak precursor isolation window ";
+
+pub fn precursor_mobility_accession(accession: &str) -> bool {
+    matches!(accession, "MS:1004014" | "MS:1004015" | "MS:1004016")
+}
+
+pub fn carry_precursor_window_param(literal: LiteralCvParam, value: mzdata::params::Value) -> mzdata::Param {
+    mzdata::Param::builder()
+        .name(format!("{PRECURSOR_WINDOW_PARAM}{}", literal.encode_name()))
+        .value(value)
+        .build()
+}
+
+pub(crate) fn restore_precursor_window_param(param: &mzdata::Param) -> Option<mzdata::Param> {
+    let encoded = param.name.strip_prefix(PRECURSOR_WINDOW_PARAM)?;
+    let literal = LiteralCvParam::decode_name(encoded)?;
+    if param.curie().is_some() {
+        return None;
+    }
+    if literal.accession.as_deref().is_some_and(precursor_mobility_accession) {
+        let value = param.value.to_f64().ok()?;
+        return value.is_finite().then(|| {
+            mzdata::Param::builder().name(encoded).value(value).build()
+        });
+    }
+    if literal.accession.is_none() && literal.name == MOBILITY_WINDOW_DERIVATION {
+        return Some(mzdata::Param::builder().name(encoded).value(param.value.clone()).build());
+    }
+    None
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(from = "WireMetaParam", into = "WireMetaParam")]
 pub struct MetaParam {

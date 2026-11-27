@@ -61,6 +61,24 @@ python tools/check_draft6.py --spec /tmp/mzpeak-draft6 --json tiny-check.json ti
 python tests/zip_finalization.py target/release/mzpeak-convert
 ```
 
+## Signal ontology checks
+
+Supply local OBO snapshots to check the ancestry and status of each signal array
+index's `data_type`, `array_type`, and `unit` terms. The gate reports separate
+errors for an unavailable vocabulary, an unknown term, an obsolete term, or
+incorrect ancestry. Omitting `--obo` runs the archive checks alone.
+
+| Snapshot | SHA-256 |
+| --- | --- |
+| [PSI-MS 4.2.18](https://raw.githubusercontent.com/HUPO-PSI/psi-ms-CV/v4.2.18/psi-ms.obo) | `dc44e4de316d35f1ad62d018b921647c08ba9c36b5aae8cb970d733cd174a221` |
+| [Units of Measurement 2026-01-16](https://purl.obolibrary.org/obo/uo/releases/2026-01-16/uo.obo) | `a9d9fe43416f1fc8e07dc9c1cf968443f317cc0bc2f0a9c28f53505853898815` |
+| [Converter MZP 0.2.0](https://raw.githubusercontent.com/okohlbacher/mzPeakConverter/mzp-cv-0.2.0/cv/mzpeak.obo) | `8becada8856f82ed35e0d8c439c5032eea9e5d635c021fb16dc9b4a1a81a96c5` |
+
+```sh
+python tools/check_draft6.py --spec /tmp/mzpeak-draft6 \
+  --obo psi-ms-4.2.18.obo --obo uo-2026-01-16.obo --obo cv/mzpeak.obo tiny.mzpeak
+```
+
 ## Independent reader and validator compatibility
 
 The mzPeakValidator 0.9.25 bundled profile predates Draft 6. On the tiny point/chunk
@@ -85,7 +103,7 @@ also have comparisons against independently decoded instrument data.
 ```sh
 python tests/pxd_e2e.py --stage --work "$SCRATCH_DIR" \
   --manifest tests/corpora/ibmi-draft6.tsv --binary "$BINARY" \
-  --gate tools/check_draft6.py --spec "$SPEC" --jobs 5
+  --gate tools/check_draft6.py --spec "$SPEC" --obo "$PSI_MS_OBO" --obo "$UO_OBO" --obo cv/mzpeak.obo --jobs 5
 python tests/public_reader_e2e.py --work "$PUBLIC_RESULTS" --corpus "$PUBLIC_ARCHIVES" \
   --tools /ceph/ibmi/abi/opt/pxd-mirror/site/tools.json --binary "$BINARY" --jobs 4
 ```
