@@ -3562,42 +3562,6 @@ fn pre_encode_arrays(
     Ok(())
 }
 
-#[cfg(test)]
-#[test]
-fn pre_encoded_arrays_write_the_same_bytes() {
-    use mzdata::spectrum::bindata::BinaryCompressionType;
-    let spectrum = || {
-        let mut arrays = BinaryArrayMap::new();
-        let mz: Vec<u8> = (0..5000).flat_map(|i| (100.0 + i as f64 * 0.013).to_le_bytes()).collect();
-        let intensity: Vec<u8> = (0..5000).flat_map(|i| (((i * 7919) % 1000) as f32).to_le_bytes()).collect();
-        arrays.add(DataArray::wrap(&ArrayType::MZArray, BinaryDataArrayType::Float64, mz));
-        arrays.add(DataArray::wrap(&ArrayType::IntensityArray, BinaryDataArrayType::Float32, intensity));
-        arrays.add(DataArray::wrap(&ArrayType::nonstandard("empty"), BinaryDataArrayType::Float32, Vec::new()));
-        let mut s = MultiLayerSpectrum::default();
-        s.description_mut().id = "scan=1".into();
-        s.description_mut().ms_level = 1;
-        s.arrays = Some(arrays);
-        s
-    };
-    let write = |pre: bool| {
-        let mut buf = Vec::new();
-        {
-            let mut w = mzdata::io::mzml::MzMLWriter::new(&mut buf);
-            let mut s = spectrum();
-            if pre {
-                pre_encode_arrays(&mut s, |a| w.get_compression_method_for(a)).unwrap();
-                let arrays = s.arrays.as_ref().unwrap();
-                assert_eq!(arrays.get(&ArrayType::MZArray).unwrap().compression, BinaryCompressionType::Zlib);
-                assert_eq!(arrays.get(&ArrayType::nonstandard("empty")).unwrap().compression, BinaryCompressionType::Decoded);
-            }
-            write_mzml_spectrum(&mut w, &mut s, mzml_unstated::Zeros::TIME).unwrap();
-            w.close().unwrap();
-        }
-        buf
-    };
-    assert_eq!(String::from_utf8(write(false)).unwrap(), String::from_utf8(write(true)).unwrap());
-}
-
 /// Clear the spectrum references of `descr` that name one of `left_out` — a precursor's
 /// `precursor_id` and a scan's `spectrum_reference`, each written as a `spectrumRef`. How many.
 fn drop_references_to(descr: &mut mzdata::spectrum::SpectrumDescription, left_out: &std::collections::HashSet<String>) -> usize {
@@ -11471,6 +11435,42 @@ mod tests {
     use mzdata::spectrum::bindata::{ArrayType, BinaryDataArrayType, DataArray};
     use mzdata::spectrum::{BinaryArrayMap, MultiLayerSpectrum, SpectrumDescription};
     use mzpeaks::{CentroidPeak, DeconvolutedPeak};
+
+    #[test]
+    fn pre_encoded_arrays_write_the_same_bytes() {
+        use super::{pre_encode_arrays, write_mzml_spectrum, mzml_unstated};
+        use mzdata::spectrum::bindata::BinaryCompressionType;
+        let spectrum = || {
+            let mut arrays = BinaryArrayMap::new();
+            let mz: Vec<u8> = (0..5000).flat_map(|i| (100.0 + i as f64 * 0.013).to_le_bytes()).collect();
+            let intensity: Vec<u8> = (0..5000).flat_map(|i| (((i * 7919) % 1000) as f32).to_le_bytes()).collect();
+            arrays.add(DataArray::wrap(&ArrayType::MZArray, BinaryDataArrayType::Float64, mz));
+            arrays.add(DataArray::wrap(&ArrayType::IntensityArray, BinaryDataArrayType::Float32, intensity));
+            arrays.add(DataArray::wrap(&ArrayType::nonstandard("empty"), BinaryDataArrayType::Float32, Vec::new()));
+            let mut s = MultiLayerSpectrum::default();
+            s.description_mut().id = "scan=1".into();
+            s.description_mut().ms_level = 1;
+            s.arrays = Some(arrays);
+            s
+        };
+        let write = |pre: bool| {
+            let mut buf = Vec::new();
+            {
+                let mut w = mzdata::io::mzml::MzMLWriter::new(&mut buf);
+                let mut s = spectrum();
+                if pre {
+                    pre_encode_arrays(&mut s, |a| w.get_compression_method_for(a)).unwrap();
+                    let arrays = s.arrays.as_ref().unwrap();
+                    assert_eq!(arrays.get(&ArrayType::MZArray).unwrap().compression, BinaryCompressionType::Zlib);
+                    assert_eq!(arrays.get(&ArrayType::nonstandard("empty")).unwrap().compression, BinaryCompressionType::Decoded);
+                }
+                write_mzml_spectrum(&mut w, &mut s, mzml_unstated::Zeros::TIME).unwrap();
+                w.close().unwrap();
+            }
+            buf
+        };
+        assert_eq!(String::from_utf8(write(false)).unwrap(), String::from_utf8(write(true)).unwrap());
+    }
 
     /// `dir/run.d` holding only a HyStar `chromatography-data.sqlite`, one chunk per trace:
     /// (Id, Description, Type, Unit, seconds, values).

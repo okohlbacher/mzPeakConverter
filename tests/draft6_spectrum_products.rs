@@ -255,7 +255,7 @@ fn spectrum_products_survive_archive_subset_and_mzml_exports() {
     let subset = dir.join("subset.mzpeak");
     ok(&mzpc(&archive, &subset, &["--ms-level", "2"]));
     assert_eq!(rows(&subset), expect(SPECTRUM_2, 1, 0));
-    let mut sub = MzPeakReader::new(&subset).unwrap();
+    let sub = MzPeakReader::new(&subset).unwrap();
     let ids: Vec<String> = sub.get_index().iter().map(|(id, _)| id.to_string()).collect();
     assert_eq!(ids, IDS[1..]);
     let out = dir.join("subset.mzML");

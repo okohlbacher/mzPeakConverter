@@ -298,6 +298,7 @@ fn numpress_boundary_rounding_preserves_chunk_order() {
         boundary,
         following,
         following + 1.0,
+        following + 150.0,
     ])
     .unwrap();
     let mut arrays = BinaryArrayMap::new();
@@ -316,9 +317,14 @@ fn numpress_boundary_rounding_preserves_chunk_order() {
         None,
     )
     .unwrap();
-    assert_eq!((chunks.len(), points), (2, 6));
+    assert_eq!((chunks.len(), points), (3, 7));
     assert_eq!(chunks[0].chunk_end, boundary);
     assert_eq!(chunks[1].chunk_start, following);
+    let singleton = &chunks[2];
+    assert!(matches!(singleton.chunk_encoding, ChunkingStrategy::Basic { .. }));
+    assert_eq!(singleton.chunk_start, following + 150.0);
+    assert_eq!(singleton.chunk_end, singleton.chunk_start);
+    assert_eq!(singleton.chunk_values.len(), 0);
 }
 
 #[test]

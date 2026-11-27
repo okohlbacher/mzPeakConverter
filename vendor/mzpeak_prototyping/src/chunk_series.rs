@@ -1959,6 +1959,10 @@ impl ArrowArrayChunk {
                     Some(grid) => chunk_encoding.with_grid(Some(grid.clone())),
                     None => chunk_encoding.basic(),
                 }
+            } else if slice.len() == 1 && matches!(chunk_encoding, ChunkingStrategy::NumpressLinear { .. }) {
+                // Basic stores the only coordinate exactly in chunk_start. The 12-byte
+                // single-value Numpress stream is larger and some readers require a second value.
+                chunk_encoding.basic()
             } else {
                 chunk_encoding.clone()
             };

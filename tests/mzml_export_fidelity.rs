@@ -58,7 +58,15 @@ fn chromatograms(mzml: &Path) -> Vec<Chromatogram> {
 }
 
 fn times(c: &Chromatogram) -> Vec<f64> {
-    c.arrays.get(&ArrayType::TimeArray).unwrap().to_f64().unwrap().to_vec()
+    use mzdata::params::Unit;
+    let axis = c.arrays.get(&ArrayType::TimeArray).unwrap();
+    let divisor = match axis.unit {
+        Unit::Minute => 1.0,
+        Unit::Second => 60.0,
+        Unit::Millisecond => 60000.0,
+        other => panic!("unrecognized chromatogram time unit {other:?}"),
+    };
+    axis.to_f64().unwrap().iter().map(|time| time / divisor).collect()
 }
 
 fn intensities(c: &Chromatogram) -> Vec<f32> {
