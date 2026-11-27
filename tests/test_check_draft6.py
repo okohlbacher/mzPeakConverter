@@ -9,12 +9,16 @@ import io
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
+
+import numpy as np
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -465,6 +469,347 @@ is_a: UO:0000000
         r = check_draft6.check_archive(RUNS / "default.mzpeak", self.spec)
         self.assertGreater(r["counts"].get("column_chunks_checked", 0), 0, r)
         self.assertGreater(r["counts"].get("members_hashed", 0), 0, r)
+
+
+
+# ---------------------------------------------------------------- --deep-signal
+
+F64, F32, LF64, LF32, LU8 = pa.float64(), pa.float32(), pa.large_list(pa.float64()), pa.large_list(pa.float32()), pa.large_list(pa.uint8())
+DELTA, BASIC, NPL, GRID, SLOF = "MS:1003089", "MS:1000576", "MS:1002312", "MS:1003826", "MS:1002314"
+GRID_T = pa.struct([pa.field("grid_type", pa.large_string(), False),
+                    pa.field("parameters", pa.large_list(pa.field("item", pa.float64(), False)), False),
+                    pa.field("indices", pa.large_list(pa.field("item", pa.uint32(), False)), False)])
+RC2 = Path(os.environ.get("MZPEAK_RC2", "/tmp/mzpc-rc2-cross"))
+try:
+    import pynumpress
+except ImportError:
+    pynumpress = None
+
+
+def mz_entry(path, bf, transform=None):
+    e = _mz(path, bf)
+    e["sorting_rank"] = 1 if bf == "chunk_values" else None
+    e["transform"] = transform
+    return e
+
+
+def chunk_entries(*extra):
+    return [entry("chunk.spectrum_index", "index", "MS:1003870", "MS:1000522", rank=0, name="index array"),
+            mz_entry("chunk.mz_chunk_start", "chunk_start"), mz_entry("chunk.mz_chunk_end", "chunk_end"),
+            mz_entry("chunk.mz_chunk_values", "chunk_values"), mz_entry("chunk.chunk_encoding", "chunk_encoding"),
+            entry("chunk.intensity", "chunk_secondary", "MS:1000515", "MS:1000521", "MS:1000131", name="intensity array"),
+            *extra]
+
+
+def delta_cols():
+    """Two spectra: 0 = chunks [100, 100.5, 101] + singleton [101.5]; 1 = [200, 200.25] (zero flanks)."""
+    return {"spectrum_index": (U64, [0, 0, 1]), "mz_chunk_start": (F64, [100.0, 101.5, 200.0]),
+            "mz_chunk_end": (F64, [101.0, 101.5, 200.25]), "mz_chunk_values": (LF64, [[0.5, 0.5], [], [0.25]]),
+            "chunk_encoding": (pa.string(), [DELTA] * 3), "intensity": (LF32, [[0.0, 2.0, 0.0], [4.0], [0.0, 0.0]])}
+
+
+DECODED = [[100.0, 100.5, 101.0], [101.5], [200.0, 200.25]]
+
+
+def slof_bytes(n):  # 8-byte fixed point, then 2 bytes per value; length is all the audit needs
+    return list(struct.pack(">d", 1000.0)) + [1, 0] * n
+
+
+@unittest.skipUnless((SPEC / "schema" / "mzpeak_index.json").is_file(), f"pinned spec not at {SPEC}")
+class DeepSignal(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.spec = check_draft6.Spec(SPEC)
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def deep(self, cols, entries=None, npts=(4, 2), deep=True, **kw):
+        st = pa.StructArray.from_arrays([pa.array(v, t) for t, v in cols.values()], names=list(cols))
+        members = {
+            "spectra_metadata.parquet": ("spectrum", "metadata", parquet_bytes(metadata_table(list(range(len(npts))), list(npts)))),
+            "spectra_data.parquet": ("spectrum", "data_arrays", parquet_bytes(
+                pa.table({"chunk": st}), {"spectrum_array_index": {"prefix": "chunk", "entries": entries or chunk_entries()}})),
+        }
+        p = self.tmp / f"{len(list(self.tmp.iterdir()))}.mzpeak"
+        build(p, members)
+        self.last = p
+        return check_draft6.check_archive(p, self.spec, deep=deep, **kw)
+
+    def assertDeepPass(self, r):
+        self.assertTrue(r["ok"], r["errors"])
+        self.assertEqual(r["deep_signal"]["status"], "pass", r["deep_signal"])
+        self.assertEqual(r["deep_signal"]["unchecked_items"], 0)
+        self.assertGreater(r["counts"]["deep_chunks_audited"], 0)
+
+    def assertDeepFails(self, r, code):
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["deep_signal"]["status"], "fail")
+        self.assertIn(code, {e["code"] for e in r["errors"]}, r["errors"])
+
+    def assertIncomplete(self, r, reason):
+        self.assertFalse(r["ok"], "unchecked chunks must never count as a pass")
+        self.assertEqual(r["n_errors"], 0, r["errors"])
+        self.assertEqual(r["deep_signal"]["status"], "incomplete")
+        self.assertTrue(any(k.startswith(f"deep_unchecked:{reason}") for k in r["counts"]), r["counts"])
+
+    # ---- positive controls, one per encoding
+    def test_delta_f64_with_f32_secondary_singleton_and_zero_flanks(self):
+        r = self.deep(delta_cols())
+        self.assertDeepPass(r)
+        self.assertEqual(r["deep_signal"]["files"]["spectra_data.parquet"]["parallel_lengths_checked"], 3)
+
+    def test_deep_is_opt_in(self):
+        self.assertNotIn("deep_signal", self.deep(delta_cols(), deep=False))
+
+    def test_basic_encoding(self):
+        c = delta_cols()
+        c["chunk_encoding"] = (pa.string(), [BASIC] * 3)
+        c["mz_chunk_values"] = (LF64, [[100.5, 101.0], [], [200.25]])
+        self.assertDeepPass(self.deep(c))
+
+    def test_f32_main_axis(self):
+        c = delta_cols()
+        for k in ("mz_chunk_start", "mz_chunk_end"):
+            c[k] = (F32, c[k][1])
+        c["mz_chunk_values"] = (LF32, c["mz_chunk_values"][1])
+        self.assertDeepPass(self.deep(c))
+
+    def numpress_cols(self, decoded=DECODED):
+        c = delta_cols()
+        c["mz_chunk_values"] = (LF64, [None] * 3)
+        c["chunk_encoding"] = (pa.string(), [NPL] * 3)
+        enc = [pynumpress.encode_linear(np.array(v), pynumpress.optimal_linear_fixed_point(np.array(v))).tolist()
+               for v in decoded]
+        c["mz_numpress_linear_bytes"] = (LU8, enc)
+        return c, chunk_entries(mz_entry("chunk.mz_numpress_linear_bytes", "chunk_transform", NPL))
+
+    @unittest.skipIf(pynumpress is None, "pynumpress not installed")
+    def test_numpress_linear_including_12_byte_singleton(self):
+        c, e = self.numpress_cols()
+        self.assertEqual(len(c["mz_numpress_linear_bytes"][1][1]), 12)
+        self.assertDeepPass(self.deep(c, e))
+
+    @unittest.skipIf(pynumpress is None, "pynumpress not installed")
+    def test_numpress_without_decoder_is_incomplete_not_pass(self):
+        c, e = self.numpress_cols()
+        with mock.patch.object(check_draft6, "pynumpress", None):
+            r = self.deep(c, e)
+        self.assertIncomplete(r, "numpress_decoder_unavailable")
+        self.assertIsNone(r["deep_signal"]["numpress_decoder"])
+
+    @unittest.skipIf(pynumpress is None, "pynumpress not installed")
+    def test_numpress_one_secondary_length(self):
+        c, e = self.numpress_cols()
+        c["intensity"][1][2] = [0.0]
+        self.assertDeepFails(self.deep(c, e, npts=(4, 2)), "deep_parallel_length")
+
+    def grid_cols(self, model, params, abs_idx):
+        a, b, s = params
+        f = (lambda i: (a + b * i) / s) if model == "MS:1003824" else (lambda i: (a + b * i) ** 2 / s)
+        c = delta_cols()
+        c["mz_chunk_values"] = (LF64, [None] * 3)
+        c["chunk_encoding"] = (pa.string(), [GRID] * 3)
+        c["mz_chunk_start"] = (F64, [f(ix[0]) for ix in abs_idx])
+        c["mz_chunk_end"] = (F64, [f(ix[-1]) for ix in abs_idx])
+        c["mz_grid"] = (GRID_T, [{"grid_type": model, "parameters": list(params),
+                                  "indices": [ix[0]] + list(np.diff(ix))} for ix in abs_idx])
+        return c, chunk_entries(mz_entry("chunk.mz_grid", "chunk_transform", GRID))
+
+    def test_grid_linear_and_square_root(self):
+        idx = [[0, 2, 4], [6], [400, 401]]
+        self.assertDeepPass(self.deep(*self.grid_cols("MS:1003824", (100.0, 0.25, 1.0), idx)))
+        self.assertDeepPass(self.deep(*self.grid_cols("MS:1003825", (10.0, 0.001, 2.0), idx)))
+
+    def test_grid_wrong_scale_fails_bounds(self):
+        c, e = self.grid_cols("MS:1003825", (10.0, 0.001, 2.0), [[0, 2, 4], [6], [400, 401]])
+        c["mz_grid"][1][0]["parameters"] = [10.0, 0.001]  # scale dropped: the historical writer bug
+        self.assertDeepFails(self.deep(c, e), "deep_start")
+
+    def test_grid_unknown_model_checks_length_only(self):
+        c, e = self.grid_cols("MS:1003824", (100.0, 0.25, 1.0), [[0, 2, 4], [6], [400, 401]])
+        for g in c["mz_grid"][1]:
+            g["grid_type"] = "MS:1999999"
+        self.assertIncomplete(self.deep(c, e), "grid_model_unknown:MS:1999999")
+        c["intensity"][1][0] = [1.0, 2.0]
+        self.assertDeepFails(self.deep(c, e), "deep_parallel_length")
+
+    def test_grid_one_secondary_length(self):
+        c, e = self.grid_cols("MS:1003824", (100.0, 0.25, 1.0), [[0, 2, 4], [6], [400, 401]])
+        c["intensity"][1][2] = [0.0, 0.0, 0.0]
+        self.assertDeepFails(self.deep(c, e, npts=(4, 2)), "deep_parallel_length")
+
+    def test_separately_annotated_secondary_transform_and_absent_placeholder(self):
+        c = delta_cols()
+        c["intensity"] = (LF32, [None] * 3)  # placeholder; the SLOF column carries the intensities
+        c["intensity_numpress_slof_bytes"] = (LU8, [slof_bytes(3), slof_bytes(1), slof_bytes(2)])
+        e = chunk_entries(dict(entry("chunk.intensity_numpress_slof_bytes", "chunk_transform", "MS:1000515",
+                                     "MS:1000521", "MS:1000131", name="intensity array"), transform=SLOF))
+        self.assertDeepPass(self.deep(c, e))
+        c["intensity_numpress_slof_bytes"][1][2] = slof_bytes(3)
+        self.assertDeepFails(self.deep(c, e), "deep_parallel_length")
+        c["intensity_numpress_slof_bytes"][1][2] = slof_bytes(2)[:-1]  # odd byte count
+        self.assertDeepFails(self.deep(c, e), "deep_corrupt")
+
+    def test_unknown_secondary_transform_is_incomplete(self):
+        c = delta_cols()
+        c["intensity_vendor_bytes"] = (LU8, [[1, 2, 3]] * 3)
+        e = chunk_entries(dict(entry("chunk.intensity_vendor_bytes", "chunk_transform", "MS:1000515",
+                                     "MS:1000521", "MS:1000131", name="intensity array"), transform="MS:4999999"))
+        self.assertIncomplete(self.deep(c, e), "transform_unknown:MS:4999999")
+
+    def test_ion_mobility_absent_for_one_entity_but_not_half_an_entity(self):
+        c = delta_cols()
+        c["mean_inverse_reduced_ion_mobility"] = (LF64, [[1.0, 1.1, 1.2], [1.3], None])
+        e = chunk_entries(entry("chunk.mean_inverse_reduced_ion_mobility", "chunk_secondary", "MS:1003006",
+                                "MS:1000523", "MS:1002814", name="mean inverse reduced ion mobility array"))
+        self.assertDeepPass(self.deep(c, e))
+        c["mean_inverse_reduced_ion_mobility"][1][1] = None
+        self.assertDeepFails(self.deep(c, e), "deep_partial_array")
+
+    def test_null_marked_delta(self):
+        c = {"spectrum_index": (U64, [0]), "mz_chunk_start": (F64, [100.0]), "mz_chunk_end": (F64, [102.5]),
+             "mz_chunk_values": (LF64, [[0.5, None, None, 102.0, 0.5]]), "chunk_encoding": (pa.string(), [DELTA]),
+             "intensity": (LF32, [[1.0, 2.0, None, None, 3.0, 4.0]])}
+        r = self.deep(c, npts=(6,))
+        self.assertDeepPass(r)
+        self.assertEqual(r["deep_signal"]["files"]["spectra_data.parquet"]["chunks_null_marked"], 1)
+        c["mz_chunk_values"] = (LF64, [[0.5, None, None, None, 102.0, 0.5]])
+        c["intensity"] = (LF32, [[1.0, 2.0, None, None, None, 3.0, 4.0]])
+        self.assertDeepFails(self.deep(c, npts=(7,)), "deep_null_run")
+
+    def test_unknown_encoding_is_incomplete_and_prefix_must_be_declared(self):
+        c = delta_cols()
+        c["chunk_encoding"][1][2] = "MS:4999999"
+        r = self.deep(c)
+        self.assertIncomplete(r, "encoding_unknown:MS:4999999")
+        self.assertIn("deep_unchecked:main_axis_unknown", r["counts"])
+        c["chunk_encoding"][1][2] = "ZZ:0000001"
+        self.assertIn("cv_undeclared", {e["code"] for e in self.deep(c)["errors"]})
+
+    def test_sample_limit_only_when_explicit(self):
+        r = self.deep(delta_cols(), deep_max_chunks=1)
+        self.assertIncomplete(r, "sample_limit")
+        self.assertEqual(r["counts"]["deep_unchecked:sample_limit"], 2)
+
+    # ---- measurement mutations
+    def test_measurement_mutations(self):
+        for mutate, code in [
+            (lambda c: c["mz_chunk_end"][1].__setitem__(0, 101.1), "deep_end"),
+            (lambda c: c["mz_chunk_values"][1].__setitem__(0, [0.5, -0.1]), "deep_order"),
+        ]:
+            c = delta_cols()
+            mutate(c)
+            self.assertDeepFails(self.deep(c), code)
+        c = delta_cols()
+        c["chunk_encoding"] = (pa.string(), [BASIC] * 3)
+        c["mz_chunk_values"] = (LF64, [[100.5, 105.0], [], [200.25]])
+        self.assertDeepFails(self.deep(c), "deep_bounds")
+        c["mz_chunk_values"] = (LF64, [[100.5, 101.0], [], [200.25]])
+        c["mz_chunk_end"][1][0] = 101.2  # every value inside the bounds, but the end is not the last point
+        self.assertDeepFails(self.deep(c), "deep_end")
+
+    def test_only_one_secondary_length_changed(self):
+        """The count gate sums one array; the deep audit must catch the shifted chunk."""
+        c = delta_cols()
+        c["intensity"][1][0] = [0.0, 2.0, 0.0, 7.0]
+        r = self.deep(c, npts=(5, 2), deep=False)
+        self.assertTrue(r["ok"], r["errors"])  # the shallow gate is blind to this
+        self.assertDeepFails(self.deep(c, npts=(5, 2)), "deep_parallel_length")
+
+    def test_cli_exit_codes(self):
+        run = lambda *a: subprocess.run([sys.executable, str(TOOL), "--spec", str(SPEC), "--deep-signal", *map(str, a)],
+                                        capture_output=True, text=True)
+        self.deep(delta_cols())
+        good = self.last
+        c = delta_cols()
+        c["chunk_encoding"][1][2] = "MS:4999999"
+        self.deep(c)
+        unk = self.last
+        c = delta_cols()
+        c["intensity"][1][0] = [0.0, 2.0, 0.0, 7.0]
+        self.deep(c, npts=(5, 2))
+        bad = self.last
+        self.assertEqual(run(good).returncode, 0)
+        out = run(unk)
+        self.assertEqual(out.returncode, 3, out.stdout)
+        self.assertIn("INCOMPLETE", out.stdout)
+        self.assertNotIn("PASS", out.stdout)
+        self.assertEqual(run(good, unk, bad).returncode, 1)
+        self.assertNotEqual(subprocess.run([sys.executable, str(TOOL), "--spec", str(SPEC), "--deep-max-chunks", "1", str(good)],
+                                           capture_output=True).returncode, 0)
+
+    # ---- real CLI outputs (rc2 release archives), mutated in exactly one place
+    def mutate_real(self, archive, member, fn):
+        """Rewrite one Parquet member of a real archive via fn(chunk struct pylist cols) and repack."""
+        out = self.tmp / ("mut-" + archive.name)
+        with zipfile.ZipFile(archive) as z:
+            idx = json.loads(z.read("mzpeak_index.json"))
+            pf = pq.ParquetFile(io.BytesIO(z.read(member)))
+            t = pf.read()
+            ch = t.column("chunk").combine_chunks()
+            cols = {ch.type.field(i).name: ch.field(i).to_pylist() for i in range(ch.type.num_fields)}
+            fn(cols)
+            st = pa.StructArray.from_arrays([pa.array(cols[f.name], f.type) for f in ch.type], fields=list(ch.type))
+            sink = io.BytesIO()
+            pq.write_table(pa.table({"chunk": st}).replace_schema_metadata(t.schema.metadata), sink,
+                           write_page_index=True, write_statistics=True)
+            blob = sink.getvalue()
+            for f in idx["files"]:
+                if f["name"] == member:
+                    f["checksum"] = hashlib.sha512(blob).hexdigest()
+            with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as w:
+                for info in z.infolist():
+                    data = blob if info.filename == member else json.dumps(idx).encode() \
+                        if info.filename == "mzpeak_index.json" else z.read(info.filename)
+                    w.writestr(zipfile.ZipInfo(info.filename), data)
+        return out
+
+    @staticmethod
+    def shift_one_point(cols):
+        """Move one intensity between two chunks of one spectrum: per-entity totals stay equal."""
+        idx = cols["spectrum_index"]
+        r = next(i for i in range(len(idx) - 1) if idx[i] == idx[i + 1] and len(cols["intensity"][i]) > 1)
+        cols["intensity"][r + 1] = cols["intensity"][r + 1] + [cols["intensity"][r][-1]]
+        cols["intensity"][r] = cols["intensity"][r][:-1]
+
+    @unittest.skipUnless((RC2 / "rc2-writer-nonumpress.mzpeak").is_file(), "no rc2 release archives")
+    def test_real_delta_archive(self):
+        a = RC2 / "rc2-writer-nonumpress.mzpeak"
+        self.assertDeepPass(check_draft6.check_archive(a, self.spec, deep=True))
+        m = self.mutate_real(a, "spectra_data.parquet", self.shift_one_point)
+        self.assertTrue(check_draft6.check_archive(m, self.spec)["ok"], "control: the shallow gate accepts the shift")
+        r = check_draft6.check_archive(m, self.spec, deep=True)
+        self.assertDeepFails(r, "deep_parallel_length")
+        self.assertEqual(r["counts"]["deep:deep_length"], 2)
+        m = self.mutate_real(a, "spectra_peaks.parquet",
+                             lambda c: c["mz_chunk_end"].__setitem__(5, c["mz_chunk_end"][5] + 1e-3))
+        self.assertDeepFails(check_draft6.check_archive(m, self.spec, deep=True), "deep_end")
+
+    @unittest.skipUnless((RC2 / "rc2-writer-default.mzpeak").is_file(), "no rc2 release archives")
+    def test_real_numpress_archive(self):
+        a = RC2 / "rc2-writer-default.mzpeak"
+        r = check_draft6.check_archive(a, self.spec, deep=True)
+        if pynumpress is None:
+            self.assertIncomplete(r, "numpress_decoder_unavailable")
+            return
+        self.assertDeepPass(r)
+        m = self.mutate_real(a, "spectra_data.parquet", self.shift_one_point)
+        self.assertTrue(check_draft6.check_archive(m, self.spec)["ok"])
+        self.assertDeepFails(check_draft6.check_archive(m, self.spec, deep=True), "deep_parallel_length")
+        m = self.mutate_real(a, "spectra_data.parquet",
+                             lambda c: c["mz_chunk_start"].__setitem__(3, c["mz_chunk_start"][3] - 1e-3))
+        self.assertDeepFails(check_draft6.check_archive(m, self.spec, deep=True), "deep_start")
+        m = self.mutate_real(a, "spectra_peaks.parquet",
+                             lambda c: c["mz_chunk_end"].__setitem__(7, c["mz_chunk_end"][7] + 1e-3))
+        self.assertDeepFails(check_draft6.check_archive(m, self.spec, deep=True), "deep_end")
+
+    @unittest.skipUnless((RC2 / "rc2-writer-point.mzpeak").is_file(), "no rc2 release archives")
+    def test_real_point_archive_is_not_applicable(self):
+        r = check_draft6.check_archive(RC2 / "rc2-writer-point.mzpeak", self.spec, deep=True)
+        self.assertTrue(r["ok"], r["errors"])
+        self.assertEqual(r["deep_signal"]["status"], "not_applicable")
 
 
 if __name__ == "__main__":

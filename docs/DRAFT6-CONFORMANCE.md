@@ -54,10 +54,10 @@ contents using PyArrow. The gate documents which semantic checks it implements.
 git clone https://github.com/HUPO-PSI/mzPeak-specification.git /tmp/mzpeak-draft6
 git -C /tmp/mzpeak-draft6 checkout d62f97c11f49eb1841149f390c56d49324c3e5d4
 cargo test --release --locked
-python -m pip install pyarrow numpy jsonschema referencing
+python -m pip install pyarrow numpy jsonschema referencing pynumpress==0.1.5
 MZPEAK_SPEC=/tmp/mzpeak-draft6 python -m unittest discover -s tests -p test_check_draft6.py
 target/release/mzpeak-convert tests/fixtures/tiny.pwiz.1.1.mzML -o tiny.mzpeak --force
-python tools/check_draft6.py --spec /tmp/mzpeak-draft6 --json tiny-check.json tiny.mzpeak
+python tools/check_draft6.py --deep-signal --spec /tmp/mzpeak-draft6 --json tiny-check.json tiny.mzpeak
 python tests/zip_finalization.py target/release/mzpeak-convert
 ```
 
@@ -135,3 +135,10 @@ be recorded as `MS:1000799`. An absent or ambiguous name, or multiple known
 software names, causes the rewrite to fail. If a declared newer PSI-MS
 release contains a term the converter cannot classify, the rewrite preserves
 it and reports that its ancestry could not be verified.
+
+
+## Full chunk and file-metadata checks
+
+Use `--deep-signal` to decode each chunk in bounded batches. The report counts checks of parallel array lengths, ascending coordinates, encoded endpoints and per-entity totals. It handles basic, delta, linear Numpress, and supported grid encodings, including the calibrated Bruker m/z and inverse-mobility models. An unknown model, unavailable decoder or explicit sampling limit yields an incomplete result. A point-layout member has no chunks to decode. The regular gate still checks point counts, ordering, primitive types, foreign keys, page indexes and checksums.
+
+With a PSI-MS OBO snapshot, the gate evaluates the mandatory file-level rules in the pinned `semantic_rules.json` for each applicable JSON record. Accessions determine software and hardware classifications. A compound instrument with unrelated controlled parameters still needs an instrument model, and each applicable source, analyzer and detector needs its own category. The contact conflict produces a separately identified warning. The release evidence also includes a separate table CV mapping audit against seven ontology snapshots. [Official file rules](https://github.com/HUPO-PSI/mzPeak-specification/blob/d62f97c11f49eb1841149f390c56d49324c3e5d4/schema/semantic_rules.json) · [Signal and indexing rules](https://github.com/HUPO-PSI/mzPeak-specification/blob/d62f97c11f49eb1841149f390c56d49324c3e5d4/docs/layouts/signal-data.md)

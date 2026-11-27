@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Independent mzPeak conformance gate against a pinned, local spec checkout.
 
-Usage:  check_draft6.py --spec SPEC_DIR [--json FILE] ARCHIVE...
+Usage:  check_draft6.py --spec SPEC_DIR [--json FILE] [--obo PATH]...
+                        [--deep-signal [--deep-max-chunks N]] ARCHIVE...
 
-ARCHIVE is a packed ZIP (.mzpeak) or an unpacked directory. Exit 0 when no
-archive has errors, 1 when any has, 2 on usage/spec problems. The JSON report
-lists, per archive, errors, warnings and counts.
+ARCHIVE is a packed ZIP (.mzpeak) or an unpacked directory. Exit 0 when every
+archive passes, 1 when any has errors, 2 on usage/spec problems, 3 when none has
+errors but the deep signal audit left chunks unchecked (INCOMPLETE, not PASS).
+The JSON report lists, per archive, errors, warnings and counts.
 
 Every check cites the pinned spec text it rests on (SPEC_DIR/docs, SPEC_DIR/schema).
 Only MUST-level statements produce errors; SHOULD-level ones produce warnings.
@@ -45,12 +47,37 @@ Checked
             (peaks) — point layout, and chunk layout via an untransformed
             chunk_secondary list column.
 
-Optional --obo checks mandatory file-level CV mappings and ancestry of array-index data_type, array_type and unit
+Optional --deep-signal decodes every chunk row of chunk-layout signal files:
+  main axis per chunk_encoding — MS:1000576 values + excluded start, MS:1003089
+            deltas (null-aware, the spec's null_delta_decode), MS:1002312 Numpress
+            linear bytes (start included; needs pynumpress, else UNCHECKED),
+            MS:1003826 grid (first index absolute, then deltas; MS:1003824
+            (a+b i)/s and MS:1003825 (a+b i)^2/s decoded; MS:1004031 and
+            MS:1004030 checked against their calibrated endpoints; other models: length
+            only); f32 or f64.
+  bounds    decoded values within [chunk_start, chunk_end], nondecreasing, first
+            == chunk_start, last == chunk_end (exact for basic; rounding bound for
+            delta; one fixed-point quantum for Numpress; one grid step or 1e-6
+            relative for grids); no run of >= 3 nulls.
+  parallel  every chunk_secondary / non-main chunk_transform column, grouped by
+            array identity (array_type, array_name, data_type, unit,
+            data_processing_id), decodes to the main-axis length in each chunk
+            (SLOF by byte count, PIC/linear secondary via pynumpress, grid by
+            index count); null or empty = absent placeholder; an array absent in
+            some chunks of an entity and present in others is an error;
+            alternatives of one array must agree. number_of_data_points/_peaks are
+            then compared with the decoded main-axis totals.
+  prefixes  chunk_encoding and grid_type CURIE prefixes must be in cv_list.
+Unknown encodings, transforms or grid models are not errors (conformance.md:
+ignore unrecognized CV terms) but are counted as deep_unchecked:<reason>, as are
+rows beyond --deep-max-chunks; any unchecked chunk makes the archive INCOMPLETE.
+
+Optional --obo checks mandatory file-level CV mappings and the ancestry of array-index data_type, array_type and unit
 terms using local ontology snapshots. Without --obo, no ontology is loaded.
 
 Not checked: table CV-mapping rules and optional file CV-mapping rules,
-chunk value decoding (delta/numpress/grid) and parallel
-lengths inside chunks, auxiliary arrays, provenance signatures, encryption,
+chunk value decoding and parallel lengths inside chunks unless --deep-signal,
+null-pair geometry beyond the >= 3 run rule, auxiliary arrays, provenance signatures, encryption,
 imaging pixel rules beyond the IMS declaration, CURIEs inside Parquet values.
 
 Large files: ZIP members are mmapped and handed to pyarrow as zero-copy
@@ -83,6 +110,7 @@ SIGNAL_KINDS = {"data_arrays", "peaks"}
 CURIE = re.compile(r"^([A-Za-z][A-Za-z0-9_.-]*):\S+$")
 CURIE_KEYS = {"accession", "unit", "data_type", "array_type", "transform"}
 BATCH = 1 << 16
+DEEP_BATCH = 1 << 10  # chunk rows per deep-audit batch: each row is a whole list of points
 MAX_MSGS = 20  # per error code; the count is always complete
 
 
@@ -438,23 +466,28 @@ def sha512(buf):
 
 # ---------------------------------------------------------------- checks
 
-def check_archive(path, spec, ontology=None):
+def check_archive(path, spec, ontology=None, deep=False, deep_max_chunks=None):
     rep = Report(path)
+    ctx = {"deep": {} if deep else None, "deep_max_chunks": deep_max_chunks}
     try:
         arc = DirArchive(path, rep) if os.path.isdir(path) else ZipArchive(path, rep)
     except (OSError, zipfile.BadZipFile, ValueError) as e:
         rep.error("archive_unreadable", None, str(e))
         return rep.as_dict()
     try:
-        _check(arc, spec, rep, ontology)
+        _check(arc, spec, rep, ontology, ctx)
     except Exception as e:  # noqa: BLE001 - a gate must report, not crash, on hostile input
         rep.error("checker_exception", None, f"{type(e).__name__}: {e}")
     finally:
         arc.close()
-    return rep.as_dict()
+    out = rep.as_dict()
+    if deep:
+        out["deep_signal"] = deep_summary(ctx, rep)
+        out["ok"] = out["ok"] and out["deep_signal"]["status"] in ("pass", "not_applicable")
+    return out
 
 
-def _check(arc, spec, rep, ontology):
+def _check(arc, spec, rep, ontology, deep_ctx=None):
     names = set(arc.names())
     if "mzpeak_index.json" not in names:
         rep.error("index_missing", None, "mzpeak_index.json not at archive root (conformance.md)")
@@ -508,7 +541,8 @@ def _check(arc, spec, rep, ontology):
     ranges = {}
     order = sorted((f for f in files if f["name"] in names and f.get("data_kind") in PARQUET_KINDS),
                    key=lambda f: f.get("data_kind") != "metadata")
-    ctx = {"spec": spec, "ranges": ranges, "spaces": spaces, "counts": {}, "ontology": ontology}
+    ctx = {"spec": spec, "ranges": ranges, "spaces": spaces, "counts": {}, "count_unknown": {},
+           "ontology": ontology, **(deep_ctx or {})}
     for f in order:
         pf = open_parquet(arc, f, rep)
         if pf is None:
@@ -635,9 +669,9 @@ def check_column_mapping_paths(pf, f, rep):
                 rep.warn("column_mapping_dangling", f["name"], f"path {cm['path']!r} not in schema")
 
 
-def _scan(pf, columns):
+def _scan(pf, columns, batch_size=BATCH):
     """Bounded batches of the given (possibly nested, dotted) columns."""
-    for b in pf.iter_batches(batch_size=BATCH, columns=columns):
+    for b in pf.iter_batches(batch_size=batch_size, columns=columns):
         yield b
 
 
@@ -834,6 +868,10 @@ def check_signal(pf, f, ctx, prefixes, rep):
                 count_col = e["path"]
                 break
     scan_signal(pf, name, ent, kind, prefix, idx_path, ranks, by_bf, count_col, ctx, rep)
+    if ctx.get("deep") is not None and prefix == "chunk":
+        decoded = deep_signal(pf, f, ent, prefix, entries, ctx, prefixes, rep)
+        if decoded is not None:  # decoded main-axis lengths replace the single-array count
+            ctx["counts"][(ent, kind)], ctx["count_unknown"][(ent, kind)] = decoded
 
 
 def _lex_violations(cols, same):
@@ -949,8 +987,11 @@ def check_point_counts(ctx, files, arc, names, rep):
             continue
         bad = checked = 0
         first_bad = None
+        unknown = ctx["count_unknown"].get((ent, kind), ())
         for b in _scan(pf, ["index", col]):
             for i, v in zip(b.column(0).to_pylist(), b.column(1).to_pylist()):
+                if i in unknown:  # deep audit could not decode every chunk: counted as unchecked there
+                    continue
                 have = counts.get(i, 0)
                 checked += 1
                 # null = not recorded: only an error when points exist for a spectrum (spectra.md MUST)
@@ -963,14 +1004,537 @@ def check_point_counts(ctx, files, arc, names, rep):
             rep.error("count_mismatch", mf["name"], f"{bad} {ent} rows: {col} != points in {kind} (first: index {i}: {v} vs {have})")
 
 
+# ---------------------------------------------------------------- deep signal audit (--deep-signal)
+#
+# Opt-in. For every chunk row of every chunk-layout signal file, decode the main axis according to
+# the row's chunk_encoding (chunked-layout.md "Chunk encodings"), then require every parallel array
+# of that chunk to decode to exactly as many values (signal-data.md "Sorted arrays and axes":
+# arrays shorter or longer than the axis MUST be auxiliary arrays). Columns are grouped by array
+# identity (array_type, array_name, data_type, unit, data_processing_id), the fields a
+# chunk_transform MUST share with the array it encodes; roles come from array-index paths only.
+# What cannot be decoded (unknown CV terms, a missing optional decoder, --deep-max-chunks) is
+# counted as unchecked and makes the deep status "incomplete", never "pass".
+
+BASIC, DELTA, NP_LINEAR, NP_PIC, NP_SLOF, GRID = (
+    "MS:1000576", "MS:1003089", "MS:1002312", "MS:1002313", "MS:1002314", "MS:1003826")
+GRID_LINEAR, GRID_SQRT = "MS:1003824", "MS:1003825"
+MAIN_ENCODINGS = (BASIC, DELTA, NP_LINEAR, GRID)
+EPS = {32: float(np.finfo(np.float32).eps), 64: float(np.finfo(np.float64).eps)}
+DEEP_ERRORS = {
+    "deep_bounds": "decoded main-axis values outside [chunk_start, chunk_end]",
+    "deep_order": "descending steps of the decoded main axis inside a chunk",
+    "deep_start": "chunks whose first decoded value != chunk_start (chunked-layout.md MUST)",
+    "deep_end": "chunks whose last decoded value != chunk_end (inclusive end)",
+    "deep_all_null": "chunks whose decoded main axis is entirely null",
+    "deep_null_run": "runs of three or more nulls in a chunk's main axis (signal-data.md MUST NOT)",
+    "deep_transform_empty": "rows whose chunk_encoding selects an empty or null transform column",
+    "deep_corrupt": "transform payloads that do not decode (Numpress buffer, SLOF byte count)",
+    "deep_grid_invalid": "grid rows with a null struct, empty or null indices, or indices past uint32",
+    "deep_alternative_length": "rows where alternative columns of one array disagree in length",
+    "deep_partial_array": "entities whose array is present in some chunks and absent in others",
+}
+
+try:  # optional: MS-Numpress linear/PIC decoding; the SLOF length needs no decoder
+    import pynumpress
+except ImportError:
+    pynumpress = None
+
+
+def _identity(e):
+    return tuple(e.get(k) for k in ("array_type", "array_name", "data_type", "unit", "data_processing_id"))
+
+
+def _arr(a):
+    return a.combine_chunks() if isinstance(a, pa.ChunkedArray) else a
+
+
+def _list_parts(a):
+    """List array -> (values, valid, parent row, row length, row null)."""
+    a = _arr(a)
+    lens = pc.list_value_length(a)
+    absent = lens.is_null().to_numpy(zero_copy_only=False)
+    lens = lens.fill_null(0).to_numpy(zero_copy_only=False).astype(np.int64)
+    flat = a.flatten()
+    parent = pc.list_parent_indices(a).to_numpy(zero_copy_only=False).astype(np.int64)
+    if flat.null_count:
+        valid = ~flat.is_null().to_numpy(zero_copy_only=False)
+        flat = flat.fill_null(0)
+    else:
+        valid = np.ones(len(flat), bool)
+    return flat.to_numpy(zero_copy_only=False), valid, parent, lens, absent
+
+
+def _float_bits(t):
+    while pa.types.is_list(t) or pa.types.is_large_list(t):
+        t = t.value_type
+    return 32 if pa.types.is_float32(t) else 64
+
+
+def _check_decoded(v, valid, parent, rows, start, end, tol, bad):
+    """Decoded main axis (start included) of `rows`, sorted by row: within [start, end],
+    nondecreasing, first non-null == start and last non-null == end, each within tol[row]."""
+    if not valid.all():
+        v, parent = v[valid], parent[valid]
+    v, p = v.astype(np.float64, copy=False), parent
+    same = p[1:] == p[:-1]
+    bad["deep_all_null"] += len(rows) - (len(p) - int(same.sum()))  # p is sorted by row
+    if not len(v):
+        return
+    t = tol[p]
+    bad["deep_bounds"] += int(((v < start[p] - t) | (v > end[p] + t)).sum())
+    bad["deep_order"] += int((same & (v[1:] < v[:-1])).sum())
+    first, last = np.r_[True, ~same], np.r_[~same, True]
+    bad["deep_start"] += int((np.abs(v[first] - start[p[first]]) > t[first]).sum())
+    bad["deep_end"] += int((np.abs(v[last] - end[p[last]]) > t[last]).sum())
+
+
+def _null_runs(valid, parent):
+    """Runs of >= 3 nulls within one chunk (signal-data.md "Decoding null pairs")."""
+    if len(valid) < 3:
+        return 0
+    z = (~valid).astype(np.int8)
+    same = (parent[2:] == parent[1:-1]) & (parent[1:-1] == parent[:-2])
+    return int((same & (z[2:] + z[1:-1] + z[:-2] == 3)).sum())
+
+
+def _spec_delta_decode(data, start):
+    """null_delta_decode of chunked-layout.md "Delta encoding", None = null."""
+    acc, last = [], start
+    if data and data[0] is None:
+        if len(data) > 1 and data[1] is None:
+            acc.append(start)  # started at a non-null value immediately followed by a null pair
+        last = None
+    else:
+        acc.append(start)
+    for item in data:
+        if item is not None and last is not None:
+            last = item + last
+        else:
+            last = item
+        acc.append(last)
+    return acc
+
+
+def _np_linear(raw):
+    """MS-Numpress linear decode. pynumpress 0.1.5 rejects the reference format's 8-byte (no
+    value) and 12-byte (one value) buffers, so those are read here: an 8-byte big-endian fixed
+    point, then the first value as a 4-byte little-endian integer."""
+    if len(raw) in (8, 12):
+        fp = struct.unpack(">d", raw[:8].tobytes())[0]
+        return np.array([] if len(raw) == 8 else [struct.unpack("<I", raw[8:12].tobytes())[0] / fp])
+    return pynumpress.decode_linear(raw)
+
+
+def _numpress_rows(a, rows, decoder, out_len, bad, keep=None):
+    """Decode Numpress byte lists of `rows`; sets out_len[row]; optionally keeps the values."""
+    vals, _, _, lens, absent = _list_parts(a)
+    offs = np.r_[0, np.cumsum(lens)]
+    for r in rows:
+        raw = vals[offs[r]:offs[r + 1]].astype(np.uint8)
+        try:
+            dec = decoder(raw)
+        except (ValueError, struct.error, ZeroDivisionError):
+            bad["deep_corrupt"] += 1
+            continue
+        out_len[r] = len(dec)
+        if keep is not None:
+            keep.append((r, dec, struct.unpack(">d", raw[:8].tobytes())[0]))
+
+
+def _carrier(a, tx, n, bad):
+    """One column carrying an array: (decoded length, present, unknown) per row.
+    present = non-null and non-empty; unknown = present but not decodable here."""
+    a = _arr(a)
+    if pa.types.is_struct(a.type):  # grid struct: one value per stored index
+        if "indices" not in [a.type.field(i).name for i in range(a.type.num_fields)]:
+            nn = ~a.is_null().to_numpy(zero_copy_only=False)
+            return np.zeros(n, np.int64), nn, nn
+        lens = pc.list_value_length(a.field("indices"))
+        present = ~(a.is_null().to_numpy(zero_copy_only=False) | lens.is_null().to_numpy(zero_copy_only=False))
+        lens = lens.fill_null(0).to_numpy(zero_copy_only=False).astype(np.int64)
+        present &= lens > 0
+        return lens, present, np.zeros(n, bool) if tx in (None, GRID) else present
+    lens = pc.list_value_length(a)
+    present = ~lens.is_null().to_numpy(zero_copy_only=False)
+    lens = lens.fill_null(0).to_numpy(zero_copy_only=False).astype(np.int64)
+    present &= lens > 0
+    none = np.zeros(n, bool)
+    if not tx:
+        return lens, present, none
+    if tx == NP_SLOF:  # 8-byte fixed point, then 2 bytes per value
+        ok = (lens >= 8) & ((lens - 8) % 2 == 0)
+        bad["deep_corrupt"] += int((present & ~ok).sum())
+        return np.where(ok, (lens - 8) // 2, -1), present, none
+    if tx in (NP_LINEAR, NP_PIC) and pynumpress is not None:
+        out = np.full(n, -1, np.int64)
+        dec = _np_linear if tx == NP_LINEAR else pynumpress.decode_pic
+        _numpress_rows(a, np.flatnonzero(present), dec, out, bad)
+        return out, present, none
+    return lens, present, present  # unknown transform or decoder unavailable
+
+
+TDF_MZ_GRID = "MS:1004031"
+TDF_MOBILITY_GRID = "MS:1004030"
+
+
+def _tdf_grid_values(coefficients, indices, term):
+    """Evaluate PSI-MS model coefficients at the selected absolute indices."""
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        if term == TDF_MOBILITY_GRID:
+            c6, c7, intercept, slope = coefficients.T
+            voltage = intercept + slope * indices
+            return voltage / (c7 + c6 * voltage)
+        c0, beta, c2, c3, c4, slope, intercept = coefficients.T
+        clock = slope * indices + intercept
+        root = (clock - c0) / beta
+        for _ in range(8):
+            residual = c0 + beta * root + c2 * root**2 + c3 * root**3 - clock
+            root -= residual / (beta + 2 * c2 * root + 3 * c3 * root**2)
+        # Reject an unsolved root before testing agreement with stored bounds.
+        residual = np.abs(c0 + beta * root + c2 * root**2 + c3 * root**3 - clock)
+        return np.where((root >= 0) & (residual <= 1e-10 * np.maximum(1, np.abs(clock))),
+                        root**2 - c4, np.nan)
+
+
+def _grid_coefficients(values, validity, offsets, lengths, rows, width, bad):
+    shaped = rows[lengths[rows] == width]
+    positions = offsets[shaped, None] + np.arange(width)
+    finite = (validity[positions] & np.isfinite(values[positions])).all(axis=1)
+    bad["deep_grid_invalid"] += len(rows) - int(finite.sum())
+    return shaped[finite], values[positions[finite]]
+
+
+def _deep_secondary_tdf_grid(array, stats, bad):
+    """Check leading and trailing absolute indices of each calibrated mobility list."""
+    array = _arr(array)
+    if not pa.types.is_struct(array.type):
+        return
+    curies = np.asarray(array.field("grid_type").fill_null("").to_pylist(), dtype=object)
+    rows = np.flatnonzero(~array.is_null().to_numpy(zero_copy_only=False) & (curies == TDF_MOBILITY_GRID))
+    if not len(rows):
+        return
+    values, valid, parent, lens, absent = _list_parts(array.field("indices"))
+    ok = ~absent & (lens > 0)
+    if (~valid).any():
+        ok[np.unique(parent[~valid])] = False
+    usable = rows[ok[rows]]
+    bad["deep_grid_invalid"] += len(rows) - len(usable)
+    params, valid_params, _, plens, _ = _list_parts(array.field("parameters"))
+    poff = np.r_[0, np.cumsum(plens)]
+    usable, coefficients = _grid_coefficients(params, valid_params, poff, plens, usable, 4, bad)
+    offset = np.r_[0, np.cumsum(lens)]
+    first, last = values[offset[usable]], values[offset[usable + 1] - 1]
+    endpoints = [_tdf_grid_values(coefficients, idx, TDF_MOBILITY_GRID) for idx in (first, last)]
+    valid = np.isfinite(endpoints[0]) & np.isfinite(endpoints[1])
+    bad["deep_grid_invalid"] += int((~valid).sum())
+    stats["tdf_secondary_mobility_endpoint_chunks"] += int(valid.sum())
+
+
+def _deep_grid(a, rows, start, end, L, n, prefixes, info, bad, unchecked):
+    """Validate open grids and endpoints of calibrated timsTOF grids."""
+    a = _arr(a)
+    vals, valid, parent, lens, absent = _list_parts(a.field("indices"))
+    ok = ~a.is_null().to_numpy(zero_copy_only=False) & ~absent & (lens > 0)
+    if (~valid).any():
+        ok[np.unique(parent[~valid])] = False
+    offs = np.r_[0, np.cumsum(lens)]
+    cum = np.cumsum(vals.astype(np.int64))  # exact: integer deltas, restarted per row below
+    absidx = cum - np.r_[0, cum][offs[:-1]][parent]
+    if len(absidx):
+        ok[np.unique(parent[absidx > 0xFFFFFFFF])] = False
+    bad["deep_grid_invalid"] += int((~ok[rows]).sum())
+    rows = rows[ok[rows]]
+    L[rows] = lens[rows]
+    gt = np.asarray(a.field("grid_type").fill_null("").to_pylist(), dtype=object)
+    pv, pvalid, _, plens, _ = _list_parts(a.field("parameters"))
+    poffs = np.r_[0, np.cumsum(plens)]
+    for curie, c in Counter(gt[rows].tolist()).items():
+        m = CURIE.match(curie)
+        if m:
+            prefixes[m.group(1)] += c
+        info[f"grid_type:{curie}"] += c
+    for term, width in ((TDF_MZ_GRID, 7), (TDF_MOBILITY_GRID, 4)):
+        selected = rows[gt[rows] == term]
+        selected, params = _grid_coefficients(pv, pvalid, poffs, plens, selected, width, bad)
+        if not len(selected):
+            continue
+        first = absidx[offs[selected]].astype(np.float64)
+        last = absidx[offs[selected + 1] - 1].astype(np.float64)
+        left, right = (_tdf_grid_values(params, q, term) for q in (first, last))
+        finite = np.isfinite(left) & np.isfinite(right)
+        bad["deep_grid_invalid"] += int((~finite).sum())
+        bad["deep_order"] += int((finite & (right < left)).sum())
+        for name, actual, bound in (
+            ("deep_start", left, start[selected]),
+            ("deep_end", right, end[selected]),
+        ):
+            # Allow round-off in stored Float32 bounds, without slipping to a grid step.
+            scale = np.maximum(1, np.maximum(np.abs(actual), np.abs(bound)))
+            close = np.abs(actual - bound) <= 1e-6 * scale
+            bad[name] += int((finite & ~close).sum())
+            if finite.any():
+                metric = "tdf_grid_max_edge_error"
+                info[metric] = max(info[metric], float(np.max(np.abs(actual[finite] - bound[finite]))))
+        info[f"tdf_grid_endpoint_chunks:{term}"] += int(finite.sum())
+    rows = rows[~np.isin(gt[rows], [TDF_MZ_GRID, TDF_MOBILITY_GRID])]
+    open_model = np.isin(gt[rows], [GRID_LINEAR, GRID_SQRT]) & (plens[rows] >= 2) & (plens[rows] <= 3)
+    for curie, c in Counter(gt[rows[~open_model]].tolist()).items():
+        unchecked(f"grid_model_unknown:{curie}", c)  # length verified, values not
+    rows = rows[open_model]
+    if not len(rows):
+        return
+    coef = np.zeros((4, n))
+    coef[0, rows] = pv[poffs[rows]]
+    coef[1, rows] = pv[poffs[rows] + 1]
+    coef[2, rows] = np.where(plens[rows] == 3, pv[np.minimum(poffs[rows] + 2, len(pv) - 1)], 1.0)
+    coef[3, rows] = gt[rows] == GRID_SQRT
+    sel = np.zeros(n, bool)
+    sel[rows] = True
+    sel = sel[parent]
+    p, i = parent[sel], absidx[sel].astype(np.float64)
+    # chunked-layout.md: linear (a + b i) / s; square root: sqrt(v s) = a + b i
+    lin = coef[0, p] + coef[1, p] * i
+    dec = np.where(coef[3, p] > 0, lin * lin, lin) / coef[2, p]
+    # lossy by design: allow one grid step at the chunk's first index, at least 1e-6 relative
+    i0 = absidx[offs[rows]].astype(np.float64)
+    l0, l1 = coef[0, rows] + coef[1, rows] * i0, coef[0, rows] + coef[1, rows] * (i0 + 1)
+    step = np.abs(np.where(coef[3, rows] > 0, l1 * l1 - l0 * l0, l1 - l0) / coef[2, rows])
+    tol = np.zeros(n)
+    tol[rows] = np.maximum(step, 1e-6 * np.maximum(np.abs(start[rows]), np.abs(end[rows])))
+    _check_decoded(dec, np.ones(len(dec), bool), p, rows, start, end, tol, bad)
+    first, last = np.r_[True, p[1:] != p[:-1]], np.r_[p[1:] != p[:-1], True]
+    info["grid_rows_decoded"] += len(rows)
+    info["grid_max_edge_error"] = max(info["grid_max_edge_error"], float(max(
+        np.abs(dec[first] - start[p[first]]).max(), np.abs(dec[last] - end[p[last]]).max())))
+
+
+def deep_signal(pf, f, ent, prefix, entries, ctx, prefixes, rep):
+    """Returns ({entity: decoded points}, {entities whose count is unknown}), or None when
+    --deep-max-chunks stopped early (the shallow full-scan count then stays in force)."""
+    name, max_rows = f["name"], ctx["deep_max_chunks"]
+    info = ctx["deep"].setdefault(name, Counter())
+    root = pf.schema_arrow.field(prefix).type
+    by_bf = defaultdict(list)
+    for e in entries:
+        by_bf[e["buffer_format"]].append(e)
+    main = by_bf["chunk_values"][0]
+    main_tx, groups = defaultdict(list), defaultdict(list)
+    for e in by_bf["chunk_transform"]:
+        if _identity(e) == _identity(main):
+            main_tx[e.get("transform")].append(e["path"])
+        else:
+            groups[_identity(e)].append((e["path"], e.get("transform")))
+    for e in by_bf["chunk_secondary"]:
+        groups[_identity(e)].append((e["path"], e.get("transform")))
+    for tx, paths in main_tx.items():
+        if len(paths) > 1:
+            rep.error("deep_main_transform_duplicate", name, f"{len(paths)} main-axis {tx} columns {paths}")
+    info["secondary_arrays"] = len(groups)
+    info["secondary_columns"] = sum(map(len, groups.values()))
+    idx_path = f"{prefix}.{ent}_index"
+    cs, ce, cenc = (by_bf[k][0]["path"] for k in ("chunk_start", "chunk_end", "chunk_encoding"))
+    cols = list(dict.fromkeys([idx_path, cs, ce, cenc, main["path"]] + [p for ps in main_tx.values() for p in ps]
+                              + [p for ms in groups.values() for p, _ in ms]))
+    bits = _float_bits(root.field(main["path"].split(".", 1)[1]).type)
+    counts, unknown_ent, bad, carry = Counter(), set(), Counter(), {}
+    seen = 0
+    first_mismatch = None
+
+    def unchecked(reason, k):
+        if k:
+            rep.counts[f"deep_unchecked:{reason}"] += int(k)
+            info[f"unchecked:{reason}"] += int(k)
+
+    for b in _scan(pf, cols, DEEP_BATCH):
+        if max_rows is not None:
+            if seen >= max_rows:
+                break
+            b = b.slice(0, max_rows - seen)
+        n = b.num_rows
+        if not n:
+            continue
+        iv = _field(b, idx_path).fill_null(0).to_numpy(zero_copy_only=False).astype(np.uint64)
+        start = _field(b, cs).cast(pa.float64()).fill_null(np.nan).to_numpy(zero_copy_only=False)
+        end = _field(b, ce).cast(pa.float64()).fill_null(np.nan).to_numpy(zero_copy_only=False)
+        if np.isnan(start).any() or np.isnan(end).any():
+            rep.error("deep_bounds_null", name, f"{int(np.isnan(start).sum() + np.isnan(end).sum())} null/NaN chunk bounds")
+        ea = _arr(_field(b, cenc))
+        if ea.null_count:
+            rep.error("deep_encoding_null", name, f"{ea.null_count} rows without chunk_encoding (signal-data.md: always a string)")
+        enc = np.asarray(ea.fill_null("").to_pylist(), dtype=object)
+        for curie, c in Counter(enc.tolist()).items():
+            info[f"encoding:{curie}"] += c
+            m = CURIE.match(curie)
+            if m:
+                prefixes[m.group(1)] += c  # CURIEs inside Parquet values need cv_list too
+            elif curie:
+                rep.error("deep_encoding_curie", name, f"chunk_encoding {curie!r} is not a CURIE")
+        span = np.maximum(np.maximum(np.abs(start), np.abs(end)), 1.0)
+        L = np.full(n, -1, np.int64)  # decoded main-axis length, -1 = unknown
+        mv, mvalid, mp, mlens, _ = _list_parts(_field(b, main["path"]))
+        bd = (enc == BASIC) | (enc == DELTA)
+        if (~bd & (mlens > 0)).any():
+            rep.warn("deep_values_not_empty", name, f"{int((~bd & (mlens > 0)).sum())} transform-encoded rows with non-empty {main['path']} (chunked-layout.md should be empty)")
+        rownull = np.bincount(mp[~mvalid], minlength=n) > 0
+        zero_tol = np.zeros(n)
+        # basic / delta without nulls: vectorized. The start point is excluded from the values.
+        for code in (BASIC, DELTA):
+            rows = np.flatnonzero((enc == code) & ~rownull)
+            if not len(rows):
+                continue
+            L[rows] = mlens[rows] + 1
+            s = (enc[mp] == code) & ~rownull[mp]
+            p, v = mp[s], mv[s].astype(np.float64)
+            if code == BASIC:
+                o = np.argsort(np.r_[rows, p], kind="stable")
+                _check_decoded(np.r_[start[rows], v][o], np.ones(len(o), bool), np.r_[rows, p][o],
+                               rows, start, end, zero_tol, bad)
+            else:
+                # nondecreasing <=> no negative delta; start + sum == end within the rounding bound
+                # of encoding plus sequential decoding, 2 (L + 1) eps max|x|
+                bad["deep_order"] += int((v < 0).sum())
+                err = np.abs(start[rows] + np.bincount(p, weights=v, minlength=n)[rows] - end[rows])
+                bad["deep_end"] += int((err > 2 * (L[rows] + 1) * EPS[bits] * span[rows]).sum())
+                info["delta_max_end_error"] = max(info["delta_max_end_error"], float(err.max()))
+        # basic / delta with null marking: the spec's reference decoder, row by row
+        rows = np.flatnonzero(bd & rownull)
+        if len(rows):
+            info["chunks_null_marked"] += len(rows)
+            ml = _arr(_field(b, main["path"]))
+            dv, dp = [], []
+            for r in rows:
+                data = ml[int(r)].as_py() or []
+                dec = _spec_delta_decode(data, float(start[r])) if enc[r] == DELTA else [float(start[r])] + data
+                L[r] = len(dec)
+                dv += [np.nan if x is None else x for x in dec]
+                dp += [r] * len(dec)
+            dv, dp = np.asarray(dv, float), np.asarray(dp, np.int64)
+            ok = ~np.isnan(dv)
+            bad["deep_null_run"] += _null_runs(ok, dp)
+            tol = np.where(bd & rownull, 2 * (L + 1) * EPS[bits] * span, 0.0)
+            _check_decoded(dv, ok, dp, rows, start, end, tol, bad)
+        # Numpress linear: the axis is the MS:1002312 transform column; the start is included
+        rows = np.flatnonzero(enc == NP_LINEAR)
+        if len(rows):
+            if not main_tx.get(NP_LINEAR):
+                rep.error("deep_transform_missing", name, f"{len(rows)} MS:1002312 rows but no chunk_transform MS:1002312 with the chunk_values identity")
+            elif pynumpress is None:
+                unchecked("numpress_decoder_unavailable", len(rows))
+            else:
+                ta = _field(b, main_tx[NP_LINEAR][0])
+                present = _carrier(ta, None, n, bad)[1]
+                bad["deep_transform_empty"] += int((~present[rows]).sum())
+                kept = []
+                _numpress_rows(ta, rows[present[rows]], _np_linear, L, bad, kept)
+                if kept:
+                    tol = np.zeros(n)
+                    for r, dec, fp in kept:
+                        tol[r] = 1.0 / fp if fp > 0 else np.inf  # one fixed-point quantum
+                    done = np.array([k[0] for k in kept])
+                    _check_decoded(np.concatenate([k[1] for k in kept]), np.ones(sum(len(k[1]) for k in kept), bool),
+                                   np.concatenate([np.full(len(k[1]), k[0]) for k in kept]), done, start, end, tol, bad)
+                    info["numpress_rows_decoded"] += len(kept)
+        # grid: the axis is the MS:1003826 transform struct; first index absolute, then deltas
+        rows = np.flatnonzero(enc == GRID)
+        if len(rows):
+            if not main_tx.get(GRID):
+                rep.error("deep_transform_missing", name, f"{len(rows)} MS:1003826 rows but no chunk_transform MS:1003826 with the chunk_values identity")
+            else:
+                _deep_grid(_field(b, main_tx[GRID][0]), rows, start, end, L, n, prefixes, info, bad, unchecked)
+        for curie, c in Counter(enc[~np.isin(enc, MAIN_ENCODINGS)].tolist()).items():
+            unchecked(f"encoding_unknown:{curie or 'null'}", c)  # unrecognized CV terms are ignored
+        for tx, ps in main_tx.items():  # alternatives not selected by chunk_encoding should be empty
+            for p in ps:
+                stray = _carrier(_field(b, p), None, n, bad)[1] & (enc != tx)
+                if stray.any():
+                    rep.warn("deep_alternative_not_empty", name, f"{int(stray.sum())} rows with non-empty {p} not selected by chunk_encoding")
+        info["chunks"] += n
+        info["chunks_main_decoded"] += int((L >= 0).sum())
+        # parallel arrays, one identity group at a time
+        u, inv = np.unique(iv, return_inverse=True)
+        rows_per_ent = np.bincount(inv)
+        for gkey, members in groups.items():
+            glen = np.full(n, -1, np.int64)
+            carriers = np.zeros(n, np.int64)
+            has = np.zeros(n, bool)
+            for p, tx in members:
+                array = _field(b, p)
+                lens, present, unknown = _carrier(array, tx, n, bad)
+                if tx == GRID:
+                    _deep_secondary_tdf_grid(array, info, bad)
+                if tx and not (tx in (NP_SLOF, GRID) or (tx in (NP_LINEAR, NP_PIC) and pynumpress)):
+                    unchecked(f"{'decoder_unavailable' if tx in (NP_LINEAR, NP_PIC) else 'transform_unknown'}:{tx}", int(unknown.sum()))
+                carriers += present
+                has |= present
+                known = present & ~unknown & (lens >= 0)
+                bad["deep_alternative_length"] += int((known & (glen >= 0) & (glen != lens)).sum())
+                glen = np.where(known & (glen < 0), lens, glen)
+                if not tx:
+                    info["secondary_null_values"] += _arr(_field(b, p)).flatten().null_count
+            if (carriers > 1).any():
+                rep.warn("deep_alternative_duplicate", name, f"{int((carriers > 1).sum())} rows carry {gkey[1]!r} in more than one column (chunked-layout.md SHOULD one)")
+            check = (glen >= 0) & (L >= 0)
+            mism = check & (glen != L)
+            info["parallel_lengths_checked"] += int(check.sum())
+            unchecked("main_axis_unknown", int((has & (L < 0)).sum()))
+            unchecked("secondary_unknown", int((has & (glen < 0) & (L >= 0)).sum()))
+            if mism.any():
+                bad["deep_length"] += int(mism.sum())
+                r = int(np.flatnonzero(mism)[0])
+                first_mismatch = first_mismatch or (gkey[1], seen + r, int(iv[r]), int(glen[r]), int(L[r]))
+            # present in some chunks of an entity and absent in others -> not parallel to the axis
+            pres = np.bincount(inv, weights=has).astype(np.int64)
+            tot = rows_per_ent.copy()
+            if gkey in carry and carry[gkey][0] == u[0]:
+                pres[0] += carry[gkey][1]
+                tot[0] += carry[gkey][2]
+            bad["deep_partial_array"] += int(((pres[:-1] > 0) & (pres[:-1] < tot[:-1])).sum())
+            carry[gkey] = (u[-1], int(pres[-1]), int(tot[-1]))
+        counts.update(dict(zip(u.tolist(), np.bincount(inv, weights=np.maximum(L, 0)).astype(np.int64).tolist())))
+        unknown_ent.update(np.unique(iv[L < 0]).tolist())
+        seen += n
+    bad["deep_partial_array"] += sum(0 < p < t for _, p, t in carry.values())
+    if max_rows is not None:
+        unchecked("sample_limit", pf.metadata.num_rows - seen)
+    if bad["deep_length"]:
+        arr, r, e, have, want = first_mismatch
+        rep.error("deep_parallel_length", name, f"{bad['deep_length']} chunks where an array's decoded length differs from the main axis "
+                  f"(first: {arr!r}, row {r}, {ent}_index {e}: {have} vs {want})")
+    for code, msg in DEEP_ERRORS.items():
+        if bad[code]:
+            rep.error(code, name, f"{bad[code]} {msg}")
+    for k, v in bad.items():
+        rep.counts[f"deep:{k}"] += v
+    rep.counts["deep_chunks_audited"] += seen
+    if seen < pf.metadata.num_rows:
+        return None
+    unchecked("entity_count_unknown", len(unknown_ent))
+    return counts, unknown_ent
+
+
+def deep_summary(ctx, rep):
+    unchecked = sum(v for k, v in rep.counts.items() if k.startswith("deep_unchecked:"))
+    errors = sum(v for k, v in rep.counts.items() if k.startswith("error:deep_") or k == "error:checker_exception")
+    files = {k: dict(sorted(v.items())) for k, v in ctx["deep"].items()}
+    status = "fail" if errors else "incomplete" if unchecked else "pass" if files else "not_applicable"
+    return {"status": status, "unchecked_items": unchecked, "files": files,
+            "numpress_decoder": f"pynumpress {getattr(pynumpress, '__version__', '')}".strip() if pynumpress else None}
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--spec", required=True, help="pinned mzPeak specification checkout")
     ap.add_argument("--json", help="write the machine-readable report here")
     ap.add_argument("--obo", action="append", default=[], metavar="PATH",
                     help="local ontology snapshot for signal CURIE validation (repeatable)")
+    ap.add_argument("--deep-signal", action="store_true",
+                    help="decode every chunk and verify parallel array lengths and main-axis bounds")
+    ap.add_argument("--deep-max-chunks", type=int, metavar="N",
+                    help="with --deep-signal: audit only the first N chunk rows per file (rest: unchecked)")
     ap.add_argument("archives", nargs="+", metavar="ARCHIVE")
     a = ap.parse_args(argv)
+    if a.deep_max_chunks is not None and (not a.deep_signal or a.deep_max_chunks < 0):
+        ap.error("--deep-max-chunks needs --deep-signal and N >= 0")
     spec = Spec(a.spec)
     try:
         ontology = SignalOntology(a.obo) if a.obo else None
@@ -982,10 +1546,17 @@ def main(argv=None):
         out["obo"] = [str(Path(path).resolve()) for path in a.obo]
     # a spec whose $refs don't resolve can't validate anything: report and stop
     for p in ([] if spec.ref_errors else a.archives):
-        out["archives"].append(check_archive(p, spec, ontology))
+        out["archives"].append(check_archive(p, spec, ontology, a.deep_signal, a.deep_max_chunks))
     out["ok"] = not spec.ref_errors and all(r["ok"] for r in out["archives"])
     for r in out["archives"]:
-        print(f"{'PASS' if r['ok'] else 'FAIL'} {r['archive']}  errors={r['n_errors']} warnings={r['n_warnings']}")
+        verdict = "PASS" if r["ok"] else "FAIL" if r["n_errors"] else "INCOMPLETE"
+        deep = r.get("deep_signal")
+        extra = f" deep={deep['status']} unchecked_items={deep['unchecked_items']}" if deep else ""
+        print(f"{verdict} {r['archive']}  errors={r['n_errors']} warnings={r['n_warnings']}{extra}")
+        if deep:
+            for k, v in sorted(r["counts"].items()):
+                if k.startswith("deep_unchecked:"):
+                    print(f"  U {k[len('deep_unchecked:'):]}: {v}")
         for e in r["errors"]:
             print(f"  E {e['code']} [{e['member']}] {e['message']}")
     for e in spec.ref_errors:
@@ -994,7 +1565,9 @@ def main(argv=None):
         Path(a.json).write_text(json.dumps(out, indent=2, default=str))
     if spec.ref_errors:
         return 2
-    return 0 if out["ok"] else 1
+    if out["ok"]:
+        return 0
+    return 1 if any(r["n_errors"] for r in out["archives"]) else 3
 
 
 if __name__ == "__main__":
