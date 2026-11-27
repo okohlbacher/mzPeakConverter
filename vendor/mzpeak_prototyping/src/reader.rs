@@ -2428,11 +2428,6 @@ pub trait MzPeakSpectrumFacet: Sized {
             }
         }
 
-        if first != last {
-            // The join cursor advances across spectrum IDs. Preserve the row order
-            // within each spectrum even if the side table interleaves different IDs.
-            decoder.selected_ions.sort_by_key(|ion| ion.0);
-        }
         Ok(decoder.finish())
     }
 

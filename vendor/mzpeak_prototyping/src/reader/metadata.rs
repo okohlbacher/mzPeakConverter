@@ -1201,10 +1201,8 @@ impl<'a, T: ReaderFacetMetadataLike + 'a> SpectrumMetadataDecoder<'a, T> {
 /// into a shared component. An implementation detail of [`SpectrumMetadataReader`] and
 /// [`ChromatogramMetadataReader`].
 struct PrecursorSelectedIonAssembler {
-    pub precursors: Vec<DoubleIndexed<Precursor>>,
-    pub selected_ions: Vec<DoubleIndexed<SelectedIon>>,
-    last_precursor_i: usize,
-    spec_idx_match: Option<usize>,
+    precursors: Vec<DoubleIndexed<Precursor>>,
+    selected_ions: Vec<DoubleIndexed<SelectedIon>>,
 }
 
 impl PrecursorSelectedIonAssembler {
@@ -1212,117 +1210,44 @@ impl PrecursorSelectedIonAssembler {
         precursors: Vec<DoubleIndexed<Precursor>>,
         selected_ions: Vec<DoubleIndexed<SelectedIon>>,
     ) -> Self {
-        Self {
-            precursors,
-            selected_ions,
-            last_precursor_i: 0,
-            spec_idx_match: None,
-        }
-    }
-
-    fn sort_precursors(&mut self) {
-        // STABLE: the key is not unique. A spectrum with several precursors (dia-PASEF writes two
-        // per MS2 frame; SPS-MS3 writes more) has the SAME (source_index, secondary_index) on each,
-        // so an unstable sort reorders them against the row order they were read in — the order the
-        // selected ions are matched against below. (A DDA-PASEF archive round-tripped to mzML emitted
-        // a frame's precursors back to front; the reversed traversal in `finish` kept doing so after
-        // this sort was made stable, and is gone too.) The secondary key only ties today because
-        // `visit_precursor_index` never stores it (reader/visitor.rs); once it does, this sort can
-        // move a precursor across a sibling with a different parent, and the positional ion pairing
-        // in `build` would follow the new order, not the rows'.
-        self.precursors.sort_by(|a, b| {
-            a.source_index()
-                .cmp(&b.source_index())
-                .then(a.secondary_index().cmp(&b.secondary_index()))
-        });
+        Self { precursors, selected_ions }
     }
 
     pub fn build(mut self) -> Vec<DoubleIndexed<Precursor>> {
-        self.sort_precursors();
-
-        // The join key `(source_index, precursor_index)` is NOT unique: a spectrum with several
-        // precursors (dia-PASEF writes two per MS2 frame) repeats the same pair on each row, so the
-        // scan below matches the FIRST of them every time and one precursor collected every ion
-        // while its siblings got none. Where a spectrum's precursor and selected-ion counts agree,
-        // one ion per precursor in row order is the only reading the archive supports, so pair them
-        // positionally. Where they differ — one precursor with several ions (SPS-MS3), or ions
-        // missing — nothing is assumed and the original scan runs unchanged.
-        let mut prec_rows: HashMap<u64, Vec<usize>> = HashMap::new();
-        for (i, DoubleIndexed(spec_i, _, _)) in self.precursors.iter().enumerate() {
-            prec_rows.entry(*spec_i).or_default().push(i);
+        let mut precursor_rows: HashMap<u64, Vec<usize>> = HashMap::new();
+        for (row, precursor) in self.precursors.iter().enumerate() {
+            precursor_rows.entry(precursor.0).or_default().push(row);
         }
         let mut ion_counts: HashMap<u64, usize> = HashMap::new();
-        for DoubleIndexed(spec_i, _, _) in self.selected_ions.iter() {
-            *ion_counts.entry(*spec_i).or_default() += 1;
+        for ion in &self.selected_ions {
+            *ion_counts.entry(ion.0).or_default() += 1;
         }
-        let paired: HashMap<u64, &Vec<usize>> = prec_rows
-            .iter()
-            .filter(|(spec_i, rows)| rows.len() > 1 && ion_counts.get(spec_i) == Some(&rows.len()))
-            .map(|(spec_i, rows)| (*spec_i, rows))
-            .collect();
-        let mut seen_ions: HashMap<u64, usize> = HashMap::new();
+        let mut seen: HashMap<u64, usize> = HashMap::new();
+        for DoubleIndexed(source, parent, ion) in self.selected_ions {
+            let Some(rows) = precursor_rows.get(&source) else { continue };
+            let ordinal = seen.entry(source).or_default();
+            let positional = (rows.len() == ion_counts[&source]).then(|| rows[*ordinal]);
+            *ordinal += 1;
 
-        self.last_precursor_i = 0;
-        let n = self.precursors.len();
-        for DoubleIndexed(spec_idx, prec_idx, si) in self.selected_ions.iter().cloned() {
-            if let Some(rows) = paired.get(&spec_idx) {
-                let slot = seen_ions.entry(spec_idx).or_default();
-                let row = rows[*slot];
-                *slot += 1;
-                if let Some(DoubleIndexed(_, _, prec)) = self.precursors.get_mut(row) {
-                    prec.add_ion(si);
-                    self.last_precursor_i = row;
-                    continue;
+            // An explicit, unique key identifies the precursor regardless of row
+            // order or the number of ions from it. Repeated or absent keys in
+            // legacy archives retain the row-order fallback within that spectrum.
+            let owner = if let Some(parent) = parent {
+                let mut exact = rows.iter().copied().filter(|&row| self.precursors[row].1 == Some(parent));
+                match (exact.next(), exact.next()) {
+                    (Some(row), None) => Some(row),
+                    (Some(row), Some(_)) => positional.filter(|&p| self.precursors[p].1 == Some(parent)).or(Some(row)),
+                    (None, _) => positional.filter(|&p| self.precursors[p].1.is_none())
+                        .or_else(|| rows.iter().copied().find(|&row| self.precursors[row].1.is_none())),
                 }
-            }
-            let (spec_idx, prec_idx, si) = (spec_idx, prec_idx, si);
-            let mut si = Some(si);
-            let mut hit = false;
-            self.spec_idx_match = None;
-            for precursor_i in self.last_precursor_i..n {
-                if let Some(DoubleIndexed(precursor_rec_spec_i, precursor_rec_prec_i, prec)) =
-                    self.precursors.get_mut(precursor_i)
-                {
-                    if *precursor_rec_spec_i == spec_idx {
-                        self.spec_idx_match = Some(precursor_i);
-                    }
-                    if (*precursor_rec_spec_i) == spec_idx && (*precursor_rec_prec_i) == prec_idx {
-                        self.last_precursor_i = precursor_i;
-                        prec.add_ion(si.take().unwrap());
-                        hit = true;
-                        break;
-                    } else if *precursor_rec_spec_i > spec_idx {
-                        if !hit {
-                            log::debug!(
-                                "Fallback assignment of selected ion {spec_idx}:{prec_idx:?}:{si:?}"
-                            );
-                            if let Some(spec_idx_match) = self.spec_idx_match {
-                                if let Some(DoubleIndexed(_, _, prec)) = self.precursors.get_mut(spec_idx_match)
-                                {
-                                    prec.add_ion(si.take().unwrap());
-                                    self.last_precursor_i = spec_idx_match;
-                                }
-                            }
-                            hit = true;
-                        }
-                        break;
-                    }
-                }
-            }
-            if !hit && si.is_some() {
-                if let Some(spec_idx_match) = self.spec_idx_match {
-                    log::debug!(
-                        "Fallback assignment of selected ion {spec_idx}:{prec_idx:?}:{si:?}"
-                    );
-                    if let Some(DoubleIndexed(_, _, prec)) = self.precursors.get_mut(spec_idx_match) {
-                        prec.add_ion(si.take().unwrap());
-                        self.last_precursor_i = spec_idx_match;
-                    }
-                } else {
-                    log::debug!(
-                        "Did not find an owner for selected ion {spec_idx}:{prec_idx:?}:{si:?}"
-                    )
-                }
+            } else {
+                positional.or_else(|| rows.iter().copied().find(|&row| self.precursors[row].1.is_none()))
+                    .or_else(|| rows.first().copied())
+            };
+            if let Some(row) = owner {
+                self.precursors[row].2.add_ion(ion);
+            } else {
+                log::debug!("Selected ion names an absent precursor {source}:{parent:?}");
             }
         }
         self.precursors

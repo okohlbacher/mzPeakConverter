@@ -1368,8 +1368,7 @@ where
             if arr.is_null(i) {
                 continue;
             };
-            let mut v = arr.value(i);
-            let _ = descr.secondary_index_mut().insert(&mut v);
+            descr.1 = Some(arr.value(i));
         }
     }
 }
