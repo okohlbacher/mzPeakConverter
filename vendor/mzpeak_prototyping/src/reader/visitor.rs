@@ -3047,6 +3047,7 @@ mod promoted_parameter_tests {
 
 #[cfg(test)]
 mod marker_and_scan_unit_tests {
+    use arrow::array::UInt64Array;
     use std::sync::Arc;
 
     use arrow::datatypes::{Field, Fields};
@@ -3150,11 +3151,17 @@ mod marker_and_scan_unit_tests {
         let mut columns = vec![
             (
                 Arc::new(Field::new("source_index", DataType::UInt64, false)),
-                Arc::new(UInt64Array::from(vec![0, 1, 2, 3])) as ArrayRef,
+                Arc::new(UInt64Array::from(vec![0, 1, 2, 3, 4])) as ArrayRef,
             ),
             (
                 Arc::new(Field::new("scan_start_time", DataType::Float64, true)),
-                Arc::new(Float64Array::from(vec![Some(2.0), Some(120.0), Some(1.5), None])) as ArrayRef,
+                Arc::new(Float64Array::from(vec![
+                    Some(2.0),
+                    Some(120.0),
+                    Some(1.5),
+                    Some(60000.0),
+                    None,
+                ])) as ArrayRef,
             ),
         ];
         if let Some(units) = units {
@@ -3172,7 +3179,7 @@ mod marker_and_scan_unit_tests {
             )
             .with_unit(unit),
         ]);
-        let mut descriptions = vec![Indexed::<ScanEvent>::default(); 4];
+        let mut descriptions = vec![Indexed::<ScanEvent>::default(); 5];
         for d in descriptions.iter_mut() {
             d.1.start_time = -1.0;
         }
@@ -3187,13 +3194,14 @@ mod marker_and_scan_unit_tests {
             Some("UO:0000010"),
             None,
             Some("UO:0000028"),
+            Some("UO:0000010"),
         ]));
         let path = PathOrCURIE::Path(vec!["scan_start_time_unit".into()]);
         // A row without a unit is read in minutes; a null time stays unset.
-        assert_eq!(scan_start_times(path, Some(units)), [2.0, 2.0, 1.5, -1.0]);
+        assert_eq!(scan_start_times(path, Some(units)), [2.0, 2.0, 1.5, 1.0, -1.0]);
 
         let seconds = PathOrCURIE::CURIE(curie!(UO:0000010));
-        assert_eq!(scan_start_times(seconds, None), [2.0 / 60.0, 2.0, 1.5 / 60.0, -1.0]);
-        assert_eq!(scan_start_times(PathOrCURIE::None, None), [2.0, 120.0, 1.5, -1.0]);
+        assert_eq!(scan_start_times(seconds, None), [2.0 / 60.0, 2.0, 1.5 / 60.0, 1000.0, -1.0]);
+        assert_eq!(scan_start_times(PathOrCURIE::None, None), [2.0, 120.0, 1.5, 60000.0, -1.0]);
     }
 }
