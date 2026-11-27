@@ -1947,7 +1947,7 @@ impl VisitorBase for PrecursorBuilder {
 #[derive(Default, Debug)]
 pub struct SelectedIonBuilder {
     source_index: UInt64Builder,
-    spectrum_identifiers: bool,
+    precursor_ordinals: bool,
     next_ion_index: u64,
     ion_index: UInt64Builder,
     precursor_ordinal: UInt32Builder,
@@ -1964,7 +1964,7 @@ pub struct SelectedIonBuilder {
 
 impl SelectedIonBuilder {
     fn for_spectra() -> Self {
-        Self { spectrum_identifiers: true, ..Self::default() }
+        Self { precursor_ordinals: true, ..Self::default() }
     }
 
     pub fn extend_extra_fields(
@@ -1994,8 +1994,8 @@ impl ArrayBuilder for SelectedIonBuilder {
             self.parameters.finish(),
         ];
 
-        if self.spectrum_identifiers {
-            arrays.push(Arc::new(self.ion_index.finish()));
+        arrays.push(Arc::new(self.ion_index.finish()));
+        if self.precursor_ordinals {
             arrays.push(Arc::new(self.precursor_ordinal.finish()));
         }
         finish_extra!(self, arrays);
@@ -2017,8 +2017,8 @@ impl ArrayBuilder for SelectedIonBuilder {
             self.parameters.finish_cloned(),
         ];
 
-        if self.spectrum_identifiers {
-            arrays.push(Arc::new(self.ion_index.finish_cloned()));
+        arrays.push(Arc::new(self.ion_index.finish_cloned()));
+        if self.precursor_ordinals {
             arrays.push(Arc::new(self.precursor_ordinal.finish_cloned()));
         }
         finish_cloned_extra!(self, arrays);
@@ -2032,9 +2032,9 @@ impl ArrayBuilder for SelectedIonBuilder {
 impl StructVisitor<(u64, Option<u64>, Option<u32>, &mzdata::spectrum::SelectedIon)> for SelectedIonBuilder {
     fn append_value(&mut self, item: &(u64, Option<u64>, Option<u32>, &mzdata::spectrum::SelectedIon)) -> bool {
         let (i, j, ordinal, item) = item;
-        if self.spectrum_identifiers {
-            self.ion_index.append_value(self.next_ion_index);
-            self.next_ion_index += 1;
+        self.ion_index.append_value(self.next_ion_index);
+        self.next_ion_index += 1;
+        if self.precursor_ordinals {
             self.precursor_ordinal.append_option(*ordinal);
         }
         self.source_index.append_value(*i);
@@ -2099,8 +2099,8 @@ impl VisitorBase for SelectedIonBuilder {
             field!("ion_mobility_type", self.ion_mobility_type.as_struct_type()),
         ];
         fields.extend(self.parameters.fields());
-        if self.spectrum_identifiers {
-            fields.push(field!("selected_ion_index", DataType::UInt64));
+        fields.push(field!("selected_ion_index", DataType::UInt64));
+        if self.precursor_ordinals {
             fields.push(field!(crate::param::PRECURSOR_ORDINAL_COLUMN, DataType::UInt32));
         }
         for e in self.extra.iter() {
@@ -2111,8 +2111,8 @@ impl VisitorBase for SelectedIonBuilder {
 
     fn append_null(&mut self) {
         self.source_index.append_null();
-        if self.spectrum_identifiers {
-            self.ion_index.append_null();
+        self.ion_index.append_null();
+        if self.precursor_ordinals {
             self.precursor_ordinal.append_null();
         }
         self.precursor_index.append_null();
@@ -2145,7 +2145,7 @@ impl VisitorBase for SelectedIonBuilder {
                 Unit::DetectorCounts
             ),
         ]);
-        if self.spectrum_identifiers {
+        if self.precursor_ordinals {
             cols.push(MetadataColumn::new(
                 crate::param::PRECURSOR_ORDINAL_NAME.to_owned(),
                 vec![crate::param::PRECURSOR_ORDINAL_COLUMN.to_owned()],

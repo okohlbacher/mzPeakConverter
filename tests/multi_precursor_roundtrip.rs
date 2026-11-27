@@ -203,3 +203,55 @@ fn unequal_ion_counts_survive_repeated_absent_and_filtered_parents() {
     }
     std::fs::remove_dir_all(tmp).unwrap();
 }
+
+#[test]
+fn chromatogram_keeps_multiple_selected_ions_and_explicit_zero() {
+    use std::io::Read;
+    let tmp = std::env::temp_dir().join(format!("mzpc-chrom-selected-ions-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let fixture = include_str!("fixtures/two_precursors.mzML");
+    let fixture = &fixture[fixture.find("<mzML ").unwrap()..fixture.find("</mzML>").unwrap() + 7];
+    let (before, chromatograms) = fixture.split_once("<chromatogramList").unwrap();
+    let ions = r#"<selectedIonList count="2">
+          <selectedIon>
+            <cvParam cvRef="MS" accession="MS:1000744" name="selected ion m/z" value="445.34" unitCvRef="MS" unitAccession="MS:1000040" unitName="m/z"/>
+            <cvParam cvRef="MS" accession="MS:1000042" name="peak intensity" value="0"/>
+          </selectedIon>
+          <selectedIon>
+            <cvParam cvRef="MS" accession="MS:1000744" name="selected ion m/z" value="645.34" unitCvRef="MS" unitAccession="MS:1000040" unitName="m/z"/>
+          </selectedIon>
+        </selectedIonList>"#;
+    let chromatograms = chromatograms.replacen("<activation>", &format!("{ions}<activation>"), 1);
+    let source = tmp.join("chrom.mzML");
+    let archive = tmp.join("chrom.mzpeak");
+    let filtered = tmp.join("chrom.filtered.mzpeak");
+    std::fs::write(&source, format!("{before}<chromatogramList{chromatograms}")).unwrap();
+    run(&[source.to_str().unwrap(), "-o", archive.to_str().unwrap()]);
+    run(&[archive.to_str().unwrap(), "-o", filtered.to_str().unwrap(), "--ms-level", "2"]);
+    for (ordinal, input) in [&source, &archive, &filtered].into_iter().enumerate() {
+        if ordinal > 0 {
+            let mut zip = zip::ZipArchive::new(std::fs::File::open(input).unwrap()).unwrap();
+            let mut parquet = Vec::new();
+            zip.by_name("chromatograms_metadata_selected_ions.parquet").unwrap().read_to_end(&mut parquet).unwrap();
+            let mut reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(parquet))
+                .unwrap().build().unwrap();
+            let batch = reader.next().unwrap().unwrap();
+            let ids = batch.column_by_name("selected_ion_index").unwrap()
+                .as_any().downcast_ref::<arrow::array::UInt64Array>().unwrap();
+            assert_eq!(ids.values().as_ref(), &[0, 1]);
+            assert!(batch.column_by_name("opt_mzpeakconverter_precursor_ordinal").is_none());
+        }
+        let back = tmp.join(format!("chrom.{ordinal}.roundtrip.mzML"));
+        run(&[input.to_str().unwrap(), "-o", back.to_str().unwrap()]);
+        let xml = std::fs::read_to_string(&back).unwrap();
+        let (_, sic) = xml.split_once("id=\"sic\"").unwrap();
+        let sic = sic.split("</chromatogram>").next().unwrap();
+        let ions = sic.split("<selectedIon>").skip(1).map(|ion| {
+            let ion = ion.split("</selectedIon>").next().unwrap();
+            (cv_value(ion, "MS:1000744"), ion.contains("MS:1000042").then(|| cv_value(ion, "MS:1000042")))
+        }).collect::<Vec<_>>();
+        assert_eq!(ions, [(445.34, Some(0.0)), (645.34, None)], "{input:?}");
+        assert!(!sic.contains("selected_ion_index"));
+    }
+    std::fs::remove_dir_all(tmp).unwrap();
+}

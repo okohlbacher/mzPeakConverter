@@ -2458,7 +2458,7 @@ impl<'a> MzSelectedIonVisitor<'a> {
                     "ion_mobility_type" => ion_mobility_type_index = Some(index),
                     "selected_ion_mz" => self.visit_selected_ion_mz(spec_arr, index),
                     "charge_state" => self.visit_charge(spec_arr, index),
-                    "intensity" => self.visit_peak_intensity(spec_arr, index),
+                    "intensity" | "peak_intensity" => self.visit_peak_intensity(spec_arr, index),
                     _ => {
                         log::trace!("Visited unspecified column {colname}");
                         self.visit_as_param(spec_arr, index, None, Some(colname));

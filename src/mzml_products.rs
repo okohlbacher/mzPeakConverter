@@ -108,6 +108,7 @@ pub struct Captured {
     by_position: BTreeMap<usize, (String, Vec<Window>)>,
     selected_ions: BTreeMap<usize, (String, Vec<(usize, Vec<SelectedIon>)>)>,
     precursor_windows: BTreeMap<usize, (String, Vec<(usize, mzdata::Param)>)>,
+    chromatogram_ions: BTreeMap<String, Vec<SelectedIon>>,
     chromatogram_windows: BTreeMap<String, Vec<mzdata::Param>>,
 }
 
@@ -182,24 +183,34 @@ impl Captured {
         self.precursor_windows.len()
     }
 
-    pub fn attach_chromatogram_mobility(
+    pub fn remaining_selected_ions(&self) -> usize {
+        self.selected_ions.len()
+    }
+
+    pub fn attach_chromatogram_metadata(
         &mut self,
         chromatogram: &mut mzdata::spectrum::ChromatogramDescription,
     ) {
-        if let Some(precursor) = chromatogram.precursor.first_mut()
-            && let Some(params) = self.chromatogram_windows.remove(&chromatogram.id)
-        {
-            for param in params {
-                if !precursor.activation.params.contains(&param) {
-                    precursor.activation.params.push(param);
+        if let Some(precursor) = chromatogram.precursor.first_mut() {
+            if let Some(ions) = self.chromatogram_ions.remove(&chromatogram.id) {
+                precursor.ions = ions;
+            }
+            if let Some(params) = self.chromatogram_windows.remove(&chromatogram.id) {
+                for param in params {
+                    if !precursor.activation.params.contains(&param) {
+                        precursor.activation.params.push(param);
+                    }
                 }
             }
         }
     }
 
-    pub fn finish_chromatogram_mobility(&self) -> Result<()> {
+    pub fn finish_chromatogram_metadata(&self) -> Result<()> {
         if let Some(id) = self.chromatogram_windows.keys().next() {
             bail!("unmatched ion mobility isolation window in chromatogram {id:?}");
+        }
+        if let Some(id) = self.chromatogram_ions.keys().next() {
+            bail!("unmatched selected ions in chromatogram {id:?}");
         }
         Ok(())
     }
@@ -242,7 +253,7 @@ fn parse(input: impl io::BufRead) -> Result<Captured> {
     let mut group: Option<String> = None;
     let mut next_precursor = 0;
     let mut precursor = None;
-    let mut chromatogram = None;
+    let mut chromatogram: Option<String> = None;
     let mut precursor_window = false;
     let mut ions = Vec::new();
     let mut ion = None;
@@ -261,13 +272,16 @@ fn parse(input: impl io::BufRead) -> Result<Captured> {
                     b"precursor" => precursor = None,
                     b"selectedIon" => ions.extend(ion.take()),
                     b"selectedIonList" => {
-                        if (ions.len() > 1 || ions.first().is_some_and(|ion: &SelectedIon| {
+                        let needs_capture = ions.len() > 1 || ions.first().is_some_and(|ion: &SelectedIon| {
                             ion.intensity.to_bits() == (-0.0_f32).to_bits()
-                        }))
-                            && let (Some((position, id)), Some(precursor)) = (&spectrum, precursor)
-                        {
-                            out.selected_ions.entry(*position).or_insert_with(|| (id.clone(), Vec::new()))
-                                .1.push((precursor, std::mem::take(&mut ions)));
+                        });
+                        if needs_capture && let Some(precursor) = precursor {
+                            if let Some((position, id)) = &spectrum {
+                                out.selected_ions.entry(*position).or_insert_with(|| (id.clone(), Vec::new()))
+                                    .1.push((precursor, std::mem::take(&mut ions)));
+                            } else if let Some(id) = &chromatogram {
+                                out.chromatogram_ions.insert(id.clone(), std::mem::take(&mut ions));
+                            }
                         }
                         ions.clear();
                     }
@@ -328,7 +342,7 @@ fn parse(input: impl io::BufRead) -> Result<Captured> {
                 precursor = (!empty).then_some(next_precursor);
                 next_precursor += 1;
             }
-            b"selectedIon" if spectrum.is_some() && precursor.is_some() => {
+            b"selectedIon" if precursor.is_some() => {
                 if empty {
                     ions.push(SelectedIon::default());
                 } else {

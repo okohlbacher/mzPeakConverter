@@ -3060,8 +3060,8 @@ fn convert_to_mzml(
     let source_chroms: Vec<Chromatogram> = source_chroms
         .into_iter()
         .map(|mut c| {
-            products.attach_chromatogram_mobility(c.description_mut());
-            let zeros = stated.chromatogram(c.id());
+            products.attach_chromatogram_metadata(c.description_mut());
+            let zeros = stated.chromatogram(c.id()).without_peak_intensity();
             mzml_unstated::mark_precursors(c.description_mut().precursor.iter_mut(), zeros);
             if let Some(r) = source_refs.as_mut() {
                 r.check_arrays(&mut c.arrays);
@@ -3069,7 +3069,7 @@ fn convert_to_mzml(
             c
         })
         .collect();
-    products.finish_chromatogram_mobility()?;
+    products.finish_chromatogram_metadata()?;
     // After the chromatograms' arrays were checked too.
     if let Some(r) = &source_refs {
         r.warn_mzml(input, "source");
@@ -3083,6 +3083,10 @@ fn convert_to_mzml(
 /// (`capped`) those of the spectra left out are left out with them; otherwise one is a spectrum
 /// the lane never reached, and is refused rather than dropped.
 fn product_report(products: &mzml_products::Captured, capped: bool) -> Result<()> {
+    let remaining_ions = products.remaining_selected_ions();
+    if remaining_ions > 0 && !capped {
+        bail!("selected-ion metadata remains unmatched for {remaining_ions} spectra");
+    }
     let remaining_windows = products.remaining_precursor_windows();
     if remaining_windows > 0 && !capped {
         bail!("ion mobility isolation windows remain unmatched for {remaining_windows} spectra");
@@ -6298,7 +6302,7 @@ fn convert_file(
 
     let read = std::cell::Cell::new(0usize);
     let source = chromatograms_by_index(&mut reader, read_path).map(|mut chrom| {
-        products.attach_chromatogram_mobility(chrom.description_mut());
+        products.attach_chromatogram_metadata(chrom.description_mut());
         read.set(read.get() + 1);
         if let Some(refs) = source_refs.as_mut() {
             refs.chromatogram_processing(&mut chrom);
@@ -6306,7 +6310,7 @@ fn convert_file(
         chrom
     });
     let chromatogram_transforms = finish_chromatograms(&mut writer, input, &ms1, source, synth_chroms && time_stated)?;
-    products.finish_chromatogram_mobility()?;
+    products.finish_chromatogram_metadata()?;
     warn_unread_chromatograms(input, read_path, read.get());
     if let Some(r) = &source_refs {
         r.restore_scan_configurations(&mut writer);

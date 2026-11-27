@@ -1455,7 +1455,7 @@ impl<'a> ChromatogramMetadataDecoder<'a> {
         let empty = MetadataMapping::default();
         let metacols = self
             .metadata
-            .spectra
+            .chromatograms
             .selected_ion_metadata_map
             .as_ref()
             .unwrap_or(&empty);
