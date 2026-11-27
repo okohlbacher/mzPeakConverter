@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## [0.19.0-rc.3] — 2026-11-27
+## [0.19.0-rc.4] — 2026-11-27
 
 This release candidate targets [mzPeak 0.9 Draft 6](https://github.com/HUPO-PSI/mzPeak-specification/tree/d62f97c11f49eb1841149f390c56d49324c3e5d4).
 The on-disk format version stays at `0.9.0`.
@@ -27,6 +27,12 @@ The on-disk format version stays at `0.9.0`.
 - mzML exports preserve product isolation and multistage precursor metadata, wavelength
   array lengths, auxiliary array contents, and indexed mzML offsets and checksums.
   Thermo FAIMS scans carry the correct PSI-MS accession for compensation voltage.
+- mzML import and export preserve instrument scan-settings links and run parameters.
+  Historical scan-settings records, software names and hardware classifications are
+  normalized on rewrite. Unpromoted list-valued parameters retain their JSON values.
+- The offline checker evaluates mandatory file metadata mappings against pinned
+  vocabularies. Its optional `--deep-signal` pass decodes chunk arrays and checks
+  parallel lengths, entity totals and calibrated grid endpoints.
 
 
 **Output change (Bruker `.d` grids, every archive's `cv_list`).** The timsTOF grid models are

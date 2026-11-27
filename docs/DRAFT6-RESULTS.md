@@ -1,6 +1,6 @@
 # Draft 6 release review
 
-mzPeakConverter 0.19.0-rc.3 targets mzPeak 0.9 Draft 6. The review started with converter `c4db6fc` and used specification `d62f97c11f49eb1841149f390c56d49324c3e5d4`. The on-disk version is `0.9.0`. [Implementation plan](DRAFT6-CONFORMANCE.md) · [Pinned conformance requirements](https://github.com/HUPO-PSI/mzPeak-specification/blob/d62f97c11f49eb1841149f390c56d49324c3e5d4/docs/conformance.md)
+mzPeakConverter 0.19.0-rc.4 targets mzPeak 0.9 Draft 6. The review started with converter `c4db6fc` and used specification `d62f97c11f49eb1841149f390c56d49324c3e5d4`. The on-disk version is `0.9.0`. [Implementation plan](DRAFT6-CONFORMANCE.md) · [Pinned conformance requirements](https://github.com/HUPO-PSI/mzPeak-specification/blob/d62f97c11f49eb1841149f390c56d49324c3e5d4/docs/conformance.md)
 
 ## What changed and how it was challenged
 
