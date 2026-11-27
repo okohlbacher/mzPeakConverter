@@ -103,7 +103,8 @@ also have comparisons against independently decoded instrument data.
 ```sh
 python tests/pxd_e2e.py --stage --work "$SCRATCH_DIR" \
   --manifest tests/corpora/ibmi-draft6.tsv --binary "$BINARY" \
-  --gate tools/check_draft6.py --spec "$SPEC" --obo "$PSI_MS_OBO" --obo "$UO_OBO" --obo cv/mzpeak.obo --jobs 5
+  --gate tools/check_draft6.py --spec "$SPEC" --obo "$PSI_MS_OBO" --obo "$UO_OBO" --obo cv/mzpeak.obo \
+  --obo "$IMS_OBO" --deep-signal --jobs 5
 python tests/public_reader_e2e.py --work "$PUBLIC_RESULTS" --corpus "$PUBLIC_ARCHIVES" \
   --tools /ceph/ibmi/abi/opt/pxd-mirror/site/tools.json --binary "$BINARY" --jobs 4
 ```

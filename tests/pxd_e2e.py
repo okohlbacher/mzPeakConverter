@@ -136,7 +136,8 @@ def run_case(ctx, row):
             raise RuntimeError(f"{name} exited {status.returncode}, see {out}/{name}.log")
 
     def gate(name, path):
-        run(name, sys.executable, ctx.gate, "--spec", ctx.spec, *[arg for obo in ctx.obo for arg in ("--obo", obo)],
+        run(name, sys.executable, ctx.gate, "--spec", ctx.spec, *(["--deep-signal"] if ctx.deep_signal else []),
+            *[arg for obo in ctx.obo for arg in ("--obo", obo)],
             "--json", out / (name + ".json"), path)
 
     try:
@@ -210,6 +211,7 @@ if __name__ == "__main__":
     for name in ("work", "manifest", "binary", "gate", "spec"):
         parser.add_argument("--" + name, required=True, type=Path)
     parser.add_argument("--obo", type=Path, action="append", default=[], help="local ontology for the Draft 6 gate")
+    parser.add_argument("--deep-signal", action="store_true", help="decode and validate every chunk in all three outputs")
     parser.add_argument("--stage", action="store_true", help="copy the pinned mirror inputs to scratch")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--id", action="append")
