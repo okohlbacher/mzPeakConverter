@@ -85,6 +85,14 @@ fn scan_settings_reference_survives_cli_import_filter_and_exports() {
     fs::write(&optional, body).unwrap();
     convert(&optional, &optional_archive, &[]);
     assert_eq!(stored_reference(&optional_archive), None);
+    assert!(
+        MzPeakReader::new(&optional_archive)
+            .unwrap()
+            .file_index()
+            .metadata["run"]
+            .get("parameters")
+            .is_none()
+    );
     convert(&optional_archive, &optional_output, &["--to", "mzml"]);
     assert!(
         !fs::read_to_string(&optional_output)
@@ -111,8 +119,6 @@ fn scan_settings_reference_survives_cli_import_filter_and_exports() {
 
 #[test]
 fn generic_categories_preserve_unrelated_terms_on_import_and_rewrite() {
-    use std::io::{Read, Write};
-
     let dir = std::env::temp_dir().join(format!("mzpc-run-categories-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
@@ -174,18 +180,7 @@ fn generic_categories_preserve_unrelated_terms_on_import_and_rewrite() {
 
     // The same legacy omissions occur in pre-Draft 6 archives. Simulate one without changing
     // its signal or references, then invoke the normal semantic rewrite rather than copying it.
-    let mut input = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap();
-    let mut output = zip::ZipWriter::new(fs::File::create(&legacy).unwrap());
-    for i in 0..input.len() {
-        let mut member = input.by_index(i).unwrap();
-        if member.name() != "mzpeak_index.json" {
-            output.raw_copy_file(member).unwrap();
-            continue;
-        }
-        let mut bytes = Vec::new();
-        member.read_to_end(&mut bytes).unwrap();
-        let mut index: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        let metadata = &mut index["metadata"];
+    rewrite_index(&archive, &legacy, |metadata| {
         let configuration = &mut metadata["instrument_configuration_list"][0];
         configuration["parameters"]
             .as_array_mut()
@@ -201,19 +196,145 @@ fn generic_categories_preserve_unrelated_terms_on_import_and_rewrite() {
             .find(|dp| dp["id"] == "CompassXtract_x0020_processing")
             .unwrap();
         dp["methods"][0]["parameters"] = serde_json::json!([]);
-        output
-            .start_file(
-                "mzpeak_index.json",
-                zip::write::SimpleFileOptions::default()
-                    .compression_method(zip::CompressionMethod::Stored),
-            )
-            .unwrap();
-        output
-            .write_all(&serde_json::to_vec(&index).unwrap())
-            .unwrap();
-    }
-    output.finish().unwrap();
+    });
     convert(&legacy, &rewrite, &["--ms-level", "1"]);
     check(&rewrite);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+fn rewrite_index(source: &Path, output: &Path, edit: impl FnOnce(&mut serde_json::Value)) {
+    use std::io::{Read, Write};
+    let mut input = zip::ZipArchive::new(fs::File::open(source).unwrap()).unwrap();
+    let mut index = Vec::new();
+    let mut output = zip::ZipWriter::new(fs::File::create(output).unwrap());
+    for i in 0..input.len() {
+        let mut member = input.by_index(i).unwrap();
+        if member.name() == "mzpeak_index.json" {
+            member.read_to_end(&mut index).unwrap();
+        } else {
+            output.raw_copy_file(member).unwrap();
+        }
+    }
+    let mut index: serde_json::Value = serde_json::from_slice(&index).unwrap();
+    edit(&mut index["metadata"]);
+    output
+        .start_file(
+            "mzpeak_index.json",
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored),
+        )
+        .unwrap();
+    output
+        .write_all(&serde_json::to_vec(&index).unwrap())
+        .unwrap();
+    output.finish().unwrap();
+}
+
+#[test]
+fn run_parameters_and_legacy_scan_settings_survive_rewrite_and_mzml_export() {
+    use sha1::{Digest, Sha1};
+    let dir = std::env::temp_dir().join(format!("mzpc-run-param-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let fixture = include_str!("fixtures/tiny.pwiz.1.1.mzML");
+    let body = &fixture[fixture.find("<mzML ").unwrap()..fixture.find("</mzML>").unwrap() + 7];
+    let cv = r#"<cvParam cvRef="MS" accession="MS:1000016" name="scan start time" value="7.25" unitCvRef="UO" unitAccession="UO:0000031" unitName="minute"/>"#;
+    let mut text = body
+        .replace(r#"<referenceableParamGroupList count="2">"#, r#"<referenceableParamGroupList count="3">"#)
+        .replace("</referenceableParamGroupList>", &format!(r#"<referenceableParamGroup id="run-group">{cv}</referenceableParamGroup></referenceableParamGroupList>"#));
+    let start = text.find("<run ").unwrap();
+    let attrs_end = start + text[start..].find('>').unwrap() + 1;
+    text.insert_str(attrs_end, &format!(r#"<referenceableParamGroupRef ref="run-group"/>{cv}<userParam name="Batch label" value="Batch &amp; 17"/><userParam name="Replicate" value="4" type="xsd:int"/>"#));
+    let source = dir.join("source.mzML");
+    let full = dir.join("full.mzpeak");
+    let legacy = dir.join("legacy.mzpeak");
+    let filtered = dir.join("subset.mzpeak");
+    fs::write(&source, text).unwrap();
+    convert(&source, &full, &[]);
+
+    let index = |path: &Path| {
+        serde_json::to_value(&MzPeakReader::new(path).unwrap().file_index().metadata).unwrap()
+    };
+    let meta = index(&full);
+    let expected = meta["run"]["parameters"].clone();
+    assert_eq!(expected.as_array().unwrap().len(), 3);
+    assert_eq!(
+        expected[0],
+        serde_json::json!({
+            "name":"scan start time", "accession":"MS:1000016", "unit":"UO:0000031", "value":7.25
+        })
+    );
+    assert_eq!(expected[1]["value"], "Batch & 17");
+    assert_eq!(expected[2]["value"], 4);
+    let given_setting = &meta["scan_settings_list"][0];
+    assert_eq!(
+        given_setting["source_file_references"],
+        serde_json::json!(["sf_parameters"])
+    );
+
+    rewrite_index(&full, &legacy, |m| {
+        let settings = &mut m["scan_settings_list"][0];
+        settings["source_file_refs"] = serde_json::json!(["sf_parameters", "tiny1.yep"]);
+        let first = &mut settings["targets"][0];
+        *first = first["parameters"].take();
+        m["run"]["parameters"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "name":"weights", "accession":null, "unit":null, "value":[1, true, "x"]
+            }));
+    });
+    convert(&legacy, &filtered, &["--ms-level", "1"]);
+    let rewritten = index(&filtered);
+    assert_eq!(
+        rewritten["scan_settings_list"][0]["targets"],
+        given_setting["targets"]
+    );
+    assert_eq!(
+        rewritten["scan_settings_list"][0]["source_file_references"],
+        serde_json::json!(["sf_parameters", "tiny1.yep"])
+    );
+    assert!(
+        rewritten["scan_settings_list"][0]
+            .get("source_file_refs")
+            .is_none()
+    );
+
+    for (i, from) in [&source, &legacy, &filtered].into_iter().enumerate() {
+        let xml = dir.join(format!("export-{i}.mzML"));
+        convert(from, &xml, &["--to", "mzml"]);
+        let text = fs::read_to_string(&xml).unwrap();
+        let run = &text[text.find("<run ").unwrap()..text.find("<spectrumList ").unwrap()];
+        assert_eq!(run.matches(r#"accession="MS:1000016""#).count(), 1);
+        assert!(run.contains(r#"unitAccession="UO:0000031""#));
+        assert!(run.contains(r#"name="Batch label" value="Batch &amp; 17""#));
+        let first_offset: usize = text
+            .split_once("<offset ")
+            .unwrap()
+            .1
+            .split_once('>')
+            .unwrap()
+            .1
+            .split_once('<')
+            .unwrap()
+            .0
+            .parse()
+            .unwrap();
+        assert!(text[first_offset..].starts_with("<spectrum "));
+        let (before, after) = text.split_once("<fileChecksum>").unwrap();
+        let observed = after.split_once('<').unwrap().0;
+        assert_eq!(
+            observed,
+            format!("{:x}", Sha1::digest(format!("{before}<fileChecksum>")))
+        );
+        let reimport = dir.join(format!("reimport-{i}.mzpeak"));
+        convert(&xml, &reimport, &[]);
+        let wanted = if i == 0 {
+            &expected
+        } else {
+            &rewritten["run"]["parameters"]
+        };
+        assert_eq!(&index(&reimport)["run"]["parameters"], wanted);
+    }
     fs::remove_dir_all(&dir).unwrap();
 }

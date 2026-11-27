@@ -742,6 +742,7 @@ impl From<ScanTargetRepr> for ScanTarget {
 
 /// An adaption of [`mzdata::meta::ScanSettings`]
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(from = "ScanSettingsRepr")]
 pub struct ScanSettings {
     /// A unique identifier
     pub id: String,
@@ -756,6 +757,30 @@ pub struct ScanSettings {
     pub targets: Vec<ScanTarget>,
     /// The controlled vocabulary and user parameters of the settings
     pub parameters: Vec<MetaParam>,
+}
+
+#[derive(Deserialize)]
+struct ScanSettingsRepr {
+    id: String,
+    #[serde(default)]
+    source_file_references: Vec<String>,
+    #[serde(default)]
+    source_file_refs: Vec<String>,
+    #[serde(default)]
+    targets: Vec<ScanTarget>,
+    parameters: Vec<MetaParam>,
+}
+
+impl From<ScanSettingsRepr> for ScanSettings {
+    fn from(value: ScanSettingsRepr) -> Self {
+        let mut source_file_refs = value.source_file_references;
+        for id in value.source_file_refs {
+            if !source_file_refs.contains(&id) {
+                source_file_refs.push(id);
+            }
+        }
+        Self { id: value.id, source_file_refs, targets: value.targets, parameters: value.parameters }
+    }
 }
 
 impl From<&mzdata::meta::ScanSettings> for ScanSettings {
@@ -2119,6 +2144,26 @@ pub fn normalize_wire_metadata(metadata: &mut serde_json::Map<String, serde_json
     if let Some(run) = metadata.get_mut("run").and_then(Value::as_object_mut) {
         if let Some(id) = run.remove("default_instrument_id") {
             run.entry("default_instrument_configuration_id").or_insert(id);
+        }
+    }
+
+    // Older producers used a different reference key and represented each target as a list.
+    for setting in metadata.get_mut("scan_settings_list").and_then(Value::as_array_mut).into_iter().flatten() {
+        let Some(setting) = setting.as_object_mut() else { continue };
+        if let Some(legacy) = setting.remove("source_file_refs") {
+            let refs = setting.entry("source_file_references").or_insert_with(|| json!([]));
+            if let (Some(current), Some(legacy)) = (refs.as_array_mut(), legacy.as_array()) {
+                for id in legacy {
+                    if !current.contains(id) {
+                        current.push(id.clone());
+                    }
+                }
+            }
+        }
+        for target in setting.get_mut("targets").and_then(Value::as_array_mut).into_iter().flatten() {
+            if target.is_array() {
+                *target = json!({ "parameters": std::mem::take(target) });
+            }
         }
     }
 

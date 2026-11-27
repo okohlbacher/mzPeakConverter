@@ -121,6 +121,7 @@ pub struct Header {
     /// The run's `startTimeStamp` as written; `None` for an empty one. mzdata keeps one only when
     /// it carries a UTC offset (RFC 3339) and discards an `xs:dateTime` without one.
     start_time_stamp: Option<String>,
+    run_parameters: Vec<mzpeak_prototyping::reader::ProductParameter>,
 }
 
 impl Header {
@@ -148,14 +149,32 @@ impl Header {
         // Inside a `<sourceFile>…</sourceFile>`: its cvParams are that entry's.
         let mut in_source_file = false;
         let mut sample = None;
+        let mut group = None;
+        let mut groups = HashMap::<String, Vec<mzpeak_prototyping::reader::ProductParameter>>::new();
         loop {
-            match reader.read_event_into(&mut buf).context("parsing the mzML header")? {
+            let event = reader.read_event_into(&mut buf).context("parsing the mzML header")?;
+            let opened = matches!(&event, Event::Start(_));
+            match event {
                 // mzdata reads the run's attributes from its start tag, then the spectra.
                 Event::Start(e) | Event::Empty(e) if e.name().as_ref() == b"run" => {
                     this.default_configuration = value(&e, b"defaultInstrumentConfigurationRef");
                     this.start_time_stamp = value(&e, b"startTimeStamp").filter(|t| !t.trim().is_empty());
+                    if opened {
+                        this.read_run_parameters(&mut reader, &groups)?;
+                    }
                     break;
                 }
+                Event::Start(e) | Event::Empty(e) if group.is_some() && matches!(e.local_name().as_ref(), b"cvParam" | b"userParam") => {
+                    let p = crate::mzml_run_params::read_param(&e, e.local_name().as_ref() == b"cvParam");
+                    groups.entry(group.clone().unwrap()).or_default().push(p);
+                }
+                Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == b"referenceableParamGroup" => {
+                    if let Some(id) = value(&e, b"id") {
+                        groups.entry(id.clone()).or_default();
+                        group = opened.then_some(id);
+                    }
+                }
+                Event::End(e) if e.local_name().as_ref() == b"referenceableParamGroup" => group = None,
                 Event::Start(e) => {
                     in_source_file |= e.name().as_ref() == b"sourceFile";
                     if e.name().as_ref() == b"sample" {
@@ -178,6 +197,42 @@ impl Header {
             buf.clear();
         }
         Ok(this)
+    }
+
+    /// Only the leading run parameter group precedes the signal lists.
+    fn read_run_parameters(
+        &mut self,
+        reader: &mut quick_xml::Reader<impl BufRead>,
+        groups: &HashMap<String, Vec<mzpeak_prototyping::reader::ProductParameter>>,
+    ) -> Result<()> {
+        let mut buf = Vec::new();
+        loop {
+            match reader.read_event_into(&mut buf).context("parsing mzML run parameters")? {
+                Event::Start(e) | Event::Empty(e) => match e.local_name().as_ref() {
+                    b"cvParam" | b"userParam" => {
+                        let p = crate::mzml_run_params::read_param(&e, e.local_name().as_ref() == b"cvParam");
+                        crate::mzml_run_params::push_unique(&mut self.run_parameters, p);
+                    }
+                    b"referenceableParamGroupRef" => {
+                        if let Some(id) = value(&e, b"ref") {
+                            if let Some(params) = groups.get(&id) {
+                                for p in params {
+                                    crate::mzml_run_params::push_unique(&mut self.run_parameters, p.clone());
+                                }
+                            } else {
+                                log::warn!("run references unlisted parameter group {id:?}");
+                            }
+                        }
+                    }
+                    _ => break,
+                },
+                Event::End(e) if e.local_name().as_ref() == b"run" => break,
+                Event::Eof => break,
+                _ => {}
+            }
+            buf.clear();
+        }
+        Ok(())
     }
 
     fn sample_term(&mut self, element: &BytesStart, sample: Option<&str>) {
@@ -374,6 +429,7 @@ pub struct DanglingRefs {
     processing_scopes: ProcessingScopes,
     /// The run's `startTimeStamp` as the source's header writes it ([`Header`]).
     start_time_stamp: Option<String>,
+    run_parameters: Vec<mzpeak_prototyping::reader::ProductParameter>,
 }
 
 #[derive(Debug, Default)]
@@ -426,6 +482,10 @@ impl ProcessingScopes {
 }
 
 impl DanglingRefs {
+    pub fn run_parameters(&self) -> &[mzpeak_prototyping::reader::ProductParameter] {
+        &self.run_parameters
+    }
+
     /// Read `path`'s header, put back the entries mzdata skipped ([`Header`]) and drop the run-level
     /// references that still name nothing ([`Self::check_metadata`]). Scans whose configuration is
     /// outside the list are later read back from `path`. After `decode_pwiz_ids`, before this
@@ -590,6 +650,7 @@ impl DanglingRefs {
             header.restore_sample_terms(target);
             this.vocabularies.clone_from(&header.vocabularies);
             this.start_time_stamp = header.start_time_stamp().map(str::to_string);
+            this.run_parameters.clone_from(&header.run_parameters);
             if let Some(settings) = target.scan_settings_mut() {
                 header.restore_scan_settings(settings);
             }

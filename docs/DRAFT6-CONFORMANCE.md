@@ -126,6 +126,7 @@ user parameter restores its literal fields. This applies to ordinary
 parameters. Interpreting a signal encoding that depends on an unknown term
 still requires a reader that implements the encoding.
 
+
 ## Software names in legacy rewrites
 
 The rewrite uses controlled accessions to recognize software names. Fields
@@ -142,3 +143,11 @@ it and reports that its ancestry could not be verified.
 Use `--deep-signal` to decode each chunk in bounded batches. The report counts checks of parallel array lengths, ascending coordinates, encoded endpoints and per-entity totals. It handles basic, delta, linear Numpress, and supported grid encodings, including the calibrated Bruker m/z and inverse-mobility models. An unknown model, unavailable decoder or explicit sampling limit yields an incomplete result. A point-layout member has no chunks to decode. The regular gate still checks point counts, ordering, primitive types, foreign keys, page indexes and checksums.
 
 With a PSI-MS OBO snapshot, the gate evaluates the mandatory file-level rules in the pinned `semantic_rules.json` for each applicable JSON record. Accessions determine software and hardware classifications. A compound instrument with unrelated controlled parameters still needs an instrument model, and each applicable source, analyzer and detector needs its own category. The contact conflict produces a separately identified warning. The release evidence also includes a separate table CV mapping audit against seven ontology snapshots. [Official file rules](https://github.com/HUPO-PSI/mzPeak-specification/blob/d62f97c11f49eb1841149f390c56d49324c3e5d4/schema/semantic_rules.json) · [Signal and indexing rules](https://github.com/HUPO-PSI/mzPeak-specification/blob/d62f97c11f49eb1841149f390c56d49324c3e5d4/docs/layouts/signal-data.md)
+
+
+Run-level mzML parameters are stored in `metadata.run.parameters`, including
+parameters from a referenced parameter group. Identical entries are emitted
+once. mzML export restores scalar parameters in the run header. Arrays,
+undeclared vocabulary bindings, and units without a known name travel in a
+reversible user parameter that restores the original fields when reimported.
+

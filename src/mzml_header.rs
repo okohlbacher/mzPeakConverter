@@ -102,6 +102,7 @@ pub struct Run {
     pub default_source_file: Option<String>,
     /// Optional `scanSettingsRef` by the generated instrument configuration id.
     pub configuration_settings: std::collections::HashMap<String, String>,
+    pub parameters: Vec<mzpeak_prototyping::reader::ProductParameter>,
 }
 
 /// Where a lane puts its [`Run`] for the sink to find when the header arrives: the sink is boxed
@@ -170,6 +171,9 @@ impl<W: Write> HeaderFixes<W> {
                     let metadata = self.run.borrow();
                     let mut header = fix_header(&self.held[..run], &self.cvs, &self.contacts, metadata.as_ref());
                     header.extend(fix_run(&self.held[run..end], metadata.as_ref()));
+                    if let Some(metadata) = metadata.as_ref() {
+                        header.extend_from_slice(crate::mzml_run_params::xml(&metadata.parameters, &self.cvs).as_bytes());
+                    }
                     self.shift = header.len() as i64 - end as i64;
                     self.inner.write_all(&header)?;
                     self.held.drain(..end);

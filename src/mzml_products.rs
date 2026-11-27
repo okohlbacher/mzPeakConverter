@@ -359,7 +359,7 @@ fn precursor_window_param(p: ProductParameter, id: &str) -> Result<Option<mzdata
     Ok(Some(carry_precursor_window_param(literal, value)))
 }
 
-fn read_parameter(e: &BytesStart, controlled: bool) -> ProductParameter {
+pub(crate) fn read_parameter(e: &BytesStart, controlled: bool) -> ProductParameter {
     let text = value(e, b"value");
     let value = match (value(e, b"type").as_deref(), text) {
         (_, None) => serde_json::Value::Null,

@@ -88,6 +88,7 @@ mod mzml_index;
 mod mzml_isolation;
 mod mzml_products;
 mod mzml_refs;
+mod mzml_run_params;
 mod mzml_unstated;
 mod mzml_wavelength;
 mod pwiz_id;
@@ -2932,6 +2933,9 @@ fn convert_to_mzml(
         imzml_scan_settings_for_mzml(input, &read_path, &mut w.scan_settings);
     }
     prepare_mzml_header(&mut w, input, wall_clock, &run);
+    if let Some(refs) = &source_refs {
+        run.borrow_mut().as_mut().unwrap().parameters = refs.run_parameters().to_vec();
+    }
     let mut configurations = MzmlScanConfigurations::of(&w);
     let cap = max_spectra();
     let n_spec = cap.map_or_else(|| reader.len(), |m| m.min(reader.len()));
@@ -3315,6 +3319,8 @@ fn filter_mzpeak_to_mzml(input: &Path, output: &Path, opts: &filter::FilterOpts)
     // A clock the vendor states without a zone is kept in the `acquisition_time` block.
     let wall_clock = reader.file_index().metadata.get("acquisition_time").and_then(|b| b["wall_clock"].as_str()).map(str::to_string);
     prepare_mzml_header(&mut w, input, wall_clock, &run);
+    run.borrow_mut().as_mut().unwrap().parameters =
+        mzml_run_params::from_index(reader.file_index().metadata.get("run"));
     let mut configurations = MzmlScanConfigurations::of(&w);
     // The scans stored without a configuration — a reference the import dropped — which the reader
     // hands over as configuration 0: marked again, so each is written under the run's default, as
@@ -4726,6 +4732,7 @@ fn convert_file_tof_grid(
     let index_blocks: Vec<(String, serde_json::Value)> = std::iter::empty::<(String, serde_json::Value)>()
         .chain(partial_marker(input, cap, n))
         .chain(acquisition_block)
+        .chain(source_refs.as_ref().and_then(|refs| mzml_run_params::index_block(refs.run_parameters())))
         .chain(std::iter::once(transformations_block(&applied)))
         .chain(std::iter::once(lane_fidelity))
         .collect();
@@ -6465,6 +6472,7 @@ fn convert_file(
         .chain(imaging_block.map(|b| ("imaging_pixel_size".to_string(), b)))
         .chain(imaging_blocks)
         .chain(contacts_block(&contacts))
+        .chain(source_refs.as_ref().and_then(|refs| mzml_run_params::index_block(refs.run_parameters())))
         .chain(mz_block.map(|b| ("encoding_prescan".to_string(), b)))
         .chain(std::iter::once(transformations_block(&{
             let mut applied = base_transformations(&writer);
@@ -8327,20 +8335,17 @@ fn finish_archive(
         log::warn!("row_groups index block not written: {e:#}");
         None
     });
-    // A lane's additions to `file_description` (the contacts, `--keep-contact`): merged into the
-    // block the writer copied to the index at close — its own model has no slot for them, so the
-    // block is completed here rather than in vendored code — key by key, nothing of the writer's
-    // replaced.
-    if let Some((_, extra)) = index_blocks.iter().find(|(key, _)| key == FILE_DESCRIPTION_BLOCK) {
-        let mut description = zip.index().metadata.get(FILE_DESCRIPTION_BLOCK).cloned().unwrap_or_else(|| serde_json::json!({}));
-        if let (Some(description), Some(extra)) = (description.as_object_mut(), extra.as_object()) {
-            for (key, value) in extra {
-                description.insert(key.clone(), value.clone());
+    // Complete the run and file description with source data mzdata cannot represent.
+    for key in [FILE_DESCRIPTION_BLOCK, "run"] {
+        if let Some((_, extra)) = index_blocks.iter().find(|(name, _)| name == key) {
+            let mut block = zip.index().metadata.get(key).cloned().unwrap_or_else(|| serde_json::json!({}));
+            if let (Some(block), Some(extra)) = (block.as_object_mut(), extra.as_object()) {
+                block.extend(extra.clone());
             }
+            zip.add_index_metadata(key, &block).with_context(|| format!("writing the {key} index block"))?;
         }
-        zip.add_index_metadata(FILE_DESCRIPTION_BLOCK, &description).context("writing the file_description index block")?;
     }
-    for (key, block) in index_blocks.iter().filter(|(key, _)| key != fidelity::BLOCK && key != FILE_DESCRIPTION_BLOCK) {
+    for (key, block) in index_blocks.iter().filter(|(key, _)| key != fidelity::BLOCK && key != FILE_DESCRIPTION_BLOCK && key != "run") {
         zip.add_index_metadata(key, block)
             .with_context(|| format!("writing {key} index block"))?;
     }
@@ -10877,6 +10882,7 @@ fn mzml_run(w: &impl MSDataFileMetadata, wall_clock: Option<String>) -> mzml_hea
         start_time_stamp,
         default_source_file: run.default_source_file_id,
         configuration_settings: Default::default(),
+        parameters: Vec::new(),
     }
 }
 
