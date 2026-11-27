@@ -44,6 +44,12 @@ use parquet::{
     schema::types::SchemaDescPtr,
 };
 
+#[derive(Debug, Default)]
+pub struct PrecursorAssociationWarnings {
+    ambiguous: AtomicBool,
+    orphaned: AtomicBool,
+}
+
 pub trait ReaderFacetMetadataLike {
     fn array_indices(&self) -> &Arc<ArrayIndex>;
     fn id_index(&self) -> &OffsetIndex;
@@ -51,7 +57,7 @@ pub trait ReaderFacetMetadataLike {
         let (id, stored_index) = self.id_index().get_index(usize::try_from(index).ok()?)?;
         (index == stored_index).then_some(id)
     }
-    fn precursor_ambiguity_warning(&self) -> Option<&AtomicBool> {
+    fn precursor_association_warnings(&self) -> Option<&PrecursorAssociationWarnings> {
         None
     }
     fn primary_metadata_map(&self) -> Option<&MetadataMapping>;
@@ -66,7 +72,7 @@ pub struct SpectrumMetadataFacet {
     pub(crate) array_indices: Arc<ArrayIndex>,
     pub(crate) id_index: OffsetIndex,
     sparse_id_ordinals: OnceLock<HashMap<u64, usize, BuildIdentityHasher<u64>>>,
-    precursor_ambiguity_warned: Arc<AtomicBool>,
+    precursor_association_warnings: Arc<PrecursorAssociationWarnings>,
     pub(crate) mz_model_deltas: Vec<Option<Vec<f64>>>,
     pub(crate) auxiliary_array_counts: Vec<u32>,
     pub(crate) spectrum_metadata_map: Option<MetadataMapping>,
@@ -104,8 +110,8 @@ impl ReaderFacetMetadataLike for SpectrumMetadataFacet {
         self.id_index.get_index(ordinal).map(|(id, _)| id)
     }
 
-    fn precursor_ambiguity_warning(&self) -> Option<&AtomicBool> {
-        Some(&self.precursor_ambiguity_warned)
+    fn precursor_association_warnings(&self) -> Option<&PrecursorAssociationWarnings> {
+        Some(&self.precursor_association_warnings)
     }
 
     fn primary_metadata_map(&self) -> Option<&MetadataMapping> {
@@ -147,7 +153,7 @@ impl SpectrumMetadataFacet {
             array_indices: spectrum_array_indices,
             id_index: spectrum_id_index,
             sparse_id_ordinals: OnceLock::new(),
-            precursor_ambiguity_warned: Arc::new(AtomicBool::new(false)),
+            precursor_association_warnings: Arc::default(),
             mz_model_deltas,
             auxiliary_array_counts: spectrum_auxiliary_array_counts,
             spectrum_metadata_map,
@@ -1193,7 +1199,7 @@ impl<'a, T: ReaderFacetMetadataLike + 'a> SpectrumMetadataDecoder<'a, T> {
 
         self.precursors =
             PrecursorSelectedIonAssembler::new(self.precursors, self.selected_ions)
-                .build(self.metadata.precursor_ambiguity_warning());
+                .build(self.metadata.precursor_association_warnings());
 
         for Indexed(idx, scan) in self.scan_events {
             if let Some(i) = index_map.get(&idx).copied() {
@@ -1246,11 +1252,19 @@ impl PrecursorSelectedIonAssembler {
         Self { precursors, selected_ions }
     }
 
-    pub fn build(mut self, warned: Option<&AtomicBool>) -> Vec<DoubleIndexed<Precursor>> {
+    pub fn build(mut self, warnings: Option<&PrecursorAssociationWarnings>) -> Vec<DoubleIndexed<Precursor>> {
         let warn = |source, parent: Option<u64>, precursor_count, ion_count| {
-            if warned.is_some_and(|flag| !flag.swap(true, Ordering::Relaxed)) {
+            if warnings.is_some_and(|state| !state.ambiguous.swap(true, Ordering::Relaxed)) {
                 log::warn!(
                     "Ambiguous legacy selected-ion ownership at source index {source}, parent {parent:?}:                      {precursor_count} compatible precursor rows and {ion_count} selected ions without                      enough information to assign every owner. Falling back to the first compatible precursor."
+                );
+            }
+        };
+        let warn_orphan = |source, parent: Option<u64>| {
+            if warnings.is_some_and(|state| !state.orphaned.swap(true, Ordering::Relaxed)) {
+                log::warn!(
+                    "Selected ion at source index {source}, parent {parent:?} has no compatible \
+                     precursor row. The ion is omitted from the decoded precursor list."
                 );
             }
         };
@@ -1269,7 +1283,10 @@ impl PrecursorSelectedIonAssembler {
         let mut seen: HashMap<u64, usize> = HashMap::new();
         let mut seen_by_parent: HashMap<(u64, Option<u64>), usize> = HashMap::new();
         for DoubleIndexed(source, parent, ion) in self.selected_ions {
-            let Some(rows) = precursor_rows.get(&source) else { continue };
+            let Some(rows) = precursor_rows.get(&source) else {
+                warn_orphan(source, parent);
+                continue;
+            };
             let ordinal = seen.entry(source).or_default();
             let positional = (rows.len() == ion_counts[&source]).then(|| rows[*ordinal]);
             *ordinal += 1;
@@ -1311,7 +1328,7 @@ impl PrecursorSelectedIonAssembler {
             if let Some(row) = owner {
                 self.precursors[row].2.add_ion(ion.ion);
             } else {
-                log::debug!("Selected ion names an absent precursor {source}:{parent:?}");
+                warn_orphan(source, parent);
             }
         }
         self.precursors
@@ -1351,20 +1368,36 @@ mod precursor_join_tests {
         let ion = |owner, mz| DoubleIndexed(10, None, SelectedIonMetadata {
             ion: mzdata::spectrum::SelectedIon { mz, ..Default::default() }, owner,
         });
-        let warned = AtomicBool::new(false);
+        let warned = PrecursorAssociationWarnings::default();
         let output = PrecursorSelectedIonAssembler::new(
             precursors.clone(),
             vec![ion(Some(0), 100.0), ion(Some(1), 200.0), ion(Some(1), 210.0)],
         ).build(Some(&warned));
-        assert!(!warned.load(Ordering::Relaxed));
+        assert!(!warned.ambiguous.load(Ordering::Relaxed));
         assert_eq!(output[0].2.ions.len(), 1);
         assert_eq!(output[1].2.ions.len(), 2);
         let output = PrecursorSelectedIonAssembler::new(
             precursors,
             vec![ion(None, 100.0), ion(Some(99), 200.0), ion(None, 210.0)],
         ).build(Some(&warned));
-        assert!(warned.load(Ordering::Relaxed));
+        assert!(warned.ambiguous.load(Ordering::Relaxed));
         assert_eq!(output[0].2.ions.len(), 3);
+    }
+
+    #[test]
+    fn orphaned_ions_are_reported_and_never_given_another_known_parent() {
+        let precursors = vec![DoubleIndexed(10, Some(0), Precursor::default())];
+        let ion = |source, parent| DoubleIndexed(source, Some(parent), SelectedIonMetadata {
+            ion: mzdata::spectrum::SelectedIon { mz: 100.0, ..Default::default() }, owner: None,
+        });
+        for orphan in [ion(10, 99), ion(20, 0)] {
+            let warnings = PrecursorAssociationWarnings::default();
+            let output = PrecursorSelectedIonAssembler::new(precursors.clone(), vec![orphan])
+                .build(Some(&warnings));
+            assert!(warnings.orphaned.load(Ordering::Relaxed));
+            assert!(!warnings.ambiguous.load(Ordering::Relaxed));
+            assert!(output[0].2.ions.is_empty());
+        }
     }
 }
 
@@ -1573,7 +1606,7 @@ impl<'a> ChromatogramMetadataDecoder<'a> {
         // This sorts the precursor list in addition to merging in the selected ions
         self.precursors =
             PrecursorSelectedIonAssembler::new(self.precursors, self.selected_ions)
-                .build(self.metadata.spectra.precursor_ambiguity_warning());
+                .build(self.metadata.spectra.precursor_association_warnings());
 
         // Row order, as for spectra: the order the writer was given them in.
         for DoubleIndexed(idx, _prec_idx, precursor) in self.precursors.into_iter() {
