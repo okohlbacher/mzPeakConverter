@@ -3381,11 +3381,25 @@ fn filter_mzpeak_to_mzml(input: &Path, output: &Path, opts: &filter::FilterOpts)
     // mzdata encodes each array with zlib before writing it. Prepare bounded batches
     // of spectra in file order and run those independent encoders in parallel.
     let mut next = 0;
+    let mut prefetch_metadata = true;
     while next < items.len() {
         let batch_start = next;
         let mut ready: Vec<(ExportItem, MultiLayerSpectrum)> = Vec::new();
         let mut held = 0usize;
         while next < items.len() && ready.len() < 64 && held < 64 << 20 {
+            const METADATA_WINDOW: usize = 512;
+            if prefetch_metadata && next % METADATA_WINDOW == 0 {
+                let mut ids: Vec<_> = items[next..].iter().take(METADATA_WINDOW)
+                    .filter_map(|item| match *item {
+                        ExportItem::Mass(index) => Some(index as u64),
+                        ExportItem::Wavelength(_) => None,
+                    }).collect();
+                ids.sort_unstable();
+                if let Err(error) = reader.prefetch_spectrum_metadata(&ids) {
+                    log::debug!("spectrum metadata read-ahead failed at item {next}; using indexed reads: {error}");
+                    prefetch_metadata = false;
+                }
+            }
             let item = items[next];
             next += 1;
             let spec = match item {

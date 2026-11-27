@@ -824,32 +824,42 @@ pub(crate) trait SpectrumMetadataQuerySource: BaseMetadataQuerySource {
         }
     }
 
+    #[cfg(feature = "async")]
     fn prepare_rows_for(
         &self,
         index: u64,
         query_indices: &impl SpectrumMetadataIndexLike,
         facet: DataKind,
     ) -> RowSelection {
-        match facet {
-            DataKind::Metadata => query_indices.index_index().row_selection_contains(index),
-            DataKind::Scans => query_indices
-                .scan_index()
-                .map(|s| s.row_selection_contains(index))
-                .unwrap_or_default(),
-            DataKind::Precursors => query_indices
-                .precursor_index()
-                .map(|s| s.row_selection_contains(index))
-                .unwrap_or_default(),
-            DataKind::SelectedIons => query_indices
-                .selected_ion_index()
-                .map(|s| s.row_selection_contains(index))
-                .unwrap_or_default(),
+        self.prepare_rows_between(index, index, query_indices, facet)
+    }
+
+    fn prepare_rows_between(
+        &self,
+        first: u64,
+        last: u64,
+        query_indices: &impl SpectrumMetadataIndexLike,
+        facet: DataKind,
+    ) -> RowSelection {
+        let pages = match facet {
+            DataKind::Metadata => Some(query_indices.index_index()),
+            DataKind::Scans => query_indices.scan_index(),
+            DataKind::Precursors => query_indices.precursor_index(),
+            DataKind::SelectedIons => query_indices.selected_ion_index(),
             _ => unimplemented!(
                 "{facet:?} row selection is not supported by SpectrumMetadataQuerySource",
             ),
-        }
+        };
+        pages.map(|pages| {
+            if first == last {
+                pages.row_selection_contains(first)
+            } else {
+                pages.row_selection_overlaps(&SimpleInterval::new(first, last))
+            }
+        }).unwrap_or_default()
     }
 
+    #[cfg(feature = "async")]
     fn prepare_predicate_for(
         &self,
         index: u64,
@@ -857,6 +867,16 @@ pub(crate) trait SpectrumMetadataQuerySource: BaseMetadataQuerySource {
         impl FnMut(
             arrow::array::RecordBatch,
         ) -> Result<arrow::array::BooleanArray, arrow::error::ArrowError>
+        + 'static,
+    > {
+        self.prepare_predicate_matching(move |value| value == index)
+    }
+
+    fn prepare_predicate_matching(
+        &self,
+        matches: impl Fn(u64) -> bool + Send + 'static,
+    ) -> ArrowPredicateFn<
+        impl FnMut(RecordBatch) -> Result<arrow::array::BooleanArray, arrow::error::ArrowError>
         + 'static,
     > {
         let schema = self.parquet_schema();
@@ -870,7 +890,7 @@ pub(crate) trait SpectrumMetadataQuerySource: BaseMetadataQuerySource {
 
             let it = primary_index
                 .iter()
-                .map(|val| val.is_some_and(|val| val == index));
+                .map(|val| val.is_some_and(&matches));
 
             return Ok(it.map(Some).collect());
         });

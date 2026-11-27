@@ -21,10 +21,14 @@ use sha2::{Digest, Sha512};
 mod range_query;
 
 fn encode(batch: RecordBatch, footer: Vec<KeyValue>) -> Vec<u8> {
+    encode_with_row_group_rows(batch, footer, 9_999)
+}
+
+fn encode_with_row_group_rows(batch: RecordBatch, footer: Vec<KeyValue>, rows: usize) -> Vec<u8> {
     let mut bytes = Vec::new();
     let props = WriterProperties::builder()
         .set_key_value_metadata(Some(footer))
-        .set_max_row_group_row_count(Some(9_999))
+        .set_max_row_group_row_count(Some(rows))
         .build();
     let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), Some(props)).unwrap();
     writer.write(&batch).unwrap();
@@ -105,6 +109,18 @@ fn nullable_point_coordinates_are_decoded_before_range_filtering() {
             KeyValue::new("spectrum_count".to_string(), "3".to_string()),
         ],
     );
+    let precursors = RecordBatch::try_from_iter(vec![
+        ("source_index", Arc::new(UInt64Array::from(vec![0, 2, 2])) as ArrayRef),
+        ("precursor_index", Arc::new(UInt64Array::from(vec![None, None, None])) as ArrayRef),
+        ("precursor_id", Arc::new(StringArray::from(vec!["scan=2", "scan=1", "scan=2"])) as ArrayRef),
+    ]).unwrap();
+    // The side table interleaves spectra, but each spectrum's local ion order
+    // remains meaningful. The indexed per-spectrum path never sees the interleaving.
+    let selected_ions = RecordBatch::try_from_iter(vec![
+        ("source_index", Arc::new(UInt64Array::from(vec![2, 0, 2, 0])) as ArrayRef),
+        ("precursor_index", Arc::new(UInt64Array::from(vec![None, None, None, None])) as ArrayRef),
+        ("selected_ion_mz", Arc::new(Float64Array::from(vec![210.0, 100.0, 200.0, 110.0])) as ArrayRef),
+    ]).unwrap();
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let options =
         zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
@@ -122,6 +138,8 @@ fn nullable_point_coordinates_are_decoded_before_range_filtering() {
             ]),
         ),
         ("spectra_data.parquet", "data_arrays", signal, json!([])),
+        ("foreign-precursors.parquet", "precursors", encode(precursors, Vec::new()), json!([])),
+        ("foreign-selected-ions.parquet", "selected_ions", encode_with_row_group_rows(selected_ions, Vec::new(), 2), json!([])),
     ] {
         zip.start_file(name, options).unwrap();
         zip.write_all(&bytes).unwrap();
@@ -151,6 +169,19 @@ fn nullable_point_coordinates_are_decoded_before_range_filtering() {
             .to_string(),
         "before"
     );
+    let after = reader.get_spectrum_metadata(2).unwrap().unwrap();
+    let precursor_values = |s: &mzdata::spectrum::SpectrumDescription| s.precursor.iter()
+        .map(|p| (p.precursor_id.clone().unwrap(), p.ions.iter().map(|ion| ion.mz).collect::<Vec<_>>()))
+        .collect::<Vec<_>>();
+    assert_eq!(precursor_values(&before), vec![("scan=2".into(), vec![100.0, 110.0])]);
+    assert_eq!(precursor_values(&after), vec![("scan=1".into(), vec![210.0]), ("scan=2".into(), vec![200.0])]);
+    // An export can select only part of a page. Reuse descriptions keyed by ID
+    // and leave an unrelated random read on the normal indexed path.
+    reader.prefetch_spectrum_metadata(&[0, 2]).unwrap();
+    for expected in [before, after] {
+        let cached = reader.get_spectrum_metadata(expected.index as u64).unwrap().unwrap();
+        assert_eq!(format!("{cached:?}"), format!("{expected:?}"));
+    }
     let missing = reader.get_spectrum(1).unwrap();
     assert_eq!(missing.peaks().len(), 0);
     assert!(

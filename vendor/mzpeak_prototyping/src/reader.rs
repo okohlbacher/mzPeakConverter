@@ -118,6 +118,7 @@ pub struct MzPeakReaderTypeOfSource<
     pub query_indices: QueryIndex,
     prefer_spectra_peaks: SignalLoadingPreference,
     spectrum_metadata_cache: Option<Vec<SpectrumDescription>>,
+    spectrum_metadata_prefetch: HashMap<u64, SpectrumDescription>,
     chromatogram_metadata_cache: Option<Vec<ChromatogramDescription>>,
     spectrum_data_cache: CacheBuffer,
     spectrum_peak_cache: CacheBuffer,
@@ -339,6 +340,7 @@ impl<
             metadata,
             query_indices,
             spectrum_metadata_cache: None,
+            spectrum_metadata_prefetch: HashMap::new(),
             chromatogram_metadata_cache: None,
             spectrum_data_cache: Default::default(),
             spectrum_peak_cache: Default::default(),
@@ -1414,7 +1416,32 @@ impl<
             return Ok(cache.get(index as usize).cloned());
         }
 
+        if let Some(description) = self.spectrum_metadata_prefetch.get(&index) {
+            return Ok(Some(description.clone()));
+        }
         MzPeakMassSpectrumFacet(self, CacheBuffer::with_max_size(0)).get_metadata(index)
+    }
+
+    /// Replace the bounded read-ahead buffer with metadata for nearby spectrum IDs.
+    /// Indices must be sorted. Leave a very sparse or singleton request on the indexed path.
+    pub fn prefetch_spectrum_metadata(&mut self, indices: &[u64]) -> io::Result<()> {
+        self.spectrum_metadata_prefetch.clear();
+        let (Some(&first), Some(&last)) = (indices.first(), indices.last()) else {
+            return Ok(());
+        };
+        if indices.len() > 512 || !indices.is_sorted() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid spectrum metadata read-ahead window"));
+        }
+        if indices.len() <= 1 || last - first > 8192 {
+            return Ok(());
+        }
+        let facet = MzPeakMassSpectrumFacet(self, CacheBuffer::with_max_size(0));
+        let indices: std::sync::Arc<[u64]> = indices.into();
+        let descriptions = facet.load_metadata_matching(first, last, move |id| indices.binary_search(&id).is_ok())?;
+        for description in descriptions {
+            self.spectrum_metadata_prefetch.entry(description.index as u64).or_insert(description);
+        }
+        Ok(())
     }
 
     /// VENDORED PATCH (mzPeakConverter, Draft 6): the spectrum SRM/MRM products
@@ -2330,11 +2357,21 @@ pub trait MzPeakSpectrumFacet: Sized {
 
     /// Load a single observation's metadata
     fn get_metadata(&mut self, index: u64) -> io::Result<Option<SpectrumDescription>> {
+        let descriptions = self.load_metadata_matching(index, index, move |value| value == index)?;
+        Ok(descriptions.into_iter().find(|v| v.index as u64 == index))
+    }
+
+    fn load_metadata_matching(
+        &self,
+        first: u64,
+        last: u64,
+        matches: impl Fn(u64) -> bool + Clone + Send + 'static,
+    ) -> io::Result<Vec<SpectrumDescription>> {
         let mut decoder = SpectrumMetadataDecoder::new(self.metadata());
 
         let builder = SpectrumMetadataReader(self.metadata_reader()?);
-        let rows = builder.prepare_rows_for(index, self.metadata_index(), DataKind::Metadata);
-        let predicate = builder.prepare_predicate_for(index);
+        let rows = builder.prepare_rows_between(first, last, self.metadata_index(), DataKind::Metadata);
+        let predicate = builder.prepare_predicate_matching(matches.clone());
         let reader = builder
             .0
             .with_row_selection(rows)
@@ -2347,8 +2384,8 @@ pub trait MzPeakSpectrumFacet: Sized {
 
         if let Some(builder) = self.metadata_scan_reader() {
             let builder = SpectrumMetadataReader(builder?);
-            let rows = builder.prepare_rows_for(index, self.metadata_index(), DataKind::Scans);
-            let predicate = builder.prepare_predicate_for(index);
+            let rows = builder.prepare_rows_between(first, last, self.metadata_index(), DataKind::Scans);
+            let predicate = builder.prepare_predicate_matching(matches.clone());
             let reader = builder
                 .0
                 .with_row_selection(rows)
@@ -2362,8 +2399,8 @@ pub trait MzPeakSpectrumFacet: Sized {
 
         if let Some(builder) = self.metadata_precursor_reader() {
             let builder = SpectrumMetadataReader(builder?);
-            let rows = builder.prepare_rows_for(index, self.metadata_index(), DataKind::Precursors);
-            let predicate = builder.prepare_predicate_for(index);
+            let rows = builder.prepare_rows_between(first, last, self.metadata_index(), DataKind::Precursors);
+            let predicate = builder.prepare_predicate_matching(matches.clone());
             let reader = builder
                 .0
                 .with_row_selection(rows)
@@ -2378,8 +2415,8 @@ pub trait MzPeakSpectrumFacet: Sized {
         if let Some(builder) = self.metadata_selected_ion_reader() {
             let builder = SpectrumMetadataReader(builder?);
             let rows =
-                builder.prepare_rows_for(index, self.metadata_index(), DataKind::SelectedIons);
-            let predicate = builder.prepare_predicate_for(index);
+                builder.prepare_rows_between(first, last, self.metadata_index(), DataKind::SelectedIons);
+            let predicate = builder.prepare_predicate_matching(matches.clone());
             let reader = builder
                 .0
                 .with_row_selection(rows)
@@ -2391,8 +2428,12 @@ pub trait MzPeakSpectrumFacet: Sized {
             }
         }
 
-        let descriptions = decoder.finish();
-        Ok(descriptions.into_iter().find(|v| v.index as u64 == index))
+        if first != last {
+            // The join cursor advances across spectrum IDs. Preserve the row order
+            // within each spectrum even if the side table interleaves different IDs.
+            decoder.selected_ions.sort_by_key(|ion| ion.0);
+        }
+        Ok(decoder.finish())
     }
 
     /// Load all metadata in one shot. This consumes more memory but is more efficient working in
