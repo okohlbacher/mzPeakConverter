@@ -20,7 +20,13 @@ The on-disk format version stays at `0.9.0`.
 - Parquet 60.2 supplies page indexes for repeated columns containing only null values.
   ZIP finalization errors reach the CLI before it replaces the destination file.
 - The offline Draft 6 checker accepts a local copy of the pinned specification. The CI
-  workflow exercises chunk, point and imaging output. See [conformance evidence](docs/DRAFT6-CONFORMANCE.md).
+  workflow exercises chunk, point and imaging output. See the [test results](docs/DRAFT6-RESULTS.md).
+- Historical SCIEX square-root grids can be recovered when conversion provenance and
+  both stored endpoints establish a missing scale. Rewrites record the repair.
+  Range queries account for rounded grid bounds, and singleton chunks use basic encoding.
+- mzML exports preserve product isolation and multistage precursor metadata, wavelength
+  array lengths, auxiliary array contents, and indexed mzML offsets and checksums.
+  Thermo FAIMS scans carry the correct PSI-MS accession for compensation voltage.
 
 
 **Output change (Bruker `.d` grids, every archive's `cv_list`).** The timsTOF grid models are
