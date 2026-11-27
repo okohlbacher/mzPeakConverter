@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     io,
     ops::Deref,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use crate::{
@@ -47,6 +47,10 @@ use parquet::{
 pub trait ReaderFacetMetadataLike {
     fn array_indices(&self) -> &Arc<ArrayIndex>;
     fn id_index(&self) -> &OffsetIndex;
+    fn id_for_index(&self, index: u64) -> Option<&str> {
+        let (id, stored_index) = self.id_index().get_index(usize::try_from(index).ok()?)?;
+        (index == stored_index).then_some(id)
+    }
     fn primary_metadata_map(&self) -> Option<&MetadataMapping>;
     fn precursor_metadata_map(&self) -> Option<&MetadataMapping>;
     fn scan_metadata_map(&self) -> Option<&MetadataMapping>;
@@ -58,6 +62,7 @@ pub trait ReaderFacetMetadataLike {
 pub struct SpectrumMetadataFacet {
     pub(crate) array_indices: Arc<ArrayIndex>,
     pub(crate) id_index: OffsetIndex,
+    sparse_id_ordinals: OnceLock<HashMap<u64, usize, BuildIdentityHasher<u64>>>,
     pub(crate) mz_model_deltas: Vec<Option<Vec<f64>>>,
     pub(crate) auxiliary_array_counts: Vec<u32>,
     pub(crate) spectrum_metadata_map: Option<MetadataMapping>,
@@ -80,6 +85,19 @@ impl ReaderFacetMetadataLike for SpectrumMetadataFacet {
 
     fn id_index(&self) -> &OffsetIndex {
         &self.id_index
+    }
+
+    fn id_for_index(&self, index: u64) -> Option<&str> {
+        if let Some((id, stored_index)) = usize::try_from(index).ok().and_then(|ordinal| self.id_index.get_index(ordinal)) {
+            if stored_index == index {
+                return Some(id);
+            }
+        }
+        let sparse = self.sparse_id_ordinals.get_or_init(|| {
+            self.id_index.iter().enumerate().map(|(ordinal, (_, &index))| (index, ordinal)).collect()
+        });
+        let ordinal = *sparse.get(&index)?;
+        self.id_index.get_index(ordinal).map(|(id, _)| id)
     }
 
     fn primary_metadata_map(&self) -> Option<&MetadataMapping> {
@@ -120,6 +138,7 @@ impl SpectrumMetadataFacet {
         Self {
             array_indices: spectrum_array_indices,
             id_index: spectrum_id_index,
+            sparse_id_ordinals: OnceLock::new(),
             mz_model_deltas,
             auxiliary_array_counts: spectrum_auxiliary_array_counts,
             spectrum_metadata_map,
@@ -1177,13 +1196,17 @@ impl<'a, T: ReaderFacetMetadataLike + 'a> SpectrumMetadataDecoder<'a, T> {
         // Row order: the order the writer was given them in, which is the source's. A reversed
         // traversal here put each spectrum's precursors back to front, so mzdata's `precursor()`
         // (the first) named a different precursor than the mzML the archive was written from.
-        for (idx, _, precursor) in self
+        for (idx, parent_index, mut precursor) in self
             .precursors
             .into_iter()
             .map(CompoundIndexVisitor::unpack)
         {
             if let Some(i) = index_map.get(&idx).copied() {
                 if let Some(spec) = self.descriptions.get_mut(i) {
+                    if precursor.precursor_id.is_none() {
+                        precursor.precursor_id = parent_index.and_then(|parent| self.metadata.id_for_index(parent))
+                            .map(str::to_owned);
+                    }
                     spec.precursor.push(precursor);
                 }
             }

@@ -106,10 +106,16 @@ fn archive() -> Vec<u8> {
         ),
         (
             "precursor_id",
-            Arc::new(StringArray::from_iter_values(
-                precursor_rows
-                    .iter()
-                    .map(|&(i, slot)| name(parent(i, slot))),
+            Arc::new(StringArray::from_iter(
+                precursor_rows.iter().map(|&(i, slot)| {
+                    if parent_index(i, slot).is_none() {
+                        Some("mzspec:PXD000001:external:scan:2".to_owned())
+                    } else if i % 2 == 0 {
+                        None
+                    } else {
+                        Some(name(parent(i, slot)))
+                    }
+                }),
             )),
         ),
     ]);
@@ -195,7 +201,11 @@ fn metadata_read_ahead_matches_indexed_reads_across_two_windows() {
             assert_eq!(times, [ordinal as f64, ordinal as f64 + 0.125]);
             if ordinal >= 2 {
                 assert_eq!(cached.precursor.len(), 2);
-                let first = name(parent(ordinal, 0));
+                let first = if parent_index(ordinal, 0).is_none() {
+                    "mzspec:PXD000001:external:scan:2".to_owned()
+                } else {
+                    name(parent(ordinal, 0))
+                };
                 let second = name(parent(ordinal, 1));
                 assert_eq!(
                     cached.precursor[0].precursor_id.as_deref(),
