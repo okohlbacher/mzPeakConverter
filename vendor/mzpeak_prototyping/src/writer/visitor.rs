@@ -910,9 +910,15 @@ impl VisitorBase for ParamBuilder {
 
 impl StructVisitor<mzdata::Param> for ParamBuilder {
     fn append_value(&mut self, item: &mzdata::Param) -> bool {
-        self.curie.append_option(item.curie().as_ref());
-        self.name.append_value(item.name());
-        self.unit.append_option(item.unit.to_curie().as_ref());
+        if let Some(literal) = crate::param::LiteralCvParam::decode_name(item.name()) {
+            self.curie.0.append_option(literal.accession.as_deref());
+            self.name.append_value(literal.name);
+            self.unit.0.append_option(literal.unit.as_deref());
+        } else {
+            self.curie.append_option(item.curie().as_ref());
+            self.name.append_value(item.name());
+            self.unit.append_option(item.unit.to_curie().as_ref());
+        }
         self.value.append_value(&item.value)
     }
 }

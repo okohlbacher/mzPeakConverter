@@ -172,6 +172,7 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
         apply_user_pixel_size(&mut index, user, input)?;
     }
     let orig_files = index_file_entries(&index)?;
+    let dropped_by_request = |name: &str| opts.drop_aux.iter().any(|glob| glob_match(glob, name));
 
     let member_names = archive.names(&orig_files);
     let present: HashSet<&String> = member_names.iter().collect();
@@ -224,7 +225,8 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
     // main.rs), so filtering into an archive and exporting that writes the spectra a filtered export
     // does: `--ms-level` leaves them all out, since they have no MS level, and `--rt` keeps those inside
     // the window. `None` copies their facets as they are.
-    let wavelength_meta = find_member(&orig_files, EntityType::WavelengthSpectrum, DataKind::Metadata);
+    let wavelength_meta = find_member(&orig_files, EntityType::WavelengthSpectrum, DataKind::Metadata)
+        .filter(|file| !dropped_by_request(&file.name));
     let has_wavelength = wavelength_meta.is_some();
     let wavelength_rows = if let Some(entry) = wavelength_meta.filter(|_| filtering_spectra) {
         let bytes = archive.read(&entry.name)?;
@@ -276,7 +278,7 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
     let omit_wavelength = wavelength_survivors.as_ref().is_some_and(Renumber::is_empty);
     let mut repairs = HashMap::new();
     for (name, file) in &orig_files {
-        if known_parquet(file) && !(omit_wavelength && file.entity_type == EntityType::WavelengthSpectrum) {
+        if !dropped_by_request(name) && known_parquet(file) && !(omit_wavelength && file.entity_type == EntityType::WavelengthSpectrum) {
             let repair = archive.inspect_parquet(input, file).with_context(|| format!("checking facet {name}"))?;
             grid_migrated |= repair.migrate_grid;
             repairs.insert(name.clone(), repair);
@@ -299,14 +301,13 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
     let out = File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
     let mut w = ZipArchiveWriter::new(out);
 
-    let drop_globs = &opts.drop_aux;
     let mut dropped: Vec<String> = Vec::new();
 
     for name in &member_names {
         if name == "mzpeak_index.json" {
             continue; // regenerated at finish()
         }
-        if drop_globs.iter().any(|g| glob_match(g, name)) {
+        if dropped_by_request(name) {
             dropped.push(name.clone());
             continue;
         }
@@ -348,10 +349,15 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
             // Through the hashing path: the bytes changed, so the SHA-512 must be recomputed. The
             // entry is the source's, and `start_for_entry` + `write_all` shipped its old checksum on
             // the re-encoded bytes (review 2026-09-30).
+            let out_bytes = bytes::Bytes::from(out_bytes);
+            if known_table {
+                w.note_cv_usage(parquet_cv_usage(out_bytes.clone(), &fe)?);
+            }
             w.add_file_from_read(&mut std::io::Cursor::new(&out_bytes), None::<&String>, Some(fe))
                 .with_context(|| format!("writing member {name}"))?;
         } else {
-            // Non-Parquet member (vendor side-file, image, sdrf, …): copy verbatim, streamed.
+            w.note_cv_usage(repair.source_cv_usage);
+            // Unchanged members are copied verbatim.
             w.add_file_from_read(&mut src, None::<&String>, Some(fe))
                 .with_context(|| format!("copying member {name}"))?;
         }
@@ -394,7 +400,7 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
     if let Some(entries) = index["files"].as_array_mut() {
         entries.retain(|entry| !entry["name"].as_str().is_some_and(|name| dropped.iter().any(|d| d == name)));
     }
-    w.finish_preserving_index(index).map_err(|e| anyhow!("finalizing {}: {e}", output.display()))?;
+    w.finish_preserving_index(index).with_context(|| format!("finalizing {}", output.display()))?;
     tmp_guard.finish(output)?;
     Ok(())
 }
@@ -1503,11 +1509,19 @@ fn signal_index_key(entity: &EntityType) -> Option<(&'static str, &'static str)>
     }
 }
 
+fn parquet_cv_usage<T: ChunkReader + 'static>(source: T, entry: &FileEntry) -> Result<mzpeak_prototyping::cv_scope::CvUsage> {
+    let mut usage = mzpeak_prototyping::cv_scope::CvUsage::default();
+    let marked = mzpeak_prototyping::cv_scope::term_marker_leaves(&serde_json::to_value(&entry.column_mapping)?);
+    usage.parquet(source, &entry.name, &marked)?;
+    Ok(usage)
+}
+
 #[derive(Default)]
 struct FooterRepair {
     missing_indexes: bool,
     array_index: Option<KeyValue>,
     migrate_grid: bool,
+    source_cv_usage: mzpeak_prototyping::cv_scope::CvUsage,
 }
 
 impl FooterRepair {
@@ -1596,7 +1610,7 @@ impl FooterRepair {
             }));
         }
         let array_index = if updated { Some(KeyValue::new(key.to_string(), serde_json::to_string(&index)?)) } else { None };
-        Ok(Self { missing_indexes, array_index, migrate_grid })
+        Ok(Self { missing_indexes, array_index, migrate_grid, ..Self::default() })
     }
 
     fn needed(&self) -> bool {
@@ -2394,8 +2408,10 @@ impl RewriteInput {
                 let zip_member = zip.by_name(name)?;
                 if zip_member.compression() != zip::CompressionMethod::Stored {
                     drop(zip_member);
-                    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(self.read(name)?))?;
-                    return FooterRepair::inspect_reader(builder, entry);
+                    let bytes = bytes::Bytes::from(self.read(name)?);
+                    let mut repair = FooterRepair::inspect_reader(ParquetRecordBatchReaderBuilder::try_new(bytes.clone())?, entry)?;
+                    repair.source_cv_usage = parquet_cv_usage(bytes, entry)?;
+                    return Ok(repair);
                 }
                 ArchiveFacetReader::new(File::open(archive_path)?, zip_member.data_start(), zip_member.size(), 0)
             }
@@ -2405,8 +2421,10 @@ impl RewriteInput {
                 ArchiveFacetReader::new(file, 0, size, 0)
             }
         };
-        let builder = ParquetRecordBatchReaderBuilder::try_new(member)?;
-        FooterRepair::inspect_reader(builder, entry)
+        let builder = ParquetRecordBatchReaderBuilder::try_new(member.try_clone()?)?;
+        let mut repair = FooterRepair::inspect_reader(builder, entry)?;
+        repair.source_cv_usage = parquet_cv_usage(member, entry)?;
+        Ok(repair)
     }
 
     fn names(&self, files: &HashMap<String, FileEntry>) -> Vec<String> {

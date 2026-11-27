@@ -88,6 +88,7 @@ def add_auxiliary(table, opaque):
             descriptor("mean charge array", "MS:1002478", struct.pack("<2f", *AUX_VALUES), dtype="MS:1000521"),
             descriptor("new codec array", None, zlib.compress(raw_f64), "MS:1003088"),
             descriptor("opaque half precision array", None, struct.pack("<2e", *AUX_VALUES), dtype="MS:1000520"),
+            descriptor("ASCII auxiliary array", None, b"sample\0tag\0", dtype="MS:1001479"),
         ])
     table = table.set_column(position, table.schema.field(position), pa.array(arrays, dtype))
     count_position = table.column_names.index("number_of_auxiliary_arrays")
@@ -95,13 +96,65 @@ def add_auxiliary(table, opaque):
     return table.set_column(count_position, field, pa.array([len(a or []) for a in arrays], field.type))
 
 
+def annotated_signal(source, output, layout, wide):
+    name = "spectra_peaks.parquet"
+    string = pa.large_string() if wide else pa.string()
+    with zipfile.ZipFile(source) as old, zipfile.ZipFile(output, "w", zipfile.ZIP_STORED) as new:
+        index = json.loads(old.read("mzpeak_index.json"))
+        for entry in index["files"]:
+            raw = old.read(entry["name"])
+            if entry["name"] == name:
+                parquet = pq.ParquetFile(io.BytesIO(raw))
+                table = parquet.read()
+                root = table[layout].combine_chunks()
+                counts = [1] * len(root)
+                if layout == "chunk":
+                    counts = [len(row) for row in root.field("intensity").to_pylist()]
+                fields = [field.name for field in root.type]
+                arrays = [root.field(field) for field in fields]
+                columns = [
+                    ("opt_ascii", "ASCII annotation", "MS:1001479", "alpha"),
+                    ("opt_unicode", "Unicode annotation", "MS:1001479", "café"),
+                    ("opt_new_dtype", "Future annotation", "MS:1000520", "unfamiliar"),
+                ]
+                footer = {k: v for k, v in parquet.metadata.metadata.items() if k != b"ARROW:schema"}
+                array_index = json.loads(footer[b"spectrum_array_index"])
+                for field, label, dtype, value in columns:
+                    fields.append(field)
+                    if layout == "point":
+                        arrays.append(pa.array([value] * len(root), type=string))
+                    else:
+                        list_type = pa.large_list(string) if wide else pa.list_(string)
+                        arrays.append(pa.array([[value] * n for n in counts], type=list_type))
+                    array_index["entries"].append({
+                        "context": "spectrum", "path": f"{layout}.{field}",
+                        "array_name": label, "array_type": "MS:1000786", "data_type": dtype,
+                        "buffer_format": "point" if layout == "point" else "chunk_secondary",
+                        "unit": None, "sorting_rank": None,
+                    })
+                footer[b"spectrum_array_index"] = json.dumps(array_index).encode()
+                projected = pa.table({layout: pa.StructArray.from_arrays(arrays, names=fields)})
+                encoded = io.BytesIO()
+                pq.write_table(projected.replace_schema_metadata(footer), encoded, write_page_index=True)
+                raw = encoded.getvalue()
+                entry["checksum"] = hashlib.sha512(raw).hexdigest()
+            new.writestr(entry["name"], raw)
+        new.writestr("mzpeak_index.json", json.dumps(index))
+
+
+def read_binary(array):
+    terms = {p.attrib["accession"] for p in array.findall("{*}cvParam")}
+    raw = base64.b64decode(array.find("{*}binary").text)
+    if "MS:1000574" in terms:
+        raw = zlib.decompress(raw)
+    return raw, terms
+
+
 def read_auxiliary(observation):
     for array in observation.findall(".//{*}binaryDataArray"):
         terms = {p.attrib["accession"] for p in array.findall("{*}cvParam")}
         if "MS:1000517" in terms:
-            raw = base64.b64decode(array.find("{*}binary").text)
-            if "MS:1000574" in terms:
-                raw = zlib.decompress(raw)
+            raw, _ = read_binary(array)
             return struct.unpack("<2d", raw)
     raise AssertionError("missing auxiliary signal-to-noise array")
 
@@ -159,12 +212,57 @@ class Draft6ReaderLayouts(unittest.TestCase):
                      if p.attrib.get("accession") == "MS:1000786"}
             self.assertTrue({"name-only array", "mean charge array"} <= named)
             self.assertTrue({"new codec array", "opaque half precision array"}.isdisjoint(named))
+            ascii_array = next(array for array in chromatogram.findall(".//{*}binaryDataArray")
+                               if any(p.attrib.get("value") == "ASCII auxiliary array"
+                                      for p in array.findall("{*}cvParam")))
+            payload, terms = read_binary(ascii_array)
+            self.assertIn("MS:1001479", terms)
+            self.assertEqual(payload, b"sample\0tag\0")
+            self.assertEqual(ascii_array.attrib.get("arrayLength", chromatogram.attrib["defaultArrayLength"]), "2")
             self.convert(archive, rewritten, "--rt", "0-999")
             def auxiliary_descriptors(path):
                 with zipfile.ZipFile(path) as packed:
                     table = pq.read_table(io.BytesIO(packed.read("chromatograms_metadata.parquet")))
                     return table["auxiliary_arrays"][0].as_py()
             self.assertEqual(auxiliary_descriptors(rewritten), auxiliary_descriptors(archive))
+
+    def test_parallel_ascii_strings_export_from_both_signal_layouts(self):
+        with tempfile.TemporaryDirectory() as temp:
+            temp = Path(temp)
+            fixture = ROOT / "tests/fixtures/tiny_centroid_only.mzML"
+            for layout, mode in (("point", "point"), ("chunk", "chunked")):
+                source = temp / f"{layout}.mzpeak"
+                self.convert(fixture, source, "--layout", mode, "--no-numpress", "--no-mz-lattice")
+                for wide in (False, True):
+                    archive = temp / f"{layout}-{wide}.mzpeak"
+                    output = temp / f"{layout}-{wide}.mzML"
+                    annotated_signal(source, archive, layout, wide)
+                    self.convert(archive, output)
+                    spectrum = ET.parse(output).getroot().find(".//{*}spectrum")
+                    arrays = {
+                        p.attrib["value"]: array
+                        for array in spectrum.findall(".//{*}binaryDataArray")
+                        for p in array.findall("{*}cvParam")
+                        if p.attrib["accession"] == "MS:1000786"
+                    }
+                    payload, terms = read_binary(arrays["ASCII annotation"])
+                    self.assertIn("MS:1001479", terms)
+                    self.assertEqual(payload, b"alpha\0" * int(spectrum.attrib["defaultArrayLength"]))
+                    self.assertNotIn("Unicode annotation", arrays)
+                    self.assertNotIn("Future annotation", arrays)
+
+                    rewritten = temp / f"{layout}-{wide}-rewritten.mzpeak"
+                    self.convert(archive, rewritten, "--rt", "0-999")
+                    def labels(path):
+                        with zipfile.ZipFile(path) as packed:
+                            parquet = pq.ParquetFile(io.BytesIO(packed.read("spectra_peaks.parquet")))
+                            root = parquet.read()[layout].combine_chunks()
+                            footer = json.loads(parquet.metadata.metadata[b"spectrum_array_index"])
+                            entries = [entry for entry in footer["entries"] if ".opt_" in entry["path"]]
+                            values = tuple(root.field(field).to_pylist() for field in
+                                           ("opt_ascii", "opt_unicode", "opt_new_dtype"))
+                            return entries, values
+                    self.assertEqual(labels(archive), labels(rewritten))
 
 
 if __name__ == "__main__":

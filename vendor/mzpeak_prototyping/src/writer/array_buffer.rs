@@ -1582,13 +1582,13 @@ impl ArrayBuffersBuilder {
     /// This special case will be handled by [`ArrowArrayChunk`](crate::chunk_series::ArrowArrayChunk) which is sensitive
     /// to the schema itself. The point layout managed by [`PointBuffers`] doesn't check [`BufferName`] mapping as strictly
     /// and needs no special treatment.
-    fn apply_null_zero_transform_modifier(&mut self) {
+    fn apply_null_zero_transform_modifier(&mut self, mark_coordinates: bool) {
         if self.null_zeros {
             for f in self.array_fields.iter_mut() {
                 if let Some(mut name) = BufferName::from_field(self.buffer_context, f.clone()) {
                     match self.buffer_context {
                         BufferContext::Spectrum => match name.array_type {
-                            ArrayType::MZArray => {
+                            ArrayType::MZArray if mark_coordinates => {
                                 if name.transform.is_none() {
                                     let new_name = name
                                         .clone()
@@ -1701,9 +1701,13 @@ impl ArrayBuffersBuilder {
         self.overrides.propagate_priorities(&primaries);
         let mut fields: Vec<FieldRef> = schema.fields().iter().cloned().collect();
         self.prefix = "chunk".to_string();
+        let sparse_coordinates = matches!(self.chunking_strategy, Some(ChunkingStrategy::Delta { .. }))
+            && self.mz_boundary.is_none();
+        let sparse_grid_intensity = matches!(self.chunking_strategy, Some(ChunkingStrategy::Grid { .. }));
+        self.null_zeros &= mask_zero_intensity_runs && (sparse_coordinates || sparse_grid_intensity);
         if self.null_zeros {
-            self.apply_null_zero_transform_modifier()
-        };
+            self.apply_null_zero_transform_modifier(sparse_coordinates);
+        }
         fields.push(Field::new(self.prefix.clone(), self.dtype(), true).into());
         let schema = Arc::new(Schema::new_with_metadata(
             fields.clone(),
@@ -1760,7 +1764,7 @@ impl ArrayBuffersBuilder {
         self.overrides.propagate_priorities(&primaries);
         let mut fields: Vec<FieldRef> = schema.fields().iter().cloned().collect();
         if self.null_zeros {
-            self.apply_null_zero_transform_modifier()
+            self.apply_null_zero_transform_modifier(true)
         };
         fields.push(Field::new(self.prefix.clone(), self.dtype(), true).into());
         let mut buffers: HashMap<String, Vec<ArrayRef>> =

@@ -80,6 +80,7 @@ mod fidelity;
 mod vendor_sqlite;
 mod imaging;
 mod bruker_maldi;
+mod mzml_ascii;
 mod mzml_contact;
 mod mis_registration;
 mod mzml_header;
@@ -2771,6 +2772,8 @@ fn convert_to_mzml(
         } else {
             (None, None, None, None, input.to_path_buf())
         };
+    let literal_cv = preserve_literal_mzml_cv(&read_path)?;
+    let read_path = literal_cv.as_ref().map(|copy| copy.file.clone()).unwrap_or(read_path);
     if is_tdf_dir(input) {
         bruker_native::refuse_timsrust_lookalikes(input)?; // mzdata opens a TDF .d through timsrust
     }
@@ -3399,15 +3402,19 @@ fn filter_mzpeak_to_mzml(input: &Path, output: &Path, opts: &filter::FilterOpts)
     // The archive's own TIC/base-peak go across too; the writer's summary is added only for the
     // kind the archive lacks.
     let n_chrom = mzdata::prelude::ChromatogramSource::count_chromatograms(&reader);
+    let chromatogram_ids: std::collections::HashSet<String> = reader
+        .load_all_chromatogram_metadata()?.as_deref().unwrap_or_default()
+        .iter().map(|c| c.id.clone()).collect();
     let mut chroms: Vec<Chromatogram> = Vec::with_capacity(n_chrom);
     for i in 0..n_chrom {
-        let Some(mut c) = mzdata::prelude::ChromatogramSource::get_chromatogram_by_index(&mut reader, i) else { continue };
+        let mut c = mzdata::prelude::ChromatogramSource::get_chromatogram_by_index(&mut reader, i)
+            .ok_or_else(|| anyhow!("could not read stored chromatogram {i} during mzML export"))?;
         c.description_mut().precursor.iter_mut().for_each(correct_reader_ion_terms);
         mzml_unstated::mark_precursors(c.description_mut().precursor.iter_mut(), mzml_unstated::Zeros::NONE);
         demote_mzp_params_chrom(c.description_mut());
         // A precursor's `spectrumRef`, which the archive keeps beside the chromatogram namespace.
         let index = reader.get_index();
-        exchange_chromatogram_references(c.description_mut(), CHROM_PARENT_REFS, CHROM_SPECTRUM_REFS, |id| index.get(id).is_some());
+        restore_chromatogram_references(c.description_mut(), |id| index.get(id).is_some(), |id| chromatogram_ids.contains(id));
         unreferenced += drop_precursor_references(&mut c.description_mut().precursor, &left_out);
         if let Some(window) = opts.rt {
             cut_chromatogram_to_window(&mut c, window);
@@ -3589,7 +3596,6 @@ fn write_mzml_spectrum<W: Write>(
     spec: &mut MultiLayerSpectrum,
     stated: mzml_unstated::Zeros,
 ) -> io::Result<()> {
-    use mzdata::prelude::SpectrumWriter;
     // Before the marks: a time nobody stated is not a number after them.
     let time = spec.start_time();
     let time = if stated.states_time(time) { time } else { f64::NAN };
@@ -3601,7 +3607,7 @@ fn write_mzml_spectrum<W: Write>(
     let empty = mzml_signal(spec);
     let point = (spec.ms_level() == 1).then(|| (time, chromatogram_summary(spec)));
     let (tic, bic) = (std::mem::take(&mut w.tic_collector), std::mem::take(&mut w.bic_collector));
-    let written = with_empty_arrays_uncompressed(w, empty, |w| SpectrumWriter::write(w, &*spec));
+    let written = with_empty_arrays_uncompressed(w, empty, |w| mzml_ascii::write_spectrum(w, spec));
     (w.tic_collector, w.bic_collector) = (tic, bic);
     if let Some((time, (tic, base_peak))) = point {
         w.tic_collector.add(time, tic as f32);
@@ -3740,24 +3746,37 @@ fn with_empty_arrays_uncompressed<W: Write, T>(
     written
 }
 
-/// Write a wavelength (UV/PDA) spectrum through mzdata's mzML writer, keeping it out of the TIC and
-/// base-peak chromatograms the writer sums at close: `write_spectrum` adds every spectrum it writes,
-/// so a PDA run's absorbance, negative values included, landed in a mass spectrometer's TIC. What
-/// else the writer states wrongly for such a spectrum, [`mzml_wavelength`] blanks from its output.
+/// Write a UV/PDA observation in the open spectrum list. mzdata derives its default length
+/// from m/z, while the wavelength array supplies the length here. Write the descriptors and
+/// binary arrays directly so the absorbance does not contribute to the run's TIC or BPC.
 fn write_wavelength_spectrum<W: Write>(
     w: &mut mzdata::io::mzml::MzMLWriter<W>,
     spec: &mut mzdata::spectrum::MultiLayerSpectrum,
 ) -> Result<()> {
-    use mzdata::prelude::{SpectrumLike, SpectrumWriter};
-    // Unknown makes mzdata warn and write `positive scan` anyway; the sink blanks the term either way.
+    use mzdata::prelude::SpectrumLike;
+    use quick_xml::events::{BytesEnd, BytesStart, Event};
+
+    // The wavelength sink removes the polarity mzdata would otherwise invent with a warning.
     if spec.description().polarity == mzdata::spectrum::ScanPolarity::Unknown {
         spec.description_mut().polarity = mzdata::spectrum::ScanPolarity::Positive;
     }
     let empty = spec.arrays.as_mut().map(empty_arrays_for_mzml).unwrap_or_default();
-    let (tic, bic) = (std::mem::take(&mut w.tic_collector), std::mem::take(&mut w.bic_collector));
-    let written = with_empty_arrays_uncompressed(w, empty, |w| SpectrumWriter::write(w, &*spec));
-    (w.tic_collector, w.bic_collector) = (tic, bic);
-    written.map(|_| ()).map_err(|e| anyhow!("writing wavelength spectrum {} to mzML: {e}", spec.id()))
+    let no_arrays = BinaryArrayMap::new();
+    let arrays = spec.arrays.as_ref().unwrap_or(&no_arrays);
+    let mut summary = w.spectrum_has_summaries(spec);
+    summary.count = arrays.get(&ArrayType::WavelengthArray).map(|a| a.data_len()).transpose()
+        .map_err(|e| anyhow!("wavelength spectrum {}: {e}", spec.id()))?.unwrap_or(0);
+    let written = with_empty_arrays_uncompressed(w, empty, |w| -> anyhow::Result<()> {
+        let offset = w.stream_position()?;
+        w.spectrum_offset_index.insert(spec.id().to_string(), offset);
+        let mut tag = BytesStart::new("spectrum");
+        let count = w.start_spectrum(spec, &mut tag, &summary)?;
+        w.write_spectrum_descriptors(spec, &summary)?;
+        mzml_ascii::write_arrays(w, arrays, count)?;
+        w.write_event(Event::End(BytesEnd::new("spectrum")))?;
+        Ok(())
+    });
+    written.with_context(|| format!("writing wavelength spectrum {} to mzML", spec.id()))
 }
 
 /// Cut a chromatogram to the `--rt` window `[lo, hi]` (minutes) as the `.mzpeak` filter lane cuts
@@ -4260,7 +4279,7 @@ fn write_source_chromatograms_mzml<W: std::io::Write, I: Iterator<Item = Chromat
     w.chromatogram_count = (kept.len() + summaries.len()) as u64;
     for chrom in kept.iter_mut().chain(&mut summaries) {
         let empty = empty_arrays_for_mzml(&mut chrom.arrays);
-        with_empty_arrays_uncompressed(w, empty, |w| w.write_chromatogram(chrom))
+        with_empty_arrays_uncompressed(w, empty, |w| mzml_ascii::write_chromatogram(w, chrom))
             .map_err(|e| anyhow!("writing chromatogram {:?} to mzML: {e}", chrom.id()))?;
     }
     w.wrote_summaries = true;
@@ -5494,6 +5513,8 @@ fn convert_file(
         } else {
             (None, None, None, None, input.to_path_buf())
         };
+    let literal_cv = preserve_literal_mzml_cv(&read_path)?;
+    let read_path = literal_cv.as_ref().map(|copy| copy.file.clone()).unwrap_or(read_path);
     let read_path: &Path = read_path.as_path();
     if is_tdf_dir(input) {
         bruker_native::refuse_timsrust_lookalikes(input)?; // mzdata opens a TDF .d through timsrust
@@ -6767,6 +6788,88 @@ fn replace_obsolete_integer_terms(input: &Path, declared: &str) -> Result<Option
     let guard = TranscodeGuard { dir: dir.clone(), file: dir.join(format!("{stem}.{ext}")) };
     fs::write(&guard.file, text).with_context(|| format!("writing {}", guard.file.display()))?;
     link_ibd_beside(input, &dir, stem)?;
+    Ok(Some(guard))
+}
+
+/// Give mzdata unrecognized CV bindings as reversible user parameters. Only a source that
+/// declares a namespace mzdata cannot model needs a transformed input copy.
+fn preserve_literal_mzml_cv(input: &Path) -> Result<Option<TranscodeGuard>> {
+    use quick_xml::events::{BytesStart, Event};
+    use mzpeak_prototyping::param::{LiteralCvParam, parse_curie};
+
+    let ext = input.extension().and_then(|s| s.to_str()).unwrap_or("");
+    if !ext.eq_ignore_ascii_case("mzml") && !ext.eq_ignore_ascii_case("imzml") {
+        return Ok(None);
+    }
+    let attribute = |element: &BytesStart<'_>, key: &[u8]| {
+        element.attributes().flatten().find(|attr| attr.key.as_ref() == key)
+            .and_then(|a| a.unescape_value().ok().map(|v| v.into_owned()))
+    };
+    let mut source = quick_xml::Reader::from_reader(BufReader::new(fs::File::open(input)?));
+    let mut buf = Vec::new();
+    let mut foreign = false;
+    loop {
+        match source.read_event_into(&mut buf)? {
+            Event::Start(e) | Event::Empty(e) if e.name().as_ref() == b"cv" => {
+                foreign |= attribute(&e, b"id").is_some_and(|id| {
+                    id != "MZP" && parse_curie(&format!("{id}:1")).is_err()
+                });
+            }
+            Event::End(e) if e.name().as_ref() == b"cvList" => break,
+            Event::Start(e) if e.name().as_ref() == b"run" => break,
+            Event::Eof => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    if !foreign {
+        return Ok(None);
+    }
+    // The offsets of an indexed source must be regenerated after replacing its parameters.
+    // Reuse the input-normalization lane's index repair for this uncommon private copy.
+    let mut source = quick_xml::Reader::from_reader(BufReader::new(fs::File::open(input)?));
+    let mut output = quick_xml::Writer::new(Vec::new());
+    let mut replaced = 0;
+    let mut end_cv = false;
+    loop {
+        let event = source.read_event_into(&mut buf)?;
+        match event {
+            Event::Start(ref e) | Event::Empty(ref e) if e.name().as_ref() == b"cvParam" => {
+                let accession = attribute(e, b"accession");
+                let unit = attribute(e, b"unitAccession");
+                if LiteralCvParam::unsupported(accession.as_deref(), unit.as_deref()) {
+                    let literal = LiteralCvParam { name: attribute(e, b"name").unwrap_or_default(), accession, unit };
+                    let name = literal.encode_name();
+                    let value = attribute(e, b"value").unwrap_or_default();
+                    let mut user = BytesStart::new("userParam");
+                    user.push_attribute(("name", name.as_str()));
+                    user.push_attribute(("value", value.as_str()));
+                    output.write_event(Event::Empty(user))?;
+                    replaced += 1;
+                    end_cv = matches!(event, Event::Start(_));
+                } else {
+                    output.write_event(event)?;
+                }
+            }
+            Event::End(ref e) if end_cv && e.name().as_ref() == b"cvParam" => end_cv = false,
+            Event::Eof => break,
+            other => output.write_event(other)?,
+        }
+        buf.clear();
+    }
+    if replaced == 0 {
+        return Ok(None);
+    }
+    let xml = String::from_utf8(output.into_inner())?;
+    let xml = rebuild_mzml_index(&xml).unwrap_or(xml);
+    let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("input");
+    let (dir, ()) = fresh_temp(".mzpc-cv", stem, |p| fs::create_dir(p))?;
+    let guard = TranscodeGuard { dir: dir.clone(), file: dir.join(format!("{stem}.{ext}")) };
+    fs::write(&guard.file, xml)?;
+    if ext.eq_ignore_ascii_case("imzml") {
+        link_ibd_beside(input, &dir, stem)?;
+    }
+    log::info!("preserved {replaced} literal controlled-vocabulary parameter(s)");
     Ok(Some(guard))
 }
 
@@ -8143,6 +8246,17 @@ fn mzdata_reads_thermo_raw(input: &Path) -> bool {
     input.is_file() && infer_format(input).is_ok_and(|(format, _)| format == MassSpectrometryFormat::ThermoRaw)
 }
 
+/// Embed a Parquet facet built in memory, its CV prefixes noted for the archive's `cv_list`
+/// (Draft 6 audit #3: every prefix used anywhere, proprietary facets included).
+fn embed_parquet_facet(zip: &mut ZipArchiveWriter<fs::File>, bytes: Vec<u8>, fe: mzpeak_prototyping::archive::FileEntry) -> Result<()> {
+    let bytes = bytes::Bytes::from(bytes);
+    let mut usage = mzpeak_prototyping::cv_scope::CvUsage::default();
+    usage.parquet(bytes.clone(), &fe.name, &Default::default())?;
+    zip.add_file_from_read(&mut &bytes[..], None::<&String>, Some(fe))?;
+    zip.note_cv_usage(usage);
+    Ok(())
+}
+
 /// Build + embed the Thermo `vendor_scan_trailers.parquet` proprietary facet (Track 2). Best-effort:
 /// a trailer-read failure is logged but does not abort the (already-written) conversion.
 fn embed_thermo_trailers(zip: &mut ZipArchiveWriter<fs::File>, input: &Path) -> Result<()> {
@@ -8163,8 +8277,7 @@ fn embed_thermo_trailers(zip: &mut ZipArchiveWriter<fs::File>, input: &Path) -> 
                 mzpeak_prototyping::archive::EntityType::Spectrum,
                 mzpeak_prototyping::archive::DataKind::Proprietary,
             );
-            zip.add_file_from_read(&mut std::io::Cursor::new(bytes), None::<&String>, Some(fe))
-                .context("embedding vendor_scan_trailers.parquet")?;
+            embed_parquet_facet(zip, bytes, fe).context("embedding vendor_scan_trailers.parquet")?;
             log::info!("embedded Thermo vendor_scan_trailers facet");
         }
         Ok(None) => log::debug!("no Thermo scan trailers to embed"),
@@ -8179,8 +8292,7 @@ fn embed_thermo_trailers(zip: &mut ZipArchiveWriter<fs::File>, input: &Path) -> 
     };
     match thermo_status::build_status_log_facet(&handle) {
         Ok(Some(bytes)) => {
-            zip.add_file_from_read(&mut std::io::Cursor::new(bytes), None::<&String>, Some(proprietary("vendor_status_log.parquet")))
-                .context("embedding vendor_status_log.parquet")?;
+            embed_parquet_facet(zip, bytes, proprietary("vendor_status_log.parquet")).context("embedding vendor_status_log.parquet")?;
             log::info!("embedded Thermo vendor_status_log facet");
         }
         Ok(None) => log::debug!("no Thermo status logs to embed"),
@@ -8188,8 +8300,7 @@ fn embed_thermo_trailers(zip: &mut ZipArchiveWriter<fs::File>, input: &Path) -> 
     }
     match thermo_status::build_trailer_wide_facet(&handle) {
         Ok(Some(bytes)) => {
-            zip.add_file_from_read(&mut std::io::Cursor::new(bytes), None::<&String>, Some(proprietary("vendor_scan_trailers_wide.parquet")))
-                .context("embedding vendor_scan_trailers_wide.parquet")?;
+            embed_parquet_facet(zip, bytes, proprietary("vendor_scan_trailers_wide.parquet")).context("embedding vendor_scan_trailers_wide.parquet")?;
             log::info!("embedded Thermo vendor_scan_trailers_wide facet");
         }
         Ok(None) => log::debug!("no Thermo wide trailers to embed"),
@@ -10085,6 +10196,42 @@ fn exchange_chromatogram_references(
     count
 }
 
+/// Writers through 0.18 could put an mzML spectrum ID in the chromatogram-parent field.
+fn restore_chromatogram_references(
+    descr: &mut ChromatogramDescription, spectrum_exists: impl Fn(&str) -> bool,
+    chromatogram_exists: impl Fn(&str) -> bool,
+) {
+    let legacy: Vec<_> = descr.precursor.iter_mut().map(|p| {
+        if p.precursor_id.as_deref().is_some_and(|id| spectrum_exists(id) && !chromatogram_exists(id)) {
+            p.precursor_id.take()
+        } else {
+            None
+        }
+    }).collect();
+    exchange_chromatogram_references(descr, CHROM_PARENT_REFS, CHROM_SPECTRUM_REFS, spectrum_exists);
+    for (p, old) in descr.precursor.iter_mut().zip(legacy) {
+        if p.precursor_id.is_none() {
+            p.precursor_id = old;
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_chromatogram_references_follow_the_existing_namespace() {
+    use mzdata::spectrum::Precursor;
+    let mut d = ChromatogramDescription::default();
+    for id in ["scan=5", "both", "other trace"] {
+        d.precursor.push(Precursor { precursor_id: Some(id.into()), ..Default::default() });
+    }
+    restore_chromatogram_references(&mut d, |id| ["scan=5", "both"].contains(&id),
+        |id| ["other trace", "both"].contains(&id));
+    assert_eq!(d.precursor[0].precursor_id.as_deref(), Some("scan=5"));
+    assert!(d.precursor[1..].iter().all(|p| p.precursor_id.is_none()));
+    let saved = d.params.iter().find(|p| p.name == CHROM_PARENT_REFS).unwrap();
+    assert_eq!(saved.value.to_string(), r#"[null,"both","other trace"]"#);
+}
+
 /// Write the chromatogram facet: every chromatogram the source carries — the device traces a Bruker
 /// `.d` input records in `chromatography-data.sqlite` ([`bruker_traces`]) among them — and, when
 /// `synth` and there were MS1 spectra, a TIC and a base-peak chromatogram summed over those spectra,
@@ -10095,8 +10242,7 @@ fn exchange_chromatogram_references(
 /// full first, since what it carries decides what is synthesized (a run's chromatograms are small
 /// beside its spectra). Every time is stored in minutes ([`chromatogram_time_to_minutes`]; the lanes
 /// sample the facet's schema through [`schema_sample_chromatogram`], so the column declares minutes
-/// too). Falls back to one empty chromatogram if nothing else was written (the reference reader
-/// requires the facet to open, and the writer finalizes index metadata here). Returns the
+/// too). Empty runs produce zero-row chromatogram facets. Returns the
 /// `transformations` entries the written chromatograms add, for the lane's index block:
 /// `chromatogram-time-to-minutes`, the device traces' ([`bruker_traces::Trace`]), and
 /// [`INTENSITY_UNIT_AS_PARAMETER`] when a stored intensity is in the unit its parameter names.

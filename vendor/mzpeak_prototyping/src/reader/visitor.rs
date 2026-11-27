@@ -78,6 +78,30 @@ impl<'a> ParameterVisitor<'a> {
                 self.destination[i].unit = arr.value(i);
             }
         }
+        let accession = self.root.column_by_name("accession").or_else(|| self.root.column_by_name("curie"));
+        let unit = self.root.column_by_name("unit");
+        for (row, param) in self.destination.iter_mut().enumerate() {
+            fn text(col: Option<&ArrayRef>, row: usize) -> Option<&str> {
+                let col = col?;
+                if col.is_null(row) {
+                    return None;
+                }
+                col.as_string_opt::<i32>().map(|arr| arr.value(row))
+                    .or_else(|| col.as_string_opt::<i64>().map(|arr| arr.value(row)))
+            }
+            let (accession, unit) = (text(accession, row), text(unit, row));
+            if crate::param::LiteralCvParam::unsupported(accession, unit) {
+                let literal = crate::param::LiteralCvParam {
+                    name: std::mem::take(&mut param.name),
+                    accession: accession.map(str::to_owned),
+                    unit: unit.map(str::to_owned),
+                };
+                param.name = literal.encode_name();
+                param.accession = None;
+                param.controlled_vocabulary = None;
+                param.unit = Unit::Unknown;
+            }
+        }
         if let Some(values) = self.root.column_by_name("value") {
             let (fields, columns) = values.as_struct().flatten();
             let values = StructArray::new(fields, columns, None);
@@ -568,7 +592,8 @@ impl<'a> MzSpectrumVisitor<'a> {
                         curie!(MS:1000285) => {
                             self.visit_total_ion_current(spec_arr, index, colspec)
                         }
-                        curie!(MS:1003060) | curie!(MS:1003059) => {} // number of data points | number of peak
+                        // Array decoding consumes the spacing model and stored counts.
+                        curie!(MS:1003821) | curie!(MS:1003060) | curie!(MS:1003059) => {}
                         _ => self.visit_as_param(spec_arr, index, Some(colspec), None),
                     }
                 } else {

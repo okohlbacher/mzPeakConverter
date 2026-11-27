@@ -417,6 +417,11 @@ fn manifest_resolves_unpacked_members_and_preserves_extensions() {
     files.push(serde_json::json!({"name": extension, "entity_type": "future_entity", "data_kind": "future_kind", "custom": [1, 2],
         "parameters": [{"name": "extension data", "accession": "EXT:archive-parameter"}]
     }));
+    let extension_cv = serde_json::json!({
+        "id": "EXT", "full_name": "Fixture extension vocabulary",
+        "uri": "https://example.org/archive-extension/1.0/extension.obo", "version": "1.0"
+    });
+    manifest["metadata"]["cv_list"].as_array_mut().unwrap().push(extension_cv.clone());
     manifest["top_extension"] = serde_json::json!({"preserved": true});
     manifest["metadata"]["meta_extension"] = serde_json::json!([1, 2, 3]);
     let index_path = unpacked.join("mzpeak_index.json");
@@ -435,6 +440,7 @@ fn manifest_resolves_unpacked_members_and_preserves_extensions() {
     let result: serde_json::Value = serde_json::from_slice(&member(&output, "mzpeak_index.json")).unwrap();
     assert_eq!(result["top_extension"], manifest["top_extension"]);
     assert_eq!(result["metadata"]["meta_extension"], manifest["metadata"]["meta_extension"]);
+    assert!(result["metadata"]["cv_list"].as_array().unwrap().contains(&extension_cv));
     let entry = result["files"].as_array().unwrap().iter().find(|e| e["name"] == extension).unwrap();
     assert_eq!(entry["entity_type"], "future_entity");
     assert_eq!(entry["data_kind"], "future_kind");
@@ -1022,6 +1028,23 @@ fn the_wavelength_facet_survives_an_mzml_round_trip() {
         assert_eq!(head.matches(r#"accession="MS:1000804""#).count(), 1, "{head}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn explicitly_dropped_wavelength_signal_is_not_parsed() {
+    let dir = scratch("drop-malformed-optional");
+    let archive = convert(PDA_UV, &dir);
+    let unpacked = dir.join("unpacked");
+    std::fs::create_dir_all(&unpacked).unwrap();
+    let mut reader = zip::ZipArchive::new(File::open(archive).unwrap()).unwrap();
+    reader.extract(&unpacked).unwrap();
+    std::fs::write(unpacked.join("wavelength_spectra_data.parquet"), b"damaged optional member").unwrap();
+    let output = dir.join("without-wavelength.mzpeak");
+    ok(&mzpc(&unpacked, &output, &["--drop-aux", "wavelength_spectra*"]));
+    let manifest: serde_json::Value = serde_json::from_slice(&member(&output, "mzpeak_index.json")).unwrap();
+    assert!(manifest["files"].as_array().unwrap().iter().all(|f| f["entity_type"] != "wavelength_spectrum"));
+    assert!(table(&output, "spectra_metadata.parquet").num_rows() > 0);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// `--drop-aux` can take one wavelength member and leave the others; the reader then panicked on the

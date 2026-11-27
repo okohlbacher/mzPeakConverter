@@ -350,6 +350,13 @@ archive, nor was one given via the file index entry"#,
                     if let Some(mapping) = properties.remove("metadata_mapping") {
                         properties.entry("column_mapping").or_insert(mapping);
                     }
+                    if let Some(columns) = properties.get_mut("column_mapping").and_then(serde_json::Value::as_array_mut) {
+                        for column in columns.iter_mut().filter_map(serde_json::Value::as_object_mut) {
+                            if column.get("term_marker").is_some_and(serde_json::Value::is_null) {
+                                column.remove("term_marker");
+                            }
+                        }
+                    }
                 }
                 Ok(raw)
             } else {

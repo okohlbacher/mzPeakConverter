@@ -107,18 +107,25 @@ def check(path, *, args, sha, tool):
             return old
     result = {"file": str(rel), "bytes": path.stat().st_size, "binary_sha256": sha}
     try:
+        output = dest / "release.mzML"
+        with (dest / "release-export.log").open("w") as log:
+            status = subprocess.run([args.binary, path, "-o", output, "--force"], stdout=log, stderr=subprocess.STDOUT)
+        result["candidate_exit"] = status.returncode
         reference = dest / "independent.mzML"
         legacy = dest / "result.json"
         reusable = legacy.exists() and json.loads(legacy.read_text()).get("openms") == 0
         executable = tool["path"]
         if not (reference.exists() and (reusable or (dest / "openms.ok").exists())):
             with (dest / "openms.log").open("w") as log:
-                subprocess.run([executable, "-in", path, "-out", reference, "-threads", "2"],
-                               env={**os.environ, **tool.get("env", {})}, stdout=log, stderr=subprocess.STDOUT, check=True)
-            (dest / "openms.ok").touch()
-        output = dest / "release.mzML"
-        with (dest / "release-export.log").open("w") as log:
-            subprocess.run([args.binary, path, "-o", output, "--force"], stdout=log, stderr=subprocess.STDOUT, check=True)
+                status = subprocess.run([executable, "-in", path, "-out", reference, "-threads", "2"],
+                                        env={**os.environ, **tool.get("env", {})}, stdout=log, stderr=subprocess.STDOUT)
+            result["independent_exit"] = status.returncode
+            if status.returncode == 0:
+                (dest / "openms.ok").touch()
+        else:
+            result["independent_exit"] = 0
+        if result["candidate_exit"] or result["independent_exit"]:
+            raise ValueError("one or both exports failed; see release-export.log and openms.log")
         result["comparison"] = compare(entities(reference), entities(output))
     except Exception as exc:
         result["error"] = repr(exc)
@@ -136,7 +143,7 @@ def main():
     with args.binary.open("rb") as source:
         sha = hashlib.file_digest(source, "sha256").hexdigest()
     tool = json.loads(args.tools.read_text())["openms-fileconverter"]
-    cases = sorted(args.corpus.rglob("*.mzpeak"), key=lambda p: p.stat().st_size)
+    cases = sorted(args.corpus.rglob("*.mzpeak"), key=lambda p: -p.stat().st_size)
     if not cases:
         raise SystemExit("no mzPeak archives in corpus")
     with ProcessPoolExecutor(args.jobs) as pool:

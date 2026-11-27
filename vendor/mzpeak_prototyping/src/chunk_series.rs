@@ -320,7 +320,8 @@ impl ChunkingStrategy {
     /// Assumes the provided `array` has already been cut as a chunk of the desired width.
     ///
     /// # Note
-    /// If the array is empty or all null, start and end will be 0.0 and chunk values may be empty.
+    /// The array must contain at least one valid value. Numpress and grid require an
+    /// array without nulls so that every coordinate retains its parallel sample.
     pub fn encode_arrow<T: ArrowPrimitiveType>(
         &self,
         array: &PrimitiveArray<T>,
@@ -379,6 +380,7 @@ impl ChunkingStrategy {
                 (start, decoded_end.to_f64().unwrap(), Arc::new(deltas))
             }
             ChunkingStrategy::NumpressLinear { chunk_size: _ } => {
+                assert_eq!(array.null_count(), 0, "Numpress cannot encode null coordinates");
                 let converted;
                 let values = if let Some(array) = array.as_any().downcast_ref::<Float64Array>() {
                     array.values().as_ref()
@@ -397,6 +399,7 @@ impl ChunkingStrategy {
                 chunk_size: _,
                 grid,
             } => {
+                assert_eq!(array.null_count(), 0, "grid encoding cannot encode null coordinates");
                 let grid = grid.as_ref().unwrap();
                 let part =
                     BufferTransformEncoder::encode_grid::<T>(array, grid, DataType::UInt32, true);
@@ -1782,9 +1785,14 @@ impl ArrowArrayChunk {
             }
 
             if let Some(mz_idx) = mz_idx {
-                if nullify_zero_intensity {
-                    let (intensity_name, intensity_array) =
-                        arrow_arrays.get(intensity_idx).unwrap();
+                let (intensity_name, intensity_array) = arrow_arrays.get(intensity_idx).unwrap();
+                let mark_coordinates = matches!(chunk_encoding, ChunkingStrategy::Delta { .. })
+                    && main_axis.array_type == ArrayType::MZArray;
+                let mark_parallel_grid_intensity = chunk_encoding.is_grid();
+                if drop_zero_intensity && nullify_zero_intensity
+                    && matches!(intensity_name.transform, None | Some(BufferTransform::NullZero))
+                    && (mark_coordinates || mark_parallel_grid_intensity)
+                {
                     let (masked, _) = match array_to_arrow_type(intensity_name.dtype) {
                         DataType::Float32 => {
                             let intensity_array = intensity_array.as_primitive::<Float32Type>();
@@ -1809,11 +1817,16 @@ impl ArrowArrayChunk {
                         }
                     };
 
-                    let (_, intensities) = arrow_arrays.get_mut(intensity_idx).unwrap();
-                    *intensities = nullif::nullif(&intensities.clone(), &masked).unwrap();
-
-                    let (_, mzs) = arrow_arrays.get_mut(mz_idx).unwrap();
-                    *mzs = nullif::nullif(&mzs.clone(), &masked).unwrap();
+                    // An all-zero trace has no anchor for interpolating coordinates.
+                    let mark_coordinates = mark_coordinates && masked.true_count() < masked.len();
+                    if mark_coordinates || mark_parallel_grid_intensity {
+                        let (_, intensities) = &mut arrow_arrays[intensity_idx];
+                        *intensities = nullif::nullif(intensities, &masked).unwrap();
+                    }
+                    if mark_coordinates {
+                        let (_, mzs) = &mut arrow_arrays[mz_idx];
+                        *mzs = nullif::nullif(mzs, &masked).unwrap();
+                    }
                 }
             }
         }
@@ -1919,11 +1932,7 @@ impl ArrowArrayChunk {
                 DataType::Float64 => strategy.encode_arrow(slice.as_primitive::<Float64Type>()),
                 _ => unreachable!(),
             };
-            let mut encoding = if slice.null_count() > 0
-                && matches!(chunk_encoding, ChunkingStrategy::Grid { .. } | ChunkingStrategy::NumpressLinear { .. })
-            {
-                chunk_encoding.as_delta()
-            } else if chunk_encoding.is_grid() {
+            let mut encoding = if chunk_encoding.is_grid() {
                 match chunk_encoding.grid().or(main_axis_grid.as_ref()) {
                     Some(grid) => chunk_encoding.with_grid(Some(grid.clone())),
                     None => chunk_encoding.basic(),
@@ -2063,8 +2072,16 @@ mod test {
         assert!((e - s).abs() < 1e-9, "NumpressLinear: single-point chunk_end must equal start: start={s} end={e}");
         // null-padded single value: same invariant (start and end skip the nulls independently)
         let arr2 = Float64Array::from(vec![None, Some(1171.8_f64), None]);
-        let (s2, e2, _) = ChunkingStrategy::NumpressLinear { chunk_size: 50.0 }.encode_arrow(&arr2);
+        let (s2, e2, deltas) = ChunkingStrategy::Delta { chunk_size: 50.0 }.encode_arrow(&arr2);
+        assert_eq!(null_delta_decode(deltas.as_primitive::<Float64Type>(), s2), arr2);
         assert!((s2 - 1171.8).abs() < 1e-9 && (e2 - s2).abs() < 1e-9, "null-padded single point: start={s2} end={e2}");
+    }
+
+    #[test]
+    #[should_panic(expected = "Numpress cannot encode null coordinates")]
+    fn numpress_rejects_null_coordinates() {
+        let axis = Float64Array::from(vec![None, Some(1171.8_f64), None]);
+        ChunkingStrategy::NumpressLinear { chunk_size: 50.0 }.encode_arrow(&axis);
     }
 
     /// `--ims-chunked` chunks an INTEGER TOF main axis on true m/z bin boundaries. The chunked

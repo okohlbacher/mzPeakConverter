@@ -118,6 +118,7 @@ pub struct MzPeakReaderTypeOfSource<
     pub query_indices: QueryIndex,
     prefer_spectra_peaks: SignalLoadingPreference,
     spectrum_metadata_cache: Option<Vec<SpectrumDescription>>,
+    chromatogram_metadata_cache: Option<Vec<ChromatogramDescription>>,
     spectrum_data_cache: CacheBuffer,
     spectrum_peak_cache: CacheBuffer,
     _t: PhantomData<(C, D)>,
@@ -340,6 +341,7 @@ impl<
             metadata,
             query_indices,
             spectrum_metadata_cache: None,
+            chromatogram_metadata_cache: None,
             spectrum_data_cache: Default::default(),
             spectrum_peak_cache: Default::default(),
             _t: Default::default(),
@@ -425,7 +427,13 @@ impl<
     pub fn load_all_chromatogram_metadata(
         &mut self,
     ) -> io::Result<Option<Cow<'_, [ChromatogramDescription]>>> {
-        Ok(Some(Cow::Owned(self.load_all_chromatgram_metadata_impl()?)))
+        if !self.handle.has_entry(&EntityType::Chromatogram, &DataKind::Metadata) {
+            return Ok(None);
+        }
+        if self.chromatogram_metadata_cache.is_none() {
+            self.chromatogram_metadata_cache = Some(self.load_all_chromatgram_metadata_impl()?);
+        }
+        Ok(self.chromatogram_metadata_cache.as_deref().map(Cow::Borrowed))
     }
 
     /// Load the descriptive metadata for all wavelength spectra
@@ -1419,8 +1427,7 @@ impl<
         if !self.handle.has_entry(&EntityType::Chromatogram, &DataKind::Metadata) {
             return Ok(None);
         }
-        self.load_all_chromatgram_metadata_impl()
-            .map(|v| v.into_iter().nth(index as usize))
+        Ok(self.load_all_chromatogram_metadata()?.and_then(|rows| rows.get(index as usize).cloned()))
     }
 
     /// Read the complete data arrays for the chromatogram at `index`
@@ -1510,7 +1517,9 @@ impl<
             Some(proj) => {
                 let reader = builder.with_projection(proj).build()?;
                 decoder.resize(n);
-                reader.flatten().for_each(|b| decoder.decode_batch(&b));
+                for batch in reader {
+                    decoder.decode_batch(&batch.map_err(io::Error::other)?);
+                }
                 Ok(decoder.finish())
             }
             None => Ok(Vec::new()),
@@ -1929,13 +1938,10 @@ impl<
 
     /// Retrieve a complete chromatogram by its unique ID
     pub fn get_chromatogram_by_id(&mut self, id: &str) -> Option<Chromatogram> {
-        if let Some(description) = self
-            .load_all_chromatgram_metadata_impl()
-            .ok()?
-            .into_iter()
-            .find(|v| v.id == id)
-        {
-            let mut arrays = if self.detail_level == DetailLevel::Full {
+        let description = self.load_all_chromatogram_metadata().ok()??
+            .iter().find(|v| v.id == id).cloned();
+        if let Some(description) = description {
+            let mut arrays = if self.detail_level == DetailLevel::Full && self.handle.has_entry(&EntityType::Chromatogram, &DataKind::DataArray) {
                 self.get_chromatogram_arrays(description.index as u64)
                     .inspect_err(|e| log::error!("Failed to read chromatogram data for {id}: {e}"))
                     .ok()??

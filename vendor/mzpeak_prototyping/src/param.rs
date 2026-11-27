@@ -106,10 +106,14 @@ pub fn parse_curie(v: &str) -> Result<CURIE, String> {
         if let Some(cv) = cv {
             accession.parse::<u32>().map(|accession| cv.curie(accession)).map_err(|e| e.to_string())
         } else {
-            v.parse::<CURIE>().map_err(|e| e.to_string())
+            v.parse::<CURIE>().map_err(|e| e.to_string()).and_then(|term| {
+                if is_mzp(&term) { Err(format!("unsupported CV prefix in {v:?}")) } else { Ok(term) }
+            })
         }
     } else {
-        v.parse::<CURIE>().map_err(|e| e.to_string())
+        v.parse::<CURIE>().map_err(|e| e.to_string()).and_then(|term| {
+                if is_mzp(&term) { Err(format!("unsupported CV prefix in {v:?}")) } else { Ok(term) }
+            })
     }
 }
 
@@ -271,23 +275,78 @@ where
 /// This type is used to represent parameters stored
 /// in the metadata structures that are JSON-serialized in the
 /// Parquet metadata footer.
+/// mzdata carries these literal bindings in a reversible user-parameter name because
+/// its CV enum cannot represent an arbitrary namespace. JSON and Parquet restore the
+/// standard accession and unit string fields when writing an mzPeak.
+#[derive(Serialize, Deserialize)]
+pub struct LiteralCvParam {
+    pub name: String,
+    pub accession: Option<String>,
+    pub unit: Option<String>,
+}
+
+impl LiteralCvParam {
+    const PREFIX: &str = "mzPeak literal CV ";
+
+    pub fn encode_name(&self) -> String {
+        Self::PREFIX.to_owned() + &serde_json::to_string(self).expect("serializing literal CV parameter name")
+    }
+
+    pub fn decode_name(name: &str) -> Option<Self> {
+        serde_json::from_str(name.strip_prefix(Self::PREFIX)?).ok()
+    }
+
+    pub fn unsupported(accession: Option<&str>, unit: Option<&str>) -> bool {
+        accession.is_some_and(|text| parse_curie(text).is_err())
+            || unit.is_some_and(|text| parse_curie(text).map_or(true, |term| Unit::from_curie(&term) == Unit::Unknown))
+    }
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(from = "WireMetaParam", into = "WireMetaParam")]
 pub struct MetaParam {
     pub name: Option<String>,
-    #[serde(
-        serialize_with = "opt_curie_serialize",
-        deserialize_with = "opt_curie_deserialize",
-        default
-    )]
     pub accession: Option<CURIE>,
-    #[serde(default)]
     pub value: serde_json::Value,
-    #[serde(
-        serialize_with = "opt_curie_serialize",
-        deserialize_with = "opt_curie_deserialize",
-        default
-    )]
     pub unit: Option<CURIE>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireMetaParam {
+    name: Option<String>,
+    accession: Option<String>,
+    #[serde(default)]
+    value: serde_json::Value,
+    unit: Option<String>,
+}
+
+impl From<WireMetaParam> for MetaParam {
+    fn from(wire: WireMetaParam) -> Self {
+        if LiteralCvParam::unsupported(wire.accession.as_deref(), wire.unit.as_deref()) {
+            let literal = LiteralCvParam { name: wire.name.unwrap_or_default(), accession: wire.accession, unit: wire.unit };
+            return Self { name: Some(literal.encode_name()), value: wire.value, ..Default::default() };
+        }
+        Self {
+            name: wire.name,
+            accession: wire.accession.and_then(|text| parse_curie(&text).ok()),
+            value: wire.value,
+            unit: wire.unit.and_then(|text| parse_curie(&text).ok()),
+        }
+    }
+}
+
+impl From<MetaParam> for WireMetaParam {
+    fn from(param: MetaParam) -> Self {
+        if let Some(literal) = param.name.as_deref().and_then(LiteralCvParam::decode_name) {
+            return Self { name: Some(literal.name), accession: literal.accession, value: param.value, unit: literal.unit };
+        }
+        Self {
+            name: param.name,
+            accession: param.accession.as_ref().map(curie_to_string),
+            value: param.value,
+            unit: param.unit.as_ref().map(curie_to_string),
+        }
+    }
 }
 
 impl Eq for MetaParam {}
@@ -1273,10 +1332,19 @@ pub struct MetadataColumn {
     )]
     pub unit: PathOrCURIE,
 
-    #[serde(default, skip_serializing_if="core::ops::Not::not")]
+    // mzPeak.NET emitted null for mappings without a term marker.
+    #[serde(
+        default,
+        deserialize_with = "optional_term_marker",
+        skip_serializing_if = "core::ops::Not::not"
+    )]
     pub term_marker: bool,
 }
 
+
+fn optional_term_marker<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 impl MetadataColumn {
     pub fn new(name: String, path: Vec<String>, accession: Option<CURIE>) -> Self {
@@ -1682,6 +1750,20 @@ impl IntoIterator for MetadataMapping {
 
 #[cfg(test)]
 mod test {
+    #[test]
+    fn null_legacy_term_marker_reads_as_absent() {
+        let mut old = serde_json::json!({"name": "ms level", "path": "ms_level", "term_marker": null});
+        let mapping: super::MetadataColumn = serde_json::from_value(old.clone()).unwrap();
+        assert!(!mapping.term_marker);
+        assert!(serde_json::to_value(&mapping)
+            .unwrap()
+            .get("term_marker")
+            .is_none());
+        old["term_marker"] = serde_json::json!(true);
+        let mapping: super::MetadataColumn = serde_json::from_value(old).unwrap();
+        assert_eq!(serde_json::to_value(&mapping).unwrap()["term_marker"], true);
+    }
+
     use arrow::{
         array::AsArray,
         datatypes::{DataType, Float64Type},
@@ -1858,7 +1940,7 @@ mod test {
         ensure_mzp_cv_entry(&mut cvs);
         assert_eq!(cvs.len(), 2);
         assert_eq!(cvs[1].id, "MZP");
-        assert_eq!(cvs[1].version.as_deref(), Some("0.1.0"));
+        assert_eq!(cvs[1].version.as_deref(), Some(super::MZP_CV_VERSION));
         assert!(cvs[1].uri.ends_with("cv/mzpeak.obo"));
     }
 }

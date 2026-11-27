@@ -7,9 +7,9 @@
 //!
 //! [`WavelengthSpectra`] sits under that writer and blanks exactly those with spaces of the same
 //! length, as [`crate::mzml_isolation`] does for unknown isolation windows, so every byte offset the
-//! writer records in `<indexList>` stays true. `defaultArrayLength="0"` stays: a longer number does
-//! not fit in its place, and each array's own `arrayLength` is right. A mass spectrum passes through.
-//! The `<fileChecksum>` is written after every sink, by [`crate::mzml_index`].
+//! writer records in `<indexList>` stays true. [`crate::write_wavelength_spectrum`] supplies
+//! `defaultArrayLength` from the wavelength axis when writing the start tag. A mass spectrum passes
+//! through. [`crate::mzml_index`] writes the checksum after all sinks.
 //!
 //! The sink cannot tell a term mzdata invented from one a source stated, so a wavelength spectrum
 //! also loses a stated `positive scan` or `ion injection time` of 0. No source in the corpus states
@@ -176,6 +176,48 @@ mod tests {
             ],
             "0",
         )
+    }
+
+    #[test]
+    fn wavelength_lengths_and_index_offsets_match_the_written_spectra() {
+        use mzdata::io::mzml::MzMLWriter;
+        use mzdata::params::{Param, ParamDescribed};
+        use mzdata::prelude::SpectrumWriter;
+        use mzdata::spectrum::{ArrayType, BinaryArrayMap, BinaryDataArrayType, DataArray, MultiLayerSpectrum, SignalContinuity, SpectrumDescription};
+
+        let lengths: Vec<_> = [0, 1, 9, 10, 99, 100, 191, 1024].into_iter().cycle().take(96).collect();
+        let mut xml = Vec::new();
+        let sink = WavelengthSpectra::new(crate::mzml_index::IndexFixes::new(&mut xml));
+        let mut writer = MzMLWriter::new(sink);
+        writer.set_spectrum_count(lengths.len() as u64);
+        writer.start_spectrum_list().unwrap();
+        for (index, &length) in lengths.iter().enumerate() {
+            let mut descr = SpectrumDescription {
+                id: format!("scan={index}"), index, signal_continuity: SignalContinuity::Profile, ..Default::default()
+            };
+            descr.add_param(Param::builder().curie(mzdata::curie!(MS:1000804)).name("electromagnetic radiation spectrum").build());
+            let mut arrays = BinaryArrayMap::new();
+            for kind in [ArrayType::WavelengthArray, ArrayType::IntensityArray] {
+                let mut a = DataArray::wrap(&kind, BinaryDataArrayType::Float64, Vec::new());
+                a.update_buffer(&vec![1.0f64; length]).unwrap();
+                arrays.add(a);
+            }
+            let mut spec = MultiLayerSpectrum::new(descr, Some(arrays), None, None);
+            crate::write_wavelength_spectrum(&mut writer, &mut spec).unwrap();
+        }
+        SpectrumWriter::close(&mut writer).unwrap();
+        drop(writer);
+
+        let xml = std::str::from_utf8(&xml).unwrap();
+        assert_eq!(xml.matches("<spectrum ").count(), lengths.len());
+        for (i, length) in lengths.into_iter().enumerate() {
+            let offset_open = format!("<offset idRef=\"scan={i}\">");
+            let (_, offset) = xml.split_once(&offset_open).unwrap();
+            let offset: usize = offset.split_once("</offset>").unwrap().0.parse().unwrap();
+            let tag = &xml[offset..].split_once('>').unwrap().0;
+            assert!(tag.starts_with(&format!("<spectrum id=\"scan={i}\" ")), "{tag}");
+            assert!(tag.contains(&format!("defaultArrayLength=\"{length}\"")), "{tag}");
+        }
     }
 
     #[test]

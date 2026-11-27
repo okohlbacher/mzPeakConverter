@@ -310,3 +310,99 @@ fn numpress_boundary_rounding_preserves_chunk_order() {
     assert_eq!(chunks[0].chunk_end, boundary);
     assert_eq!(chunks[1].chunk_start, following);
 }
+
+#[test]
+fn chunk_codecs_keep_zero_flanks_and_parallel_samples_aligned() {
+    let input = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny.pwiz.1.1.mzML");
+    let mut source = mzdata::MZReader::open_path(input).unwrap();
+    let mut spectrum = source.get_spectrum_by_index(1).unwrap();
+    spectrum.description.index = 0;
+    let mzs = [1168.8, 1169.8, 1170.8, 1171.8, 1172.8, 1173.8, 1174.8];
+    let intensities = [4.0_f32, 0.0, 0.0, 16.0, 0.0, 0.0, 8.0];
+    let mut arrays = mzdata::spectrum::BinaryArrayMap::new();
+    let mut mz = DataArray::from_name_and_type(&ArrayType::MZArray, BinaryDataArrayType::Float64);
+    mz.extend_iter(mzs).unwrap();
+    arrays.add(mz);
+    let mut intensity =
+        DataArray::from_name_and_type(&ArrayType::IntensityArray, BinaryDataArrayType::Float32);
+    intensity.unit = spectrum
+        .arrays
+        .as_ref()
+        .unwrap()
+        .get(&ArrayType::IntensityArray)
+        .unwrap()
+        .unit;
+    intensity.extend_iter(intensities).unwrap();
+    arrays.add(intensity);
+    spectrum.arrays = Some(arrays);
+
+    for (encoding, axis_nulls, intensity_nulls) in [
+        (ChunkingStrategy::Basic { chunk_size: 50.0 }, 0, 0),
+        (ChunkingStrategy::Delta { chunk_size: 50.0 }, 4, 4),
+        (ChunkingStrategy::NumpressLinear { chunk_size: 50.0 }, 0, 0),
+        (
+            ChunkingStrategy::Grid {
+                chunk_size: 50.0,
+                grid: Some(mzpeak_prototyping::grid::LinearGrid::new(1168.8, 1.0, 1.0).into()),
+            },
+            0,
+            4,
+        ),
+    ] {
+        let mut container = std::io::Cursor::new(Vec::new());
+        let mut writer = MzPeakWriter::<std::io::Cursor<Vec<u8>>>::builder()
+            .chunked_encoding(Some(encoding.clone()))
+            .null_zeros(true)
+            .sample_array_types_from_spectra(std::iter::once(spectrum.clone()))
+            .build(&mut container, true);
+        writer.copy_metadata_from(&source);
+        writer.write_owned(spectrum.clone()).unwrap();
+        writer.finish().unwrap();
+        drop(writer);
+        let mut reader = MzPeakReader::from_buf(container.into_inner().into()).unwrap();
+
+        let arrays = reader.get_spectrum_arrays(0).unwrap().unwrap();
+        let decoded = arrays.mzs().unwrap();
+        assert_eq!(decoded.len(), mzs.len(), "{encoding:?}");
+        assert!(
+            decoded
+                .iter()
+                .zip(mzs)
+                .all(|(decoded, expected)| (decoded - expected).abs() < 1e-5),
+            "{encoding:?}: {decoded:?}"
+        );
+
+        let batch = reader
+            .open_parquet("spectra_data.parquet")
+            .unwrap()
+            .build()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let rows = batch.column(0).as_struct();
+        let coords = rows
+            .column_by_name("mz_chunk_values")
+            .unwrap()
+            .as_list::<i64>();
+        assert_eq!(coords.values().null_count(), axis_nulls, "{encoding:?}");
+        let intensity = rows
+            .columns()
+            .iter()
+            .zip(rows.fields())
+            .find(|(_, field)| field.name().starts_with("intensity_"))
+            .unwrap()
+            .0
+            .as_list::<i64>();
+        assert_eq!(
+            intensity.values().null_count(),
+            intensity_nulls,
+            "{encoding:?}"
+        );
+        assert_eq!(
+            arrays.intensities().unwrap().as_ref(),
+            intensities,
+            "{encoding:?}"
+        );
+    }
+}

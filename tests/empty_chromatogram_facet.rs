@@ -38,6 +38,9 @@ fn convert(input: &Path, output: &Path, extra: &[&str]) {
 /// The tiny fixture with its `<chromatogramList>` cut out: a run whose source has no chromatogram.
 fn chromatogram_less_source(dir: &Path) -> PathBuf {
     let src = std::fs::read_to_string(TINY).unwrap();
+    let start = src.find("<mzML ").unwrap();
+    let end = src.find("</mzML>").unwrap() + "</mzML>".len();
+    let src = &src[start..end];
     let from = src.find("<chromatogramList").unwrap();
     let to = src.find("</chromatogramList>").unwrap() + "</chromatogramList>".len();
     let path = dir.join("nochrom.mzML");
