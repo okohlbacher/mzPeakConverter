@@ -1,7 +1,7 @@
 use arrow::{
     array::{
         Array, ArrayRef, AsArray, BooleanArray, Float32Array, Float64Array, Int32Array, Int64Array,
-        LargeStringArray, StringArray, StructArray, UInt8Array, UInt32Array, UInt64Array,
+        LargeStringArray, StringArray, StructArray, UInt8Array, UInt32Array,
     },
     buffer::NullBuffer,
     datatypes::{
@@ -2955,7 +2955,7 @@ mod scalar_mobility_tests {
 #[cfg(test)]
 mod promoted_parameter_tests {
     use super::*;
-    use arrow::array::{Int8Array, ListArray};
+    use arrow::array::{Int8Array, ListArray, UInt64Array};
     use arrow::datatypes::{Field, Int16Type};
     use std::sync::Arc;
 
