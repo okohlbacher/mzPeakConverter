@@ -24,7 +24,7 @@ The on-disk format version stays at `0.9.0`.
 - Historical SCIEX square-root grids can be recovered when conversion provenance and
   both stored endpoints establish a missing scale. Rewrites record the repair.
   Ordinary linear and square-root grid rewrites now also derive stored bounds from the encoded indices.
-  Range queries account for rounded grid bounds, and singleton chunks use basic encoding.
+  Range queries account for rounded grid bounds, and Numpress linear falls back to basic encoding for singleton chunks.
 - mzML exports preserve product isolation and multistage precursor metadata, wavelength
   array lengths, auxiliary array contents, and indexed mzML offsets and checksums.
   Thermo FAIMS scans carry the correct PSI-MS accession for compensation voltage.
