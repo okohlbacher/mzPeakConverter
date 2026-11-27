@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## [0.19.0-rc.5] — 2026-11-27
+## [0.19.0-rc.6] — 2026-11-27
 
 This release candidate targets [mzPeak 0.9 Draft 6](https://github.com/HUPO-PSI/mzPeak-specification/tree/d62f97c11f49eb1841149f390c56d49324c3e5d4).
 The on-disk format version stays at `0.9.0`.
