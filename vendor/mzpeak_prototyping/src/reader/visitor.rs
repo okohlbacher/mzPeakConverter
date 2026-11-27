@@ -2492,9 +2492,7 @@ impl<'a> MzSelectedIonVisitor<'a> {
                 continue;
             }
             let mapping = self.metadata_map().traverse::<&str>(&[], colname);
-            if colname == crate::param::PRECURSOR_ORDINAL_COLUMN
-                && mapping.is_some_and(|col| col.accession.is_none()
-                    && col.name == crate::param::PRECURSOR_ORDINAL_NAME)
+            if mapping.is_some_and(crate::param::is_precursor_ordinal_mapping)
                 && let Some(values) = spec_arr.column(index).as_primitive_opt::<UInt32Type>()
             {
                 for (i, descr) in self.iter_instances() {

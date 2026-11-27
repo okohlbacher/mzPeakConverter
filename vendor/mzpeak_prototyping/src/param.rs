@@ -2291,3 +2291,16 @@ pub const ARRAY_PROCESSING_PARAM: &str = "mzML array processing overrides";
 pub const PRECURSOR_ORDINAL_COLUMN: &str = "opt_mzpeakconverter_precursor_ordinal";
 /// Human-readable column mapping for the precursor ownership extension.
 pub const PRECURSOR_ORDINAL_NAME: &str = "mzPeakConverter precursor selection ordinal";
+
+
+/// Identify the declared selected-ion ownership extension. Numbered fields avoid
+/// overwriting a foreign column that uses the preferred physical spelling.
+pub fn is_precursor_ordinal_mapping(column: &MetadataColumn) -> bool {
+    let [path] = column.path.as_slice() else { return false };
+    let private_path = path == PRECURSOR_ORDINAL_COLUMN
+        || path.strip_prefix(PRECURSOR_ORDINAL_COLUMN)
+            .and_then(|suffix| suffix.strip_prefix('_'))
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
+    private_path && column.name == PRECURSOR_ORDINAL_NAME && column.accession.is_none()
+        && !column.unit.is_defined() && !column.term_marker
+}

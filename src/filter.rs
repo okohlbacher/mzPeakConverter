@@ -47,7 +47,7 @@ use parquet::file::reader::ChunkReader;
 
 use mzpeak_prototyping::MzPeakReader;
 use mzpeak_prototyping::archive::{DataKind, EntityType, FileEntry, ZipArchiveWriter};
-use mzpeak_prototyping::param::{MetadataColumn, PRECURSOR_ORDINAL_COLUMN, PRECURSOR_ORDINAL_NAME};
+use mzpeak_prototyping::param::{MetadataColumn, PRECURSOR_ORDINAL_COLUMN, PRECURSOR_ORDINAL_NAME, is_precursor_ordinal_mapping};
 use mzpeak_prototyping::reader::visitor::AnyCURIEArray;
 use mzpeak_prototyping::writer::{RowGroupCutter, row_group_max_bytes, unbounded_rows, write_row_groups};
 
@@ -295,12 +295,17 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
         ) {
             let precursor_bytes = archive.read(&precursors.name)?;
             let name = ions.name.clone();
-            if let Some(plan) = IonOwnershipRepair::plan(&precursor_bytes, &archive.read(&name)?, &survivors.kept)? {
+            if let Some(plan) = IonOwnershipRepair::plan(
+                &precursor_bytes, &archive.read(&name)?, &survivors.kept, &ions.column_mapping,
+            )? {
+                let owner_column = plan.column.clone();
                 repairs.get_mut(&name).expect("core selected-ion facet has an inspection").ion_ownership = Some(plan);
                 let entry = orig_files.get_mut(&name).expect("selected-ion facet is in manifest");
-                if !entry.column_mapping.iter().any(|column| column.path == [PRECURSOR_ORDINAL_COLUMN]) {
+                if !entry.column_mapping.iter().any(|column| {
+                    is_precursor_ordinal_mapping(column) && column.path == [owner_column.as_str()]
+                }) {
                     let mapping = MetadataColumn::new(
-                        PRECURSOR_ORDINAL_NAME.to_owned(), vec![PRECURSOR_ORDINAL_COLUMN.to_owned()], None,
+                        PRECURSOR_ORDINAL_NAME.to_owned(), vec![owner_column], None,
                     );
                     let raw = index["files"].as_array_mut().unwrap().iter_mut()
                         .find(|file| file["name"] == name).unwrap();
@@ -1751,10 +1756,11 @@ fn parquet_cv_usage<T: ChunkReader + 'static>(source: T, entry: &FileEntry) -> R
 /// owners for parents the filter will remove.
 struct CollapsingPrecursorParents {
     keys: Vec<Option<u64>>,
-    unique_removed: HashMap<u64, Option<u32>>,
+    unique_before_collapse: HashMap<Option<u64>, Option<u32>>,
 }
 
 struct IonOwnershipRepair {
+    column: String,
     by_source: HashMap<u64, CollapsingPrecursorParents>,
 }
 
@@ -1765,7 +1771,7 @@ impl IonOwnershipRepair {
         Ok((key("source_index")?, key("precursor_index")?))
     }
 
-    fn plan(precursors: &[u8], ions: &[u8], kept: &Renumber) -> Result<Option<Self>> {
+    fn plan(precursors: &[u8], ions: &[u8], kept: &Renumber, mapping: &[MetadataColumn]) -> Result<Option<Self>> {
         fn key_projection<T: ChunkReader + 'static>(b: &ParquetRecordBatchReaderBuilder<T>) -> Option<ProjectionMask> {
             Some(ProjectionMask::roots(b.parquet_schema(), [
                 b.schema().index_of("source_index").ok()?,
@@ -1792,14 +1798,14 @@ impl IonOwnershipRepair {
             {
                 continue;
             }
-            let mut unique_removed = HashMap::new();
-            for (ordinal, key) in keys.iter().copied().enumerate() {
-                if let Some(key) = key.filter(|key| !kept.contains(*key)) {
-                    let ordinal = u32::try_from(ordinal).context("precursor selection ordinal exceeds UInt32")?;
-                    unique_removed.entry(key).and_modify(|old| *old = None).or_insert(Some(ordinal));
-                }
+            let mut unique_before_collapse = HashMap::new();
+            for (ordinal, key) in keys.iter().copied().enumerate().filter(|(_, key)| becomes_null(key)) {
+                // The reader already joins a single originally-null row within
+                // its own null-key group. Several such rows remain ambiguous.
+                let ordinal = u32::try_from(ordinal).context("precursor selection ordinal exceeds UInt32")?;
+                unique_before_collapse.entry(key).and_modify(|old| *old = None).or_insert(Some(ordinal));
             }
-            by_source.insert(source, CollapsingPrecursorParents { keys, unique_removed });
+            by_source.insert(source, CollapsingPrecursorParents { keys, unique_before_collapse });
         }
         if by_source.is_empty() {
             return Ok(None);
@@ -1807,22 +1813,25 @@ impl IonOwnershipRepair {
 
         let builder = ParquetRecordBatchReaderBuilder::try_new(bytes_of(ions))?;
         let Some(keys) = key_projection(&builder) else { return Ok(None) };
-        let plan = Self { by_source };
-        if let Some((_, field)) = builder.schema().column_with_name(PRECURSOR_ORDINAL_COLUMN) {
-            if field.data_type() != &DataType::UInt32 {
-                bail!("invalid precursor selection ordinal column type {}", field.data_type());
+        let mut usable = mapping.iter().filter(|column| is_precursor_ordinal_mapping(column))
+            .map(|column| column.path[0].as_str())
+            .filter(|path| builder.schema().field_with_name(path).is_ok_and(|field| field.data_type() == &DataType::UInt32));
+        if let Some(prior) = usable.next() {
+            if usable.next().is_some() {
+                bail!("selected-ion facet declares more than one usable precursor selection ordinal");
             }
-            return Ok(Some(plan));
+            return Ok(Some(Self { column: prior.to_owned(), by_source }));
         }
-        // Leave historical ambiguous/empty columns alone when no numeric owner
+        let mut taken: HashSet<String> = builder.schema().fields().iter().map(|f| f.name().clone()).collect();
+        taken.extend(mapping.iter().filter_map(|c| c.path.first().cloned()));
+        let plan = Self { column: crate::free_id(PRECURSOR_ORDINAL_COLUMN, &mut taken), by_source };
+        // Leave historical ambiguous/empty columns alone when no original owner
         // can be proved for an ion that is actually present.
         for batch in builder.with_projection(keys).build()? {
             let (sources, parents) = Self::keys(&batch?)?;
             if sources.iter().zip(parents.iter()).any(|(source, parent)| {
-                source.zip(parent).is_some_and(|(source, parent)| {
-                    plan.by_source.get(&source).and_then(|group| group.unique_removed.get(&parent))
-                        .is_some_and(Option::is_some)
-                })
+                source.and_then(|source| plan.by_source.get(&source))
+                    .and_then(|group| group.unique_before_collapse.get(&parent)).is_some_and(Option::is_some)
             }) {
                 return Ok(Some(plan));
             }
@@ -1832,27 +1841,27 @@ impl IonOwnershipRepair {
 
     fn schema(&self, schema: &Schema) -> Schema {
         let mut fields = schema.fields().to_vec();
-        if let Some((position, field)) = schema.column_with_name(PRECURSOR_ORDINAL_COLUMN) {
+        if let Some((position, field)) = schema.column_with_name(&self.column) {
             fields[position] = Arc::new(field.clone().with_nullable(true));
         } else {
-            fields.push(Arc::new(Field::new(PRECURSOR_ORDINAL_COLUMN, DataType::UInt32, true)));
+            fields.push(Arc::new(Field::new(&self.column, DataType::UInt32, true)));
         }
         Schema::new_with_metadata(fields, schema.metadata().clone())
     }
 
     fn apply(&self, batch: RecordBatch) -> Result<RecordBatch> {
         let (source, parent) = Self::keys(&batch)?;
-        let prior = batch.column_by_name(PRECURSOR_ORDINAL_COLUMN)
+        let prior = batch.column_by_name(&self.column)
             .map(|column| column.as_any().downcast_ref::<UInt32Array>().expect("ordinal type inspected"));
         let ordinals: UInt32Array = source.iter().zip(parent.iter()).enumerate().map(|(row, (source, parent))| {
             let hint = prior.filter(|h| h.is_valid(row)).map(|h| h.value(row));
             let Some(group) = source.and_then(|source| self.by_source.get(&source)) else { return hint };
             // Validate while the original keys still distinguish the owners.
             hint.filter(|ordinal| group.keys.get(*ordinal as usize) == Some(&parent))
-                .or_else(|| parent.and_then(|key| group.unique_removed.get(&key).copied().flatten()))
+                .or_else(|| group.unique_before_collapse.get(&parent).copied().flatten())
         }).collect();
         let schema = self.schema(batch.schema().as_ref());
-        let index = schema.index_of(PRECURSOR_ORDINAL_COLUMN)?;
+        let index = schema.index_of(&self.column)?;
         let mut columns = batch.columns().to_vec();
         if index == columns.len() {
             columns.push(Arc::new(ordinals));
@@ -3294,51 +3303,63 @@ mod tests {
         let batch_col = |name, values: ArrayRef| (name, values);
         let write = |name, cols| std::fs::write(source.join(name), parquet(cols, &[])).unwrap();
         write("meta", vec![
-            batch_col("index", Arc::new(UInt64Array::from(vec![0, 1, 2, 3]))),
-            batch_col("id", Arc::new(StringArray::from(vec!["first", "second", "mixed", "ambiguous"]))),
-            batch_col("time", Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0, 4.0]))),
-            batch_col("ms_level", Arc::new(UInt8Array::from(vec![1, 1, 2, 2]))),
+            batch_col("index", Arc::new(UInt64Array::from(vec![0, 1, 2, 3, 4, 5]))),
+            batch_col("id", Arc::new(StringArray::from(vec!["first", "second", "mixed", "ambiguous", "unique-null", "ambiguous-null"]))),
+            batch_col("time", Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]))),
+            batch_col("ms_level", Arc::new(UInt8Array::from(vec![1, 1, 2, 2, 2, 2]))),
         ]);
         write("precursors", vec![
-            batch_col("source_index", Arc::new(UInt64Array::from(vec![2, 2, 3, 3]))),
-            batch_col("precursor_index", Arc::new(UInt64Array::from(vec![Some(0), Some(1), Some(0), Some(0)]))),
+            batch_col("source_index", Arc::new(UInt64Array::from(vec![2, 2, 3, 3, 4, 4, 5, 5, 5]))),
+            batch_col("precursor_index", Arc::new(UInt64Array::from(vec![Some(0), Some(1), Some(0), Some(0), Some(0), None, Some(0), None, None]))),
         ]);
 
-        for with_hint in [false, true] {
+        for mode in 0..3 {
+            let mut entries = entries.clone();
+            let foreign = StringArray::from(vec!["foreign"; 11]);
             // Reversed ion key ordering and counts 1 versus 2 defeat row zipping.
             // The latter two ions have one repeated key and no real owner hint.
             let mut cols = vec![
-                batch_col("source_index", Arc::new(UInt64Array::from(vec![2, 2, 2, 3, 3]))),
-                batch_col("precursor_index", Arc::new(UInt64Array::from(vec![Some(1), Some(0), Some(1), Some(0), Some(0)]))),
-                batch_col("selected_ion_index", Arc::new(UInt64Array::from(vec![0, 1, 2, 3, 4]))),
-                batch_col("selected_ion_mz", Arc::new(Float64Array::from(vec![201.0, 101.0, 202.0, 301.0, 302.0]))),
+                batch_col("source_index", Arc::new(UInt64Array::from(vec![2, 2, 2, 3, 3, 4, 4, 4, 5, 5, 5]))),
+                batch_col("precursor_index", Arc::new(UInt64Array::from(vec![Some(1), Some(0), Some(1), Some(0), Some(0), Some(0), Some(0), None, Some(0), None, None]))),
+                batch_col("selected_ion_index", Arc::new(UInt64Array::from_iter_values(0..11))),
+                batch_col("selected_ion_mz", Arc::new(Float64Array::from(vec![201.0, 101.0, 202.0, 301.0, 302.0, 401.0, 402.0, 451.0, 501.0, 551.0, 552.0]))),
             ];
-            if with_hint {
+            if mode == 1 {
+                entries[2].column_mapping.push(MetadataColumn::new(PRECURSOR_ORDINAL_NAME.into(), vec![PRECURSOR_ORDINAL_COLUMN.into()], None));
                 // The first hint contradicts its original parent. Once both
                 // parents are null, trusting this old value would move the ion.
                 cols.push(batch_col(PRECURSOR_ORDINAL_COLUMN, Arc::new(UInt32Array::from(vec![
-                    Some(0), Some(0), Some(1), None, Some(99),
+                    Some(0), Some(0), Some(1), None, Some(99), None, None, None, None, None, None,
                 ]))));
+            }
+            if mode == 2 {
+                cols.push(batch_col(PRECURSOR_ORDINAL_COLUMN, Arc::new(foreign.clone())));
+                entries[2].column_mapping.push(MetadataColumn::new("Foreign annotations".into(), vec![PRECURSOR_ORDINAL_COLUMN.into()], None));
             }
             write("ions", cols);
             std::fs::write(source.join("mzpeak_index.json"), serde_json::json!({
                 "files": entries, "metadata": {}
             }).to_string()).unwrap();
 
-            let destination = tmp.join(format!("filtered-{with_hint}.mzpeak"));
+            let destination = tmp.join(format!("filtered-{mode}.mzpeak"));
             run(&source, &destination, &FilterOpts { ms_levels: vec![2], ..Default::default() }).unwrap();
             let (mut archive, index) = RewriteInput::open(&destination).unwrap();
             let entry = index_file_entries(&index).unwrap().remove("ions").unwrap();
-            assert!(entry.column_mapping.iter().any(|c| c.path == [PRECURSOR_ORDINAL_COLUMN]
-                && c.name == PRECURSOR_ORDINAL_NAME && c.accession.is_none()));
+            let ordinal = &entry.column_mapping.iter().find(|c| is_precursor_ordinal_mapping(c)).unwrap().path[0];
+            assert_eq!(ordinal, &if mode == 2 { format!("{PRECURSOR_ORDINAL_COLUMN}_2") } else { PRECURSOR_ORDINAL_COLUMN.into() });
             let data = archive.read("ions").unwrap();
             let batch = ParquetRecordBatchReaderBuilder::try_new(bytes_of(&data)).unwrap()
                 .build().unwrap().next().unwrap().unwrap();
-            assert_eq!(batch.column_by_name("precursor_index").unwrap().null_count(), 5);
-            let owners = batch.column_by_name(PRECURSOR_ORDINAL_COLUMN).unwrap().as_primitive::<arrow::datatypes::UInt32Type>();
-            assert_eq!(owners.iter().collect::<Vec<_>>(), [Some(1), Some(0), Some(1), None, None]);
+            assert_eq!(batch.column_by_name("precursor_index").unwrap().null_count(), 11);
+            let owners = batch.column_by_name(ordinal).unwrap().as_primitive::<arrow::datatypes::UInt32Type>();
+            assert_eq!(owners.iter().collect::<Vec<_>>(), [Some(1), Some(0), Some(1), None, None, Some(0), Some(0), Some(1), Some(0), None, None]);
             let stable = batch.column_by_name("selected_ion_index").unwrap().as_primitive::<arrow::datatypes::UInt64Type>();
-            assert_eq!(stable.values().as_ref(), &[0, 1, 2, 3, 4]);
+            assert_eq!(stable.values().as_ref(), &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+
+            if mode == 2 {
+                assert_eq!(batch.column_by_name(PRECURSOR_ORDINAL_COLUMN).unwrap().as_any().downcast_ref::<StringArray>(), Some(&foreign));
+                assert!(entry.column_mapping.iter().any(|c| c.name == "Foreign annotations" && c.path == [PRECURSOR_ORDINAL_COLUMN]));
+            }
 
             let mut reader = MzPeakReader::new(&destination).unwrap();
             let spectrum = reader.get_spectrum_by_id("mixed").expect("kept MS2");
@@ -3346,7 +3367,11 @@ mod tests {
             let groups: Vec<Vec<_>> = precursors.iter().map(|p| p.ions.iter().map(|i| i.mz).collect()).collect();
             assert_eq!(groups, [vec![101.0], vec![201.0, 202.0]]);
             assert!(precursors.iter().all(|p| p.precursor_id.is_none()));
-            let mzml = tmp.join(format!("filtered-{with_hint}.mzML"));
+            let spectrum = reader.get_spectrum_by_id("unique-null").expect("kept MS2 with original null parent");
+            let groups: Vec<Vec<_>> = spectrum.description().precursor.iter()
+                .map(|p| p.ions.iter().map(|i| i.mz).collect()).collect();
+            assert_eq!(groups, [vec![401.0, 402.0], vec![451.0]]);
+            let mzml = tmp.join(format!("filtered-{mode}.mzML"));
             crate::filter_mzpeak_to_mzml(&destination, &mzml, &FilterOpts::default()).unwrap();
             let xml = std::fs::read_to_string(mzml).unwrap();
             let start = xml.find(r#"<precursorList count="2">"#).unwrap();
