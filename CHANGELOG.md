@@ -10,6 +10,8 @@ This release candidate targets [mzPeak 0.9 Draft 6](https://github.com/HUPO-PSI/
 The on-disk format version stays at `0.9.0`.
 
 - Whole mzML exports fetch metadata for up to 512 nearby spectrum IDs at once, preserving scan, precursor and selected-ion association. A read-ahead error falls back to per-spectrum reads.
+- Coisolated selected ions retain their individual measurements and their association with the relevant precursor. Explicitly measured zero peak intensities survive a spectrum mzML round trip.
+- Scan and selected-ion tables accept FAIMS voltage ramp endpoints and preserve unfamiliar scalar mobility accessions.
 - Signal footers identify the entity index and the sorted coordinate. Encoders derive
   chunk boundaries from decoded coordinates, retain array lengths and store unequal-length
   arrays as auxiliary data.

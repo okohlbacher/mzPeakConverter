@@ -299,3 +299,46 @@ fn standard_only_mobility_terms_survive_cli_archive_export_and_import() {
     check(&rewritten);
     fs::remove_dir_all(tmp).unwrap();
 }
+
+#[test]
+fn faims_ramp_types_survive_real_scan_and_selected_ion_columns() {
+    use std::fs;
+    use std::process::Command;
+    let tmp = std::env::temp_dir().join(format!("mzpc-faims-ramp-{}", std::process::id()));
+    fs::create_dir_all(&tmp).unwrap();
+    let input = tmp.join("in.mzML");
+    let archive = tmp.join("out.mzpeak");
+    let export = tmp.join("out.mzML");
+    let fixture = include_str!("fixtures/two_precursors.mzML");
+    let mut xml = fixture[fixture.find("<mzML ").unwrap()..fixture.find("</mzML>").unwrap()+7].to_owned();
+    let examples = [
+        ("<scan instrumentConfigurationRef=\"LCQ_x0020_Deca\">", "MS:1003450", "FAIMS compensation voltage ramp start", -68.25),
+        ("<selectedIon>", "MS:1003451", "FAIMS compensation voltage ramp end", -51.75),
+    ];
+    for (element, accession, name, value) in examples {
+        let p = format!(r#"<cvParam cvRef="MS" accession="{accession}" name="{name}" value="{value}" unitCvRef="UO" unitAccession="UO:0000218" unitName="volt"/>"#);
+        xml = xml.replacen(element, &format!("{element}{p}"), 1);
+    }
+    fs::write(&input, xml).unwrap();
+    for (from, to) in [(&input, &archive), (&archive, &export)] {
+        let r = Command::new(env!("CARGO_BIN_EXE_mzpeak-convert"))
+            .arg(from).arg("-o").arg(to).arg("--force").output().unwrap();
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    }
+    let reader = MzPeakReader::new(&archive).unwrap();
+    let export = fs::read_to_string(export).unwrap();
+    for (facet, (_, accession, _, expected)) in ["spectra_metadata_scans.parquet", "spectra_metadata_selected_ions.parquet"].into_iter().zip(examples) {
+        let mut values = Vec::new();
+        for batch in reader.open_parquet(facet).unwrap().build().unwrap() {
+            let batch = batch.unwrap();
+            let types = batch.column_by_name("ion_mobility_type").unwrap().as_string::<i32>();
+            let stored = batch.column_by_name("ion_mobility_value").unwrap().as_primitive::<Float64Type>();
+            values.extend(types.iter().enumerate().filter_map(|(i, t)| (t == Some(accession)).then(|| stored.value(i))));
+        }
+        assert_eq!(values, [expected], "{facet} {accession}");
+        let tags: Vec<_> = export.split('<').filter(|tag| tag.starts_with("cvParam") && tag.contains(accession)).collect();
+        assert_eq!(tags.len(), 1, "{accession} {tags:?}");
+        assert!(tags[0].contains("UO:0000218") && tags[0].contains(&format!("value=\"{expected}\"")));
+    }
+    fs::remove_dir_all(tmp).unwrap();
+}
