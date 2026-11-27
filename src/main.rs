@@ -2891,8 +2891,8 @@ fn convert_to_mzml(
     }
     let contacts: Vec<String> = header_contacts(input, &read_path, scan_lane).iter().map(mzml_contact::Contact::xml).collect();
     let run = mzml_header::RunCell::default();
-    let source_cvs = scan_lane.then(|| mzml_refs::Header::read(&read_path).ok()).flatten().into_iter()
-        .flat_map(mzml_refs::Header::extra_vocabularies)
+    let source_header = scan_lane.then(|| mzml_refs::Header::read(&read_path).ok()).flatten();
+    let source_cvs = source_header.iter().flat_map(mzml_refs::Header::extra_vocabularies)
         .map(mzml_header::Cv::from);
     let mut products = if scan_lane { mzml_products::read(&read_path)? } else { Default::default() };
     let queue = mzml_products::Queue::default();
@@ -2903,6 +2903,9 @@ fn convert_to_mzml(
     // writer holds the list, but its metadata trait does not reach it, so `copy_metadata_from`
     // left it empty and no export had a `<scanSettingsList>`.
     w.scan_settings = reader.scan_settings().cloned().unwrap_or_default();
+    if let Some(header) = &source_header {
+        header.restore_scan_settings(&mut w.scan_settings);
+    }
     // An mzML or imzML source: the archive lane's check of the references the source states between
     // its own lists ([`mzml_refs`]) — the entries mzdata skips for being self-closing put back, a
     // reference that names nothing dropped, one warning — and with it what else that lane reads
@@ -10817,7 +10820,7 @@ fn cv_params_first(target: &mut impl MSDataFileMetadata) {
 /// header sink through `run` ([`mzml_sink`]). Call it once the writer holds the source's metadata
 /// and before its first spectrum.
 fn prepare_mzml_header(w: &mut mzdata::io::mzml::MzMLWriter<Box<dyn Write>>, input: &Path, wall_clock: Option<String>, run: &mzml_header::RunCell) {
-    let stated = fixup_mzml_run_metadata(w, input, wall_clock);
+    let mut stated = fixup_mzml_run_metadata(w, input, wall_clock);
     let listed: std::collections::HashSet<String> = w.file_description().source_files.iter().map(|sf| sf.id.clone()).collect();
     let mut unlisted = 0usize;
     for settings in w.scan_settings.iter_mut() {
@@ -10828,6 +10831,23 @@ fn prepare_mzml_header(w: &mut mzdata::io::mzml::MzMLWriter<Box<dyn Write>>, inp
     }
     if unlisted > 0 {
         log::warn!("{unlisted} source file reference(s) of the scan settings name a file the export does not list; not written");
+    }
+    let settings: std::collections::HashSet<&str> = w.scan_settings.iter().map(|s| s.id.as_str()).collect();
+    for (id, configuration) in &mut w.instrument_configurations {
+        configuration.params.retain(|p| {
+            if p.name == mzpeak_prototyping::param::INSTRUMENT_SCAN_SETTINGS_REF && p.curie().is_none() {
+                if let mzdata::params::Value::String(reference) = &p.value {
+                    let reference = pwiz_id::encode(reference);
+                    if settings.contains(reference.as_str()) {
+                        stated.configuration_settings.insert(mzml_instrument_id(*id), reference);
+                    } else {
+                        log::warn!("instrument configuration {id} names unlisted scan settings {reference:?}");
+                    }
+                    return false;
+                }
+            }
+            true
+        });
     }
     *run.borrow_mut() = Some(stated);
 }
@@ -10856,6 +10876,7 @@ fn mzml_run(w: &impl MSDataFileMetadata, wall_clock: Option<String>) -> mzml_hea
         default_instrument_configuration: run.default_instrument_id.map(mzml_instrument_id),
         start_time_stamp,
         default_source_file: run.default_source_file_id,
+        configuration_settings: Default::default(),
     }
 }
 

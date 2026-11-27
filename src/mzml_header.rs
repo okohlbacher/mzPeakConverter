@@ -100,6 +100,8 @@ pub struct Run {
     pub start_time_stamp: Option<String>,
     /// `defaultSourceFileRef`; `None` keeps the one mzdata wrote.
     pub default_source_file: Option<String>,
+    /// Optional `scanSettingsRef` by the generated instrument configuration id.
+    pub configuration_settings: std::collections::HashMap<String, String>,
 }
 
 /// Where a lane puts its [`Run`] for the sink to find when the header arrives: the sink is boxed
@@ -165,8 +167,9 @@ impl<W: Write> HeaderFixes<W> {
                     let Some(end) = tag_end(&self.held[run..]).map(|len| run + len) else {
                         break;
                     };
-                    let mut header = fix_header(&self.held[..run], &self.cvs, &self.contacts);
-                    header.extend(fix_run(&self.held[run..end], self.run.borrow().as_ref()));
+                    let metadata = self.run.borrow();
+                    let mut header = fix_header(&self.held[..run], &self.cvs, &self.contacts, metadata.as_ref());
+                    header.extend(fix_run(&self.held[run..end], metadata.as_ref()));
                     self.shift = header.len() as i64 - end as i64;
                     self.inner.write_all(&header)?;
                     self.held.drain(..end);
@@ -241,7 +244,7 @@ fn rfind(hay: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// The header as it should read. Not UTF-8 (mzdata writes UTF-8), or nothing to fix: as it is.
-fn fix_header(header: &[u8], cvs: &[Cv], contacts: &[String]) -> Vec<u8> {
+fn fix_header(header: &[u8], cvs: &[Cv], contacts: &[String], run: Option<&Run>) -> Vec<u8> {
     let Ok(text) = std::str::from_utf8(header) else {
         return header.to_vec();
     };
@@ -252,6 +255,9 @@ fn fix_header(header: &[u8], cvs: &[Cv], contacts: &[String]) -> Vec<u8> {
     insert_contacts(&mut text, contacts);
     count_scan_settings(&mut text);
     source_file_refs(&mut text);
+    if let Some(run) = run {
+        instrument_scan_settings_refs(&mut text, run);
+    }
     drop_empty_elements(&mut text);
     text.into_bytes()
 }
@@ -271,6 +277,24 @@ fn insert_contacts(text: &mut String, contacts: &[String]) {
     let at = line.unwrap_or(tag);
     let block: String = contacts.concat();
     text.insert_str(at, &block);
+}
+
+fn instrument_scan_settings_refs(text: &mut String, run: &Run) {
+    if run.configuration_settings.is_empty() {
+        return;
+    }
+    const START: &str = "<instrumentConfiguration ";
+    let mut from = 0;
+    while let Some(start) = text[from..].find(START).map(|i| from + i) {
+        let Some(end) = tag_end(&text.as_bytes()[start..]).map(|n| start + n) else { break };
+        from = end;
+        if let Some(reference) = attribute(&text[start..end], "id").and_then(|id| run.configuration_settings.get(id)) {
+            let at = if text.as_bytes()[end - 2] == b'/' { end - 2 } else { end - 1 };
+            let attr = format!(" scanSettingsRef=\"{}\"", escape(reference));
+            text.insert_str(at, &attr);
+            from += attr.len();
+        }
+    }
 }
 
 /// The length of the start tag `tag` begins with, its `>` included: the first `>` outside a quoted
@@ -652,6 +676,7 @@ mod tests {
             default_instrument_configuration: Some("IC2".into()),
             start_time_stamp: Some("2006-09-10T02:11:56Z".into()),
             default_source_file: Some("second".into()),
+            ..Default::default()
         });
         run_document(Box::new(sink), 5);
         let doc = String::from_utf8(out.0.take()).unwrap();

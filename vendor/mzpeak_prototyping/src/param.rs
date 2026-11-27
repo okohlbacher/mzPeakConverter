@@ -643,28 +643,7 @@ fn ensure_cv_term(params: &mut Vec<MetaParam>, accession: CURIE, name: &str) {
     });
 }
 
-/// `processingmethod_must`: give a processing method MS:1000530 "file format conversion" unless one
-/// of its params already is a child of MS:1000452 "data transformation" in the PSI-MS vocabulary
-/// mzdata embeds. DELIBERATE DEVIATION (see the call site).
-fn ensure_data_transformation_term(params: &mut Vec<MetaParam>) {
-    use mzdata::params::MSVocabulary;
-    // The copy embedded in the binary, as the converter's `main` pins it; a no-op once initialised.
-    MSVocabulary::init_static();
-    let states_one = params
-        .iter()
-        .filter_map(|p| p.accession)
-        .any(|c| MSVocabulary::is_child_of(c, mzdata::curie!(MS:1000452)));
-    if !states_one {
-        ensure_cv_term(params, mzdata::curie!(MS:1000530), "file format conversion");
-    }
-}
-
-/// Like [`ensure_cv_term`] but only injects when the list carries NO CV-accession param at all.
-/// Used for `instrumentconfiguration_must` (MS:1000031 instrument model), `detector_must`
-/// (MS:1000026 detector type) and `software_must` (MS:1000799 custom software): the specific value
-/// can't be fabricated, so we supply the rule-valid term ONLY for entries that declare no CV term —
-/// never adding a second term to an entry that already has one (detector/software are not
-/// repeatable, so a blind add would create a "too many" violation).
+/// Supply a generic term to a software list entry with no controlled vocabulary accession.
 fn ensure_cv_term_if_bare(params: &mut Vec<MetaParam>, accession: CURIE, name: &str) {
     if params.iter().any(|p| p.accession.is_some()) {
         return;
@@ -945,16 +924,7 @@ impl From<ProcessingMethod> for mzdata::meta::ProcessingMethod {
 
 impl From<&mzdata::meta::ProcessingMethod> for ProcessingMethod {
     fn from(value: &mzdata::meta::ProcessingMethod) -> Self {
-        let mut parameters: Vec<MetaParam> =
-            value.iter_params().cloned().map(MetaParam::from).collect();
-        // CvMapping `processingmethod_must` requires a CHILD of MS:1000452 "data transformation"
-        // (use_term:false → not the abstract parent itself). MS:1000530 "file format conversion"
-        // is the honest child for a format converter.
-        // DELIBERATE DEVIATION: added only to a method that states no such child itself (a method
-        // with no CV term at all among them). It used to be added to EVERY method, so a source's
-        // `low intensity data point removal` or `Conversion to mzML` step also claimed a file
-        // format conversion it does not state.
-        ensure_data_transformation_term(&mut parameters);
+        let parameters = value.iter_params().cloned().map(MetaParam::from).collect();
         Self {
             order: value.order,
             software_reference: value.software_reference.clone(),
@@ -1039,16 +1009,13 @@ impl From<&mzdata::meta::Component> for Component {
             mzdata::meta::ComponentType::Detector => ComponentType::Detector,
             mzdata::meta::ComponentType::Unknown => ComponentType::Unknown,
         };
-        let mut parameters: Vec<MetaParam> =
-            value.iter_params().cloned().map(MetaParam::from).collect();
-        // CvMapping `detector_must`: a detector component needs a detector-type term (MS:1000026,
-        // use_term=true so the parent is valid; not repeatable, hence the `_if_bare` guard).
-        if matches!(component_type, ComponentType::Detector) {
-            ensure_cv_term_if_bare(&mut parameters, mzdata::curie!(MS:1000026), "detector type");
-        }
+        let parameters = value.iter_params().cloned().map(MetaParam::from).collect();
         Self { component_type, order: value.order, parameters }
     }
 }
+
+/// Carries an instrument's scan settings link through mzdata, which has no field for it.
+pub const INSTRUMENT_SCAN_SETTINGS_REF: &str = "mzPeak instrument scan settings reference";
 
 /// An adaptation of [`mzdata::meta::InstrumentConfiguration`]
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1059,15 +1026,22 @@ pub struct InstrumentConfiguration {
     pub parameters: Vec<MetaParam>,
     /// A reference to the data acquisition software involved in processing this configuration
     pub software_reference: String,
+    /// Identifier of the instrument configuration's optional scan settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_settings_reference: Option<String>,
     /// A unique identifier translated to an ordinal identifying this configuration
     pub id: u32,
 }
 
 impl From<InstrumentConfiguration> for mzdata::meta::InstrumentConfiguration {
     fn from(value: InstrumentConfiguration) -> Self {
+        let mut params: Vec<mzdata::Param> = value.parameters.into_iter().map(Into::into).collect();
+        if let Some(reference) = value.scan_settings_reference {
+            params.push(mzdata::Param::builder().name(INSTRUMENT_SCAN_SETTINGS_REF).value(reference).build());
+        }
         Self {
             components: value.components.into_iter().map(|v| v.into()).collect(),
-            params: value.parameters.into_iter().map(|v| v.into()).collect(),
+            params,
             software_reference: value.software_reference,
             id: value.id,
         }
@@ -1076,15 +1050,21 @@ impl From<InstrumentConfiguration> for mzdata::meta::InstrumentConfiguration {
 
 impl From<&mzdata::meta::InstrumentConfiguration> for InstrumentConfiguration {
     fn from(value: &mzdata::meta::InstrumentConfiguration) -> Self {
-        let mut parameters: Vec<MetaParam> =
-            value.iter_params().cloned().map(MetaParam::from).collect();
-        // CvMapping `instrumentconfiguration_must`: needs an instrument-model term (MS:1000031,
-        // use_term=true so the parent is valid). `_if_bare` so we never overwrite a real model.
-        ensure_cv_term_if_bare(&mut parameters, mzdata::curie!(MS:1000031), "instrument model");
+        let mut scan_settings_reference = None;
+        let parameters: Vec<MetaParam> = value.iter_params().filter_map(|p| {
+            if p.name == INSTRUMENT_SCAN_SETTINGS_REF && p.curie().is_none() {
+                if let mzdata::params::Value::String(id) = &p.value {
+                    scan_settings_reference = Some(id.clone());
+                    return None;
+                }
+            }
+            Some(MetaParam::from(p))
+        }).collect();
         Self {
             components: value.components.iter().map(Component::from).collect(),
             parameters,
             software_reference: value.software_reference.clone(),
+            scan_settings_reference,
             id: value.id,
         }
     }
@@ -1999,6 +1979,29 @@ mod test {
     }
 }
 
+/// Complete a mandatory CV category without inventing a specific instrument or action.
+fn ensure_wire_category(
+    entry: &mut serde_json::Value,
+    category: CURIE,
+    generic: CURIE,
+    name: &str,
+) -> bool {
+    use mzdata::params::MSVocabulary;
+    use serde_json::{Value, json};
+    let Some(entry) = entry.as_object_mut() else { return false };
+    let params = entry.entry("parameters").or_insert_with(|| json!([]));
+    let Some(params) = params.as_array_mut() else { return false };
+    MSVocabulary::init_static();
+    let classified = params.iter().filter_map(|p| p.get("accession").and_then(Value::as_str))
+        .filter_map(|a| parse_curie(a).ok()).any(|term| {
+            term == generic || (term != category && MSVocabulary::is_child_of(term, category))
+        });
+    if !classified {
+        params.push(json!({ "accession": curie_to_string(&generic), "name": name }));
+    }
+    !classified
+}
+
 /// Normalize Draft 6 run metadata shared by archive conversions and rewrites.
 pub fn normalize_wire_metadata(metadata: &mut serde_json::Map<String, serde_json::Value>) {
     use serde_json::{Value, json};
@@ -2054,8 +2057,19 @@ pub fn normalize_wire_metadata(metadata: &mut serde_json::Map<String, serde_json
     let mut needs_processing = false;
     for config in metadata.get_mut("instrument_configuration_list").and_then(Value::as_array_mut).into_iter().flatten() {
         needs_acquisition |= repair_ref(config, &acquisition);
+        let model = mzdata::curie!(MS:1000031);
+        ensure_wire_category(config, model, model, "instrument model");
         if let Some(components) = config.get_mut("components").and_then(Value::as_array_mut) {
             normalize_order(components);
+            for component in components {
+                let (category, name) = match component["component_type"].as_str() {
+                    Some("ionsource") => (mzdata::curie!(MS:1000008), "ionization type"),
+                    Some("analyzer") => (mzdata::curie!(MS:1000443), "mass analyzer type"),
+                    Some("detector") => (mzdata::curie!(MS:1000026), "detector type"),
+                    _ => continue,
+                };
+                ensure_wire_category(component, category, category, name);
+            }
         }
     }
     for pipeline in metadata.get_mut("data_processing_method_list").and_then(Value::as_array_mut).into_iter().flatten() {
@@ -2063,6 +2077,9 @@ pub fn normalize_wire_metadata(metadata: &mut serde_json::Map<String, serde_json
             normalize_order(methods);
             for method in methods {
                 needs_processing |= repair_ref(method, &processing);
+                if ensure_wire_category(method, mzdata::curie!(MS:1000452), mzdata::curie!(MS:1000543), "data processing action") {
+                    method["parameters"].as_array_mut().unwrap().push(json!({ "name": "processing action not stated" }));
+                }
             }
         }
     }

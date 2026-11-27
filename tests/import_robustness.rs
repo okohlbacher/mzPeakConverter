@@ -304,11 +304,9 @@ fn a_spectrum_s_source_file_reference_is_stored() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A source's processing method keeps the terms it states: `file format conversion` (MS:1000530)
-/// is added only where no term of the method is a data transformation, which the spec's
-/// `processingmethod_must` rule requires one of.
+/// Keep a source's stated action; use the generic MS:1000543 when its actual action is unstated.
 #[test]
-fn a_source_processing_method_gains_no_term_it_does_not_state() {
+fn a_source_processing_method_keeps_stated_actions_and_categorizes_unstated_actions() {
     let dir = scratch("methods");
     let accessions = |m: &serde_json::Value, id: &str| -> Vec<String> {
         let dp = m["data_processing_method_list"].as_array().unwrap().iter().find(|dp| dp["id"] == id).unwrap_or_else(|| panic!("{id} missing"));
@@ -321,8 +319,8 @@ fn a_source_processing_method_gains_no_term_it_does_not_state() {
     // No CV term at all, and a CV term that is no data transformation: the rule's term is added.
     const STATED: &str = "<cvParam cvRef=\"MS\" accession=\"MS:1000544\" name=\"Conversion to mzML\" value=\"\"/>";
     for (name, replacement, expected) in [
-        ("bare", "<userParam name=\"note\" value=\"x\"/>", vec!["MS:1000530"]),
-        ("other", "<cvParam cvRef=\"MS\" accession=\"MS:1000747\" name=\"completion time\" value=\"2007-06-27\"/>", vec!["MS:1000747", "MS:1000530"]),
+        ("bare", "<userParam name=\"note\" value=\"x\"/>", vec!["MS:1000543"]),
+        ("other", "<cvParam cvRef=\"MS\" accession=\"MS:1000747\" name=\"completion time\" value=\"2007-06-27\"/>", vec!["MS:1000747", "MS:1000543"]),
     ] {
         let input = variant(TINY, &dir, &format!("{name}.mzML"), &[(STATED, replacement)]);
         let m = metadata(&convert(&input, &dir, &format!("{name}.mzpeak")).0);

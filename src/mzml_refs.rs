@@ -115,6 +115,8 @@ pub struct Header {
     sample_terms: HashMap<String, Vec<(String, mzdata::params::CURIE)>>,
     source_files: Vec<Entry>,
     configurations: Vec<Entry>,
+    configuration_settings: HashMap<String, String>,
+    scan_settings: Vec<Entry>,
     default_configuration: Option<String>,
     /// The run's `startTimeStamp` as written; `None` for an empty one. mzdata keeps one only when
     /// it carries a UTC offset (RFC 3339) and discards an `xs:dateTime` without one.
@@ -127,8 +129,16 @@ impl Header {
         Self::parse(std::io::BufReader::new(file))
     }
 
-    pub fn extra_vocabularies(self) -> impl Iterator<Item = ControlledVocabularyEntry> {
-        self.vocabularies.into_iter().filter(|cv| !matches!(cv.id.as_str(), "MS" | "UO" | "IMS" | "MZP"))
+    pub fn extra_vocabularies(&self) -> impl Iterator<Item = ControlledVocabularyEntry> + '_ {
+        self.vocabularies.iter().filter(|cv| !matches!(cv.id.as_str(), "MS" | "UO" | "IMS" | "MZP")).cloned()
+    }
+
+    pub fn restore_scan_settings(&self, settings: &mut Vec<mzdata::meta::ScanSettings>) {
+        for entry in self.scan_settings.iter().filter(|s| s.self_closing) {
+            if !settings.iter().any(|s| s.id == entry.id) {
+                settings.push(mzdata::meta::ScanSettings::new(entry.id.clone(), Vec::new(), Vec::new(), Vec::new()));
+            }
+        }
     }
 
     fn parse(input: impl BufRead) -> Result<Self> {
@@ -255,7 +265,14 @@ impl Header {
                 location: value(e, b"location").unwrap_or_default(),
                 ..entry()
             }),
-            b"instrumentConfiguration" => self.configurations.push(entry()),
+            b"instrumentConfiguration" => {
+                let configuration = entry();
+                if let Some(reference) = value(e, b"scanSettingsRef") {
+                    self.configuration_settings.insert(configuration.id.clone(), reference);
+                }
+                self.configurations.push(configuration);
+            }
+            b"scanSettings" => self.scan_settings.push(entry()),
             _ => {}
         }
     }
@@ -328,6 +345,7 @@ pub struct DanglingRefs {
     configurations: HashSet<u32>,
     /// The source's id for each number mzdata gave one while reading the header.
     names: HashMap<u32, String>,
+    configuration_settings: HashMap<String, String>,
     /// The configuration ids the header states that mzdata skipped and no header reference numbers:
     /// a scan naming one gets a fresh number, so a number outside the list may be one of them.
     pending: HashSet<String>,
@@ -540,6 +558,7 @@ impl DanglingRefs {
             if self.pending.contains(id) {
                 self.configurations.insert(n);
                 self.restored.insert(n);
+                self.names.insert(n, id.clone());
             } else {
                 self.dangling.insert(n, id.clone());
             }
@@ -571,6 +590,18 @@ impl DanglingRefs {
             header.restore_sample_terms(target);
             this.vocabularies.clone_from(&header.vocabularies);
             this.start_time_stamp = header.start_time_stamp().map(str::to_string);
+            if let Some(settings) = target.scan_settings_mut() {
+                header.restore_scan_settings(settings);
+            }
+            let setting_ids: HashSet<&str> = header.scan_settings.iter().map(|s| s.id.as_str()).collect();
+            for (configuration, setting) in &header.configuration_settings {
+                if setting_ids.contains(setting.as_str()) {
+                    this.configuration_settings.insert(configuration.clone(), setting.clone());
+                } else {
+                    this.note("scanSettingsRef", setting.clone());
+                }
+            }
+            this.attach_configuration_settings(target);
         }
         this.configurations = target.instrument_configurations().keys().copied().collect();
         if this.configurations.is_empty() {
@@ -732,6 +763,9 @@ impl DanglingRefs {
             log::debug!("scan configuration {n} ({}) is one the header states; kept", id.as_deref().unwrap_or("id not read back"));
             self.configurations.insert(n);
             self.restored.insert(n);
+            if let Some(id) = id {
+                self.names.insert(n, id);
+            }
             None
         } else {
             Some(id.unwrap_or_else(|| self.name(n)))
@@ -763,6 +797,16 @@ impl DanglingRefs {
         let placeholder = list.is_empty().then_some(0);
         for n in self.restored.iter().copied().chain(placeholder.filter(|_| !self.restored.is_empty())) {
             list.entry(n).or_insert_with(|| InstrumentConfiguration { id: n, ..Default::default() });
+        }
+        self.attach_configuration_settings(target);
+    }
+
+    fn attach_configuration_settings(&self, target: &mut impl MSDataFileMetadata) {
+        use mzpeak_prototyping::param::INSTRUMENT_SCAN_SETTINGS_REF;
+        for (number, configuration) in target.instrument_configurations_mut() {
+            let Some(setting) = self.names.get(number).and_then(|name| self.configuration_settings.get(name)) else { continue };
+            configuration.params.retain(|p| p.name != INSTRUMENT_SCAN_SETTINGS_REF || p.curie().is_some());
+            configuration.params.push(mzdata::Param::builder().name(INSTRUMENT_SCAN_SETTINGS_REF).value(setting.clone()).build());
         }
     }
 
