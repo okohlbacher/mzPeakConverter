@@ -1,6 +1,6 @@
 # Draft 6 release review
 
-mzPeakConverter 0.19.0-rc.6 targets mzPeak 0.9 Draft 6. The review started with converter `c4db6fc` and used specification `d62f97c11f49eb1841149f390c56d49324c3e5d4`. The on-disk version is `0.9.0`. [Implementation plan](DRAFT6-CONFORMANCE.md) · [Pinned conformance requirements](https://github.com/HUPO-PSI/mzPeak-specification/blob/d62f97c11f49eb1841149f390c56d49324c3e5d4/docs/conformance.md)
+mzPeakConverter 0.19.0-rc.7 targets mzPeak 0.9 Draft 6. The review started with converter `c4db6fc` and used specification `d62f97c11f49eb1841149f390c56d49324c3e5d4`. The on-disk version is `0.9.0`. [Implementation plan](DRAFT6-CONFORMANCE.md) · [Pinned conformance requirements](https://github.com/HUPO-PSI/mzPeak-specification/blob/d62f97c11f49eb1841149f390c56d49324c3e5d4/docs/conformance.md)
 
 **Release decision.** This candidate targets Draft 6 Core and its declared imaging profile. The conflict over contact metadata and outstanding cross-implementation requirements prevent an unqualified conformance claim. The review includes independent source comparisons because an archive can satisfy the schema, checksums and Parquet indexing rules while carrying an incorrect measurement or precursor relationship.
 

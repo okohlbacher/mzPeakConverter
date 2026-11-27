@@ -451,47 +451,7 @@ fn normalize_archive_contacts(index: &mut serde_json::Value) -> Result<()> {
         return Ok(());
     };
     for (i, contact) in contacts.iter_mut().enumerate() {
-        let Some(contact) = contact.as_object_mut() else { continue };
-        for (field, accession, names) in [
-            ("contact_name", "MS:1000586", &["contact name"][..]),
-            ("contact_affiliation", "MS:1000590", &["contact affiliation", "contact organization"][..]),
-        ] {
-            let mut dedicated = match contact.get(field) {
-                None | Some(Value::Null) => None,
-                Some(Value::String(text)) => Some(text.clone()),
-                Some(_) => bail!("file_description.contacts[{i}].{field} must be a string"),
-            };
-            let parameters = contact.entry("parameters").or_insert_with(|| Value::Array(Vec::new()));
-            let Some(parameters) = parameters.as_array_mut() else {
-                bail!("file_description.contacts[{i}].parameters must be an array");
-            };
-            let is_special = |param: &Value| param.get("accession").and_then(Value::as_str) == Some(accession);
-            for param in parameters.iter().filter(|param| is_special(param)) {
-                let Some(value) = param.get("value").and_then(Value::as_str) else {
-                    bail!("file_description.contacts[{i}] {accession} cannot be represented as {field}: expected a string value");
-                };
-                let attributes = param.as_object().expect("an accession is an object property");
-                if param.get("unit").is_some_and(|unit| !unit.is_null())
-                    || param.get("name").is_some_and(|name| !name.is_null() && !name.as_str().is_some_and(|name| names.contains(&name)))
-                    || attributes.keys().any(|key| !matches!(key.as_str(), "name" | "accession" | "unit" | "value"))
-                {
-                    bail!("file_description.contacts[{i}] {accession} cannot be represented as {field}: nonstandard name, unit or extension");
-                }
-                if let Some(existing) = &dedicated {
-                    if existing != value {
-                        bail!("file_description.contacts[{i}] has conflicting values for {field} ({accession})");
-                    }
-                } else {
-                    dedicated = Some(value.to_owned());
-                }
-            }
-            parameters.retain(|param| !is_special(param));
-            if let Some(value) = dedicated {
-                contact.insert(field.into(), Value::String(value));
-            } else {
-                contact.remove(field);
-            }
-        }
+        crate::mzml_contact::normalize(contact, i)?;
     }
     Ok(())
 }

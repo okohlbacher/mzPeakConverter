@@ -74,7 +74,7 @@ fn xml_term<'a>(accession: &'a str, cvs: &[Cv]) -> Option<&'a str> {
         .then_some(cv)
 }
 
-fn native_xml(p: &ProductParameter, cvs: &[Cv]) -> Option<String> {
+fn native_xml(p: &ProductParameter, cvs: &[Cv], carrier: &str) -> Option<String> {
     let (text, data_type) = match &p.value {
         Value::Null => (None, None),
         Value::String(v) => (Some(v.clone()), None),
@@ -88,9 +88,8 @@ fn native_xml(p: &ProductParameter, cvs: &[Cv]) -> Option<String> {
     let name = escaped(&p.name);
     let mut element = if let Some(accession) = p.accession.as_deref() {
         // A lexical numeric string in a third-party archive must stay a string on reimport.
-        if p.value
-            .as_str()
-            .is_some_and(|s| s.is_empty() || numeric_or_bool(s).is_some())
+        if (carrier == CARRIER && p.value.as_str().is_some_and(|s| s.is_empty() || numeric_or_bool(s).is_some()))
+            || (carrier != CARRIER && !p.value.is_string())
         {
             return None;
         }
@@ -102,7 +101,7 @@ fn native_xml(p: &ProductParameter, cvs: &[Cv]) -> Option<String> {
             escaped(text.as_deref().unwrap_or_default())
         )
     } else {
-        if p.name == CARRIER {
+        if p.name == carrier {
             return None;
         }
         let mut element = format!(r#"<userParam name="{name}""#);
@@ -134,18 +133,17 @@ fn native_xml(p: &ProductParameter, cvs: &[Cv]) -> Option<String> {
     Some(element)
 }
 
+pub(crate) fn parameter_xml(p: &ProductParameter, cvs: &[Cv], carrier: &str) -> String {
+    native_xml(p, cvs, carrier).unwrap_or_else(|| {
+        let json = serde_json::to_string(p).expect("serializing metadata parameter");
+        format!(r#"<userParam name="{carrier}" value="{}"/>"#, escaped(&json))
+    })
+}
+
 pub fn xml(params: &[ProductParameter], cvs: &[Cv]) -> String {
     let (cv, users): (Vec<_>, Vec<_>) = params
         .iter()
-        .map(|p| {
-            native_xml(p, cvs).unwrap_or_else(|| {
-                let json = serde_json::to_string(p).expect("serializing run parameter");
-                format!(
-                    r#"<userParam name="{CARRIER}" value="{}"/>"#,
-                    escaped(&json)
-                )
-            })
-        })
+        .map(|p| parameter_xml(p, cvs, CARRIER))
         .partition(|p| p.starts_with("<cvParam "));
     cv.into_iter()
         .chain(users)

@@ -761,34 +761,35 @@ fn mzml_sink(output: &Path, cv: impl IntoIterator<Item = mzml_header::Cv>, run: 
 /// carry them: read and handed over under `--keep-contact`; otherwise none, with one note when the
 /// header states some (the default drops them, owner decision D11). `scan_lane`: the input is an
 /// mzML or imzML — nothing else has a header to read.
-fn header_contacts(input: &Path, read_path: &Path, scan_lane: bool) -> Vec<mzml_contact::Contact> {
+fn header_contacts(input: &Path, read_path: &Path, scan_lane: bool) -> Result<Vec<mzml_contact::Contact>> {
     if !scan_lane {
         if keep_contact() {
             log::info!("--keep-contact: {} is not an mzML or imzML, and no other input states a contact", input.display());
         }
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let contacts = match mzml_contact::read(read_path) {
         Ok(c) => c,
+        Err(e) if keep_contact() => return Err(e.context("reading explicitly requested source contact")),
         Err(e) => {
             log::warn!("{}: the header's <contact> was not read ({e:#}); none carried", input.display());
-            return Vec::new();
+            return Ok(Vec::new());
         }
     };
     if contacts.is_empty() {
-        return contacts;
+        return Ok(contacts);
     }
     let names: Vec<String> = contacts.iter().map(mzml_contact::Contact::summary).collect();
     if keep_contact() {
         log::info!("--keep-contact: {} contact(s) of the header carried ({})", contacts.len(), names.join(", "));
-        contacts
+        Ok(contacts)
     } else {
         log::info!(
             "the header's <contact> ({}) is not carried: a name, an e-mail or an address would travel with every copy of the \
              output; --keep-contact carries it",
             names.join(", ")
         );
-        Vec::new()
+        Ok(Vec::new())
     }
 }
 
@@ -814,9 +815,10 @@ const FILE_DESCRIPTION_BLOCK: &str = mzpeak_prototyping::constants::FILE_DESCRIP
 
 /// The lane's addition to `file_description`: the header's contacts, as the spec's `contacts`
 /// array ([`mzml_contact::Contact::index_json`]); nothing when there are none.
-fn contacts_block(contacts: &[mzml_contact::Contact]) -> Option<(String, serde_json::Value)> {
-    (!contacts.is_empty())
-        .then(|| (FILE_DESCRIPTION_BLOCK.to_string(), serde_json::json!({"contacts": contacts.iter().map(mzml_contact::Contact::index_json).collect::<Vec<_>>()})))
+fn contacts_block(contacts: &[mzml_contact::Contact]) -> Result<Option<(String, serde_json::Value)>> {
+    if contacts.is_empty() { return Ok(None); }
+    let entries = contacts.iter().enumerate().map(|(i, c)| c.index_json(i)).collect::<Result<Vec<_>>>()?;
+    Ok(Some((FILE_DESCRIPTION_BLOCK.into(), serde_json::json!({"contacts": entries}))))
 }
 
 /// The signal a spectrum hands the writer, for the imaging marker: its m/z array against the run's
@@ -2890,14 +2892,16 @@ fn convert_to_mzml(
             }
         }
     }
-    let contacts: Vec<String> = header_contacts(input, &read_path, scan_lane).iter().map(mzml_contact::Contact::xml).collect();
+    let contacts = header_contacts(input, &read_path, scan_lane)?;
     let run = mzml_header::RunCell::default();
     let source_header = scan_lane.then(|| mzml_refs::Header::read(&read_path).ok()).flatten();
     let source_cvs = source_header.iter().flat_map(mzml_refs::Header::extra_vocabularies)
         .map(mzml_header::Cv::from);
+    let cvs: Vec<_> = ims.then(mzml_header::Cv::ims).into_iter().chain(source_cvs).collect();
+    let contacts = contacts.iter().map(|c| c.xml(&cvs)).collect();
     let mut products = if scan_lane { mzml_products::read(&read_path, mzml_chromatogram_offsets(&reader))? } else { Default::default() };
     let queue = mzml_products::Queue::default();
-    let sink = mzml_sink(&tmp, ims.then(mzml_header::Cv::ims).into_iter().chain(source_cvs), &run, contacts)?;
+    let sink = mzml_sink(&tmp, cvs, &run, contacts)?;
     let mut w = mzdata::io::mzml::MzMLWriter::new(Box::new(mzml_products::Splice::new(sink, queue.clone())) as Box<dyn Write>);
     w.copy_metadata_from(&reader);
     // The source's scan settings (an imaging run's grid and pixel size, an inclusion list): the
@@ -3296,7 +3300,7 @@ fn filter_mzpeak_to_mzml(input: &Path, output: &Path, opts: &filter::FilterOpts)
     let run = mzml_header::RunCell::default();
     // The contacts the archive holds (`file_description.contacts`, written under `--keep-contact`):
     // the export states them as the archive does, flag or not.
-    let contacts: Vec<String> = mzml_contact::from_index(reader.file_index().metadata.get("file_description")).iter().map(mzml_contact::Contact::xml).collect();
+    let contacts = mzml_contact::from_index(reader.file_index().metadata.get("file_description"))?;
     if !contacts.is_empty() {
         log::info!("{} contact(s) of the archive's file_description are written into the export's <fileDescription>", contacts.len());
     }
@@ -3305,7 +3309,9 @@ fn filter_mzpeak_to_mzml(input: &Path, output: &Path, opts: &filter::FilterOpts)
         .filter(|id| !matches!(*id, "MS" | "UO" | "IMS" | "MZP"))
         .filter_map(|id| mzml_header::Cv::from_cv_list(cv_list, id));
     let queue = mzml_products::Queue::default();
-    let sink = mzml_sink(&tmp, ims.into_iter().chain(extra_cvs), &run, contacts)?;
+    let cvs: Vec<_> = ims.into_iter().chain(extra_cvs).collect();
+    let contacts = contacts.iter().map(|c| c.xml(&cvs)).collect();
+    let sink = mzml_sink(&tmp, cvs, &run, contacts)?;
     let mut w = mzdata::io::mzml::MzMLWriter::new(Box::new(mzml_products::Splice::new(sink, queue.clone())) as Box<dyn Write>);
     w.copy_metadata_from(&archived);
     w.scan_settings = scan_settings;
@@ -6064,7 +6070,7 @@ fn convert_file(
     }
     // The header's `<contact>`, which mzdata's model drops: carried into `file_description.contacts`
     // under `--keep-contact` ([`finish_archive`] merges the block), else noted and left out.
-    let contacts = header_contacts(input, read_path, scan_lane);
+    let contacts = header_contacts(input, read_path, scan_lane)?;
     add_processing_metadata(&mut writer);
 
     // Keep the ion-mobility dimension for TDF (do not flatten 3D frames).
@@ -6489,7 +6495,7 @@ fn convert_file(
         .chain(route)
         .chain(imaging_block.map(|b| ("imaging_pixel_size".to_string(), b)))
         .chain(imaging_blocks)
-        .chain(contacts_block(&contacts))
+        .chain(contacts_block(&contacts)?)
         .chain(source_refs.as_ref().and_then(|refs| mzml_run_params::index_block(refs.run_parameters())))
         .chain(mz_block.map(|b| ("encoding_prescan".to_string(), b)))
         .chain(std::iter::once(transformations_block(&{
@@ -16851,7 +16857,7 @@ mod tests {
 
     /// Owner decision D11 (2026-10-01): the header's `<contact>` is dropped by default, with a note,
     /// and carried under `--keep-contact` (config `keep_contact` too) into the archive's
-    /// `file_description.contacts` — the spec's slot: `contact_name`, `contact_affiliation`, every
+    /// `file_description.contacts` via `contact_name`, `contact_affiliation` and each remaining
     /// param — and into both mzML exports, as `<contact>` after the source files. The export of an
     /// archive writes what the archive holds, flag or not. The test header is Latin-1, as the
     /// ms-imaging.org example files are (Thorsten Schramm's affiliation has an umlaut).
@@ -16893,7 +16899,7 @@ mod tests {
         assert!(m["file_description"].get("contacts").is_none(), "{:#}", m["file_description"]);
         assert!(log.contains("the header's <contact> (Thorsten Schramm) is not carried") && log.contains("--keep-contact carries it"), "{log}");
 
-        // --keep-contact: the spec's contact object, every param, the umlaut decoded.
+        // --keep-contact: the dedicated fields, remaining parameters and decoded umlaut.
         let kept = dir.join("kept.mzpeak");
         let log = run(&kept, &["--keep-contact"], &[]);
         assert!(log.contains("--keep-contact: 1 contact(s) of the header carried (Thorsten Schramm)"), "{log}");
@@ -16902,8 +16908,8 @@ mod tests {
         assert_eq!(contacts.len(), 1);
         let c = &contacts[0];
         assert_eq!((c["contact_name"].as_str(), c["contact_affiliation"].as_str()), (Some("Thorsten Schramm"), Some(AFFILIATION)), "{c:#}");
-        assert_eq!(accessions(c), ["MS:1000586", "MS:1000590", "MS:1000587", "MS:1000588", "MS:1000589"]);
-        assert_eq!(c["parameters"][4]["value"], "thorsten.schramm@example.org");
+        assert_eq!(accessions(c), ["MS:1000587", "MS:1000588", "MS:1000589"]);
+        assert_eq!(c["parameters"][2]["value"], "thorsten.schramm@example.org");
         // The rest of the block is the writer's, untouched.
         assert!(m["file_description"]["contents"].as_array().is_some_and(|c| !c.is_empty()) && m["file_description"]["source_files"].as_array().is_some_and(|s| s.len() == 2), "{:#}", m["file_description"]);
         // The config key.
@@ -16920,7 +16926,8 @@ mod tests {
             if expected {
                 let fd = &header[header.find("<fileDescription>").unwrap()..header.find("</fileDescription>").unwrap()];
                 let at = fd.find("<contact>").unwrap();
-                assert!(fd.contains(&format!(r#"<cvParam cvRef="MS" accession="MS:1000590" name="contact organization" value="{AFFILIATION}"/>"#)), "{fd}");
+                let label = if mzml.file_name().unwrap() == "direct.mzML" { "contact organization" } else { "contact affiliation" };
+                assert!(fd.contains(&format!(r#"<cvParam cvRef="MS" accession="MS:1000590" name="{label}" value="{AFFILIATION}"/>"#)), "{fd}");
                 for acc in ["MS:1000586", "MS:1000590", "MS:1000587", "MS:1000588", "MS:1000589"] {
                     assert_eq!(fd[at..].matches(&format!("accession=\"{acc}\"")).count(), 1, "{acc}: {fd}");
                 }

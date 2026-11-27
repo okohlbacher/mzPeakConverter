@@ -503,6 +503,12 @@ def _check(arc, spec, rep, ontology, deep_ctx=None):
         return
     files = [f for f in idx.get("files", []) if isinstance(f, dict) and isinstance(f.get("name"), str)]
     meta = idx.get("metadata") if isinstance(idx.get("metadata"), dict) else {}
+    for contact, path in _mapping_values(idx, ["metadata", "file_description", "contacts[]"]):
+        repeated = sorted({accession for accession, _ in _mapping_values(contact, ["parameters[]", "accession"])
+                           if isinstance(accession, str) and accession in {"MS:1000586", "MS:1000590"}})
+        if repeated:
+            rep.error("contact_dedicated_fields", "mzpeak_index.json",
+                      f"{path}: {repeated} must use dedicated contact fields")
     if ontology is not None:
         ontology.check_file_rules(idx, spec.schemas["semantic_rules"]["cv_mapping_rule_list"], rep)
 

@@ -383,6 +383,27 @@ is_a: UO:0000000
                 result = check_draft6.check_archive(p, self.spec, ontology)
                 self.assertEqual("software_name_cardinality" not in self.codes(result), expected)
 
+    def test_contact_schema_policy_and_literal_mapping_are_adjudicated_separately(self):
+        obo = self.tmp / "contact.obo"
+        obo.write_text("[Term]\nid: MS:1000586\n\n[Term]\nid: MS:1000590\n")
+        ontology = check_draft6.SignalOntology([obo])
+        rule = next(r for r in self.spec.schemas["semantic_rules"]["cv_mapping_rule_list"]
+                    if r["id"] == "contact_must")
+        for params, error in [([], False), ([{"accession": "MS:1000586"}], True),
+                              ([{"accession": "MS:1000586"}, {"accession": "MS:1000590"}], True)]:
+            with self.subTest(params=params):
+                contact = {"contact_name": "Name", "contact_affiliation": "Institute", "parameters": params}
+                index = {"metadata": {"file_description": {"contacts": [contact]}}}
+                rep = check_draft6.Report("contact")
+                ontology.check_file_rules(index, [rule], rep)
+                path = self.tmp / "contact.mzpeak"
+                idx = build(path, {})
+                idx["metadata"]["file_description"] = {"contents": [], "source_files": [], "contacts": [contact]}
+                build(path, {}, index=idx)
+                self.assertEqual("contact_dedicated_fields" in self.codes(check_draft6.check_archive(path, self.spec)), error)
+                self.assertEqual([w["code"] for w in rep.warnings], ["contact_mapping_conflict"])
+                self.assertIn(f"satisfied={len(params) == 2}", rep.warnings[0]["message"])
+
     def test_component_rule_checks_every_matching_scope(self):
         obo = self.tmp / "components.obo"
         obo.write_text("[Term]\nid: MS:1000443\n\n"

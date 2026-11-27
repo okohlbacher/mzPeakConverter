@@ -9,137 +9,164 @@
 //! header states it, in order, every param kept.
 //!
 //! [`read`] takes the contacts from the header's text, as [`crate::imaging::read_file_content`]
-//! takes the file content. [`Contact::index_json`] is the archive's form, built through the
-//! vendored writer's own [`mzpeak_prototyping::param::Contact`] so a reader of the index sees the
-//! same param shape everywhere; [`from_index`] reads it back for the export of an archive; and
-//! [`Contact::xml`] is the element the header sink writes into `<fileDescription>`
-//! ([`crate::mzml_header::HeaderFixes`]), after the source files, where the schema has it.
+//! takes the file content. The two dedicated fields and the remaining parameters are restored
+//! to one mzML contact on export.
 
+use std::collections::HashMap;
 use std::io::BufRead;
 use std::path::Path;
-
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
+use mzpeak_prototyping::reader::ProductParameter;
 use quick_xml::events::Event;
+use serde_json::{json, Value};
 
-/// An attribute's value, entities decoded (`&amp;`, `&#252;`): a contact's text is read, not
-/// matched, so the decoded form is the one carried.
-fn attr(e: &quick_xml::events::BytesStart, key: &[u8]) -> Option<String> {
-    e.try_get_attribute(key).ok().flatten().and_then(|a| quick_xml::escape::unescape(&String::from_utf8_lossy(&a.value)).ok().map(|v| v.into_owned()))
-}
-
-/// `MS:1000586`, "contact name".
 pub const NAME: &str = "MS:1000586";
-/// `MS:1000590`, "contact affiliation" (the mzML 1.1 example files name it "contact organization").
 pub const AFFILIATION: &str = "MS:1000590";
+const CARRIER: &str = "mzPeak contact parameter";
 
-/// One param of a contact: a `cvParam` (with `cv_ref` and `accession`) or a `userParam` (neither).
-#[derive(Debug, Clone, PartialEq)]
-pub struct ContactParam {
-    pub cv_ref: Option<String>,
-    pub accession: Option<String>,
-    pub name: String,
-    pub value: String,
-}
-
-/// One `<contact>`: its params in the header's order.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Contact {
-    pub params: Vec<ContactParam>,
+    pub params: Vec<ProductParameter>,
 }
 
 impl Contact {
-    /// The value of the param with accession `accession`, if any.
-    pub fn value_of(&self, accession: &str) -> Option<&str> {
-        self.params.iter().find(|p| p.accession.as_deref() == Some(accession)).map(|p| p.value.as_str())
+    fn value_of(&self, accession: &str) -> Option<&str> {
+        self.params.iter().find(|p| p.accession.as_deref() == Some(accession)).and_then(|p| p.value.as_str())
     }
 
-    /// A one-line account for the log: the name, else the first value.
     pub fn summary(&self) -> String {
-        self.value_of(NAME).or_else(|| self.params.first().map(|p| p.value.as_str())).unwrap_or("(no value)").to_string()
+        self.value_of(NAME).or_else(|| self.params.first().and_then(|p| p.value.as_str())).unwrap_or("(no value)").into()
     }
 
-    /// The archive's form: the spec's `contact` object, through the vendored writer's own type.
-    pub fn index_json(&self) -> serde_json::Value {
-        let parameters = self
-            .params
-            .iter()
-            .map(|p| {
-                let b = mzdata::params::Param::builder().name(p.name.clone()).value(mzdata::params::Value::String(p.value.clone()));
-                let b = match p.accession.as_deref().and_then(|a| a.parse::<mzdata::params::CURIE>().ok()) {
-                    Some(curie) => b.curie(curie),
-                    None => b,
-                };
-                mzpeak_prototyping::param::MetaParam::from(b.build())
-            })
-            .collect();
-        let contact = mzpeak_prototyping::param::Contact {
-            contact_name: self.value_of(NAME).map(str::to_string),
-            contact_affiliation: self.value_of(AFFILIATION).map(str::to_string),
-            parameters,
-        };
-        serde_json::to_value(contact).expect("a contact serializes")
+    pub fn index_json(&self, i: usize) -> Result<Value> {
+        let mut record = json!({"parameters": self.params});
+        normalize(&mut record, i)?;
+        Ok(record)
     }
 
-    /// The `<contact>` element for an mzML header, each param as stated (escaped), indented as
-    /// mzdata indents the children of `<fileDescription>` (six spaces, their params eight).
-    pub fn xml(&self) -> String {
-        let esc = crate::mzml_header::escape;
-        let mut s = String::from("      <contact>\n");
-        for p in &self.params {
-            match (&p.cv_ref, &p.accession) {
-                (Some(cv), Some(acc)) => s.push_str(&format!(
-                    "        <cvParam cvRef=\"{}\" accession=\"{}\" name=\"{}\" value=\"{}\"/>\n",
-                    esc(cv),
-                    esc(acc),
-                    esc(&p.name),
-                    esc(&p.value)
-                )),
-                _ => s.push_str(&format!("        <userParam name=\"{}\" value=\"{}\"/>\n", esc(&p.name), esc(&p.value))),
-            }
+    pub fn xml(&self, cvs: &[crate::mzml_header::Cv]) -> String {
+        // mzML's ParamGroup sequence places controlled terms before user parameters.
+        let (cv, users): (Vec<_>, Vec<_>) = self.params.iter()
+            .map(|p| crate::mzml_run_params::parameter_xml(p, cvs, CARRIER))
+            .partition(|p| p.starts_with("<cvParam "));
+        let mut xml = String::from("      <contact>\n");
+        for item in cv.into_iter().chain(users) {
+            xml.push_str(&format!("        {item}\n"));
         }
-        s.push_str("      </contact>\n");
-        s
+        xml.push_str("      </contact>\n");
+        xml
     }
 }
 
-/// The `<contact>` elements of an mzML or imzML header, in order, params as stated. A header
-/// without one gives an empty list.
+/// Draft 6 requires dedicated name and affiliation fields. Refuse conflicting data that
+/// cannot be represented in one string. Legacy archives and new mzML imports use the same rule.
+pub(crate) fn normalize(contact: &mut Value, i: usize) -> Result<()> {
+    let Some(contact) = contact.as_object_mut() else { anyhow::bail!("file_description.contacts[{i}] must be an object") };
+    for (field, accession, names) in [
+        ("contact_name", "MS:1000586", &["contact name"][..]),
+        ("contact_affiliation", "MS:1000590", &["contact affiliation", "contact organization"][..]),
+    ] {
+        let mut dedicated = match contact.get(field) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => Some(text.clone()),
+            Some(_) => bail!("file_description.contacts[{i}].{field} must be a string"),
+        };
+        let parameters = contact.entry("parameters").or_insert_with(|| Value::Array(Vec::new()));
+        let Some(parameters) = parameters.as_array_mut() else {
+            bail!("file_description.contacts[{i}].parameters must be an array");
+        };
+        let is_special = |param: &Value| param.get("accession").and_then(Value::as_str) == Some(accession);
+        for param in parameters.iter().filter(|param| is_special(param)) {
+            let Some(value) = param.get("value").and_then(Value::as_str) else {
+                bail!("file_description.contacts[{i}] {accession} cannot be represented as {field}: expected a string value");
+            };
+            let attributes = param.as_object().expect("an accession is an object property");
+            if param.get("unit").is_some_and(|unit| !unit.is_null())
+                || param.get("name").is_some_and(|name| !name.is_null() && !name.as_str().is_some_and(|name| names.contains(&name)))
+                || attributes.keys().any(|key| !matches!(key.as_str(), "name" | "accession" | "unit" | "value"))
+            {
+                bail!("file_description.contacts[{i}] {accession} cannot be represented as {field}: nonstandard name, unit or extension");
+            }
+            if let Some(existing) = &dedicated {
+                if existing != value {
+                    bail!("file_description.contacts[{i}] has conflicting values for {field} ({accession})");
+                }
+            } else {
+                dedicated = Some(value.to_owned());
+            }
+        }
+        parameters.retain(|param| !is_special(param));
+        if let Some(value) = dedicated {
+            contact.insert(field.into(), Value::String(value));
+        } else {
+            contact.remove(field);
+        }
+    }
+    Ok(())
+}
+
 pub fn read(path: &Path) -> Result<Vec<Contact>> {
     let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     read_from(std::io::BufReader::new(file))
 }
 
+fn read_param(e: &quick_xml::events::BytesStart<'_>, controlled: bool) -> ProductParameter {
+    let p = crate::mzml_products::read_parameter(e, controlled);
+    if p.accession.is_none() && p.unit.is_none() && p.name == CARRIER {
+        if let Some(original) = p.value.as_str().and_then(|s| serde_json::from_str(s).ok()) {
+            return original;
+        }
+    }
+    p
+}
+
 pub fn read_from(input: impl BufRead) -> Result<Vec<Contact>> {
+    enum Entry { Param(ProductParameter), Group(String) }
     let mut reader = quick_xml::Reader::from_reader(input);
     let mut buf = Vec::new();
-    let mut contacts = Vec::new();
-    let mut current: Option<Contact> = None;
+    let mut contacts: Vec<Vec<Entry>> = Vec::new();
+    let mut active_contact = false;
+    let mut group = None;
+    let mut groups: HashMap<String, Vec<ProductParameter>> = HashMap::new();
+    let mut has_refs = false;
     loop {
-        let ev = reader.read_event_into(&mut buf).context("parsing the mzML header")?;
-        match &ev {
+        let event = reader.read_event_into(&mut buf).context("parsing contacts in the mzML header")?;
+        match &event {
             Event::Start(e) | Event::Empty(e) => {
-                let empty = matches!(ev, Event::Empty(_));
+                let empty = matches!(event, Event::Empty(_));
                 match e.local_name().as_ref() {
-                    // The header is over: the lists after the file description hold no contact.
-                    b"referenceableParamGroupList" | b"sampleList" | b"softwareList" | b"run" => break,
-                    b"contact" if !empty => current = Some(Contact::default()),
-                    b"cvParam" | b"userParam" => {
-                        if let Some(c) = current.as_mut() {
-                            let cv = e.local_name().as_ref() == b"cvParam";
-                            c.params.push(ContactParam {
-                                cv_ref: cv.then(|| attr(e, b"cvRef")).flatten(),
-                                accession: cv.then(|| attr(e, b"accession")).flatten(),
-                                name: attr(e, b"name").unwrap_or_default(),
-                                value: attr(e, b"value").unwrap_or_default(),
-                            });
+                    b"sampleList" | b"softwareList" | b"run" => break,
+                    b"contact" => {
+                        contacts.push(Vec::new());
+                        active_contact = !empty;
+                    }
+                    b"referenceableParamGroupRef" if active_contact => {
+                        let id = crate::mzml_refs::value(e, b"ref").context("a contact parameter group has no ref")?;
+                        contacts.last_mut().unwrap().push(Entry::Group(id));
+                        has_refs = true;
+                    }
+                    b"referenceableParamGroup" => {
+                        if let Some(id) = crate::mzml_refs::value(e, b"id") {
+                            groups.entry(id.clone()).or_default();
+                            group = (!empty).then_some(id);
+                        }
+                    }
+                    b"cvParam" | b"userParam" if active_contact || group.is_some() => {
+                        let param = read_param(e, e.local_name().as_ref() == b"cvParam");
+                        if active_contact {
+                            contacts.last_mut().unwrap().push(Entry::Param(param));
+                        } else if let Some(id) = &group {
+                            groups.get_mut(id).unwrap().push(param);
                         }
                     }
                     _ => {}
                 }
             }
             Event::End(e) => match e.local_name().as_ref() {
-                b"contact" => contacts.extend(current.take()),
-                b"fileDescription" => break,
+                b"contact" => active_contact = false,
+                b"fileDescription" if !has_refs => break,
+                b"referenceableParamGroup" => group = None,
+                b"referenceableParamGroupList" => break,
                 _ => {}
             },
             Event::Eof => break,
@@ -147,37 +174,39 @@ pub fn read_from(input: impl BufRead) -> Result<Vec<Contact>> {
         }
         buf.clear();
     }
-    Ok(contacts)
+    contacts.into_iter().map(|entries| {
+        let mut params = Vec::new();
+        for entry in entries {
+            match entry {
+                Entry::Param(p) => params.push(p),
+                Entry::Group(id) => params.extend(groups.get(&id).with_context(|| format!("contact references absent parameter group {id:?}"))?.iter().cloned()),
+            }
+        }
+        Ok(Contact { params })
+    }).collect()
 }
 
-/// The contacts an archive's `file_description` index block holds ([`Contact::index_json`]), for
-/// the export of the archive; none when the block has no `contacts`.
-pub fn from_index(file_description: Option<&serde_json::Value>) -> Vec<Contact> {
-    let Some(list) = file_description.and_then(|fd| fd.get("contacts")).and_then(serde_json::Value::as_array) else {
-        return Vec::new();
-    };
-    list.iter()
-        .map(|c| Contact {
-            params: c["parameters"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|p| {
-                    let accession = p["accession"].as_str().map(str::to_string);
-                    ContactParam {
-                        cv_ref: accession.as_deref().and_then(|a| a.split_once(':')).map(|(cv, _)| cv.to_string()),
-                        accession,
-                        name: p["name"].as_str().unwrap_or_default().to_string(),
-                        value: match &p["value"] {
-                            serde_json::Value::String(s) => s.clone(),
-                            serde_json::Value::Null => String::new(),
-                            other => other.to_string(),
-                        },
-                    }
-                })
-                .collect(),
-        })
-        .collect()
+pub fn from_index(file_description: Option<&Value>) -> Result<Vec<Contact>> {
+    let Some(list) = file_description.and_then(|fd| fd.get("contacts")) else { return Ok(Vec::new()) };
+    list.as_array().context("file_description.contacts must be an array")?.iter().map(|c| {
+        let mut params = Vec::new();
+        if let Some(items) = c.get("parameters") {
+            for p in items.as_array().context("contact parameters must be an array")? {
+                params.push(serde_json::from_value::<ProductParameter>(p.clone()).context("invalid contact parameter")?);
+            }
+        }
+        let mut dedicated = Vec::new();
+        for (key, accession, name) in [("contact_name", NAME, "contact name"), ("contact_affiliation", AFFILIATION, "contact affiliation")] {
+            if let Some(value) = c.get(key).filter(|v| !v.is_null()) {
+                let text = value.as_str().with_context(|| format!("contact {key} must be a string"))?;
+                if !params.iter().any(|p| p.accession.as_deref() == Some(accession) && p.value.as_str() == Some(text)) {
+                    dedicated.push(ProductParameter { name: name.into(), accession: Some(accession.into()), unit: None, value: value.clone() });
+                }
+            }
+        }
+        dedicated.extend(params);
+        Ok(Contact { params: dedicated })
+    }).collect()
 }
 
 #[cfg(test)]
@@ -213,25 +242,60 @@ mod tests {
         assert_eq!(first.params.len(), 5);
         assert_eq!(first.value_of(NAME), Some("Thorsten Schramm"));
         assert_eq!(first.value_of(AFFILIATION), Some("Institut für Anorganische & Analytische Chemie"));
-        assert_eq!(first.params[4], ContactParam { cv_ref: None, accession: None, name: "role".into(), value: "PI".into() });
+        assert_eq!(first.params[4], ProductParameter { unit: None, accession: None, name: "role".into(), value: "PI".into() });
         assert_eq!(first.summary(), "Thorsten Schramm");
 
-        let json = first.index_json();
+        let json = first.index_json(0).unwrap();
         assert_eq!(json["contact_name"], "Thorsten Schramm");
         assert_eq!(json["contact_affiliation"], "Institut für Anorganische & Analytische Chemie");
         let params = json["parameters"].as_array().unwrap();
-        assert_eq!(params.len(), 5, "{json:#}");
-        assert_eq!((params[2]["accession"].as_str(), params[2]["value"].as_str()), (Some("MS:1000587"), Some("Schubertstraße 60")));
-        assert_eq!((params[4].get("accession").and_then(|a| a.as_str()), params[4]["name"].as_str()), (None, Some("role")), "{:#}", params[4]);
+        assert_eq!(params.len(), 3, "{json:#}");
+        assert_eq!((params[0]["accession"].as_str(), params[0]["value"].as_str()), (Some("MS:1000587"), Some("Schubertstraße 60")));
+        assert_eq!((params[2].get("accession").and_then(|a| a.as_str()), params[2]["name"].as_str()), (None, Some("role")), "{:#}", params[2]);
 
         // Back from the index as it was, and the XML as the header states it.
-        let fd = serde_json::json!({"contents": [], "source_files": [], "contacts": contacts.iter().map(Contact::index_json).collect::<Vec<_>>()});
-        let back = from_index(Some(&fd));
-        assert_eq!(back, contacts);
-        assert!(from_index(Some(&serde_json::json!({"contents": []}))).is_empty() && from_index(None).is_empty());
-        let xml = first.xml();
+        let fd = serde_json::json!({"contents": [], "source_files": [], "contacts": contacts.iter().enumerate().map(|(i,c)| c.index_json(i).unwrap()).collect::<Vec<_>>()});
+        let back = from_index(Some(&fd)).unwrap();
+        for (i, restored) in back.iter().enumerate() { assert_eq!(restored.index_json(i).unwrap(), fd["contacts"][i]); }
+        assert!(from_index(Some(&serde_json::json!({"contents": []}))).unwrap().is_empty() && from_index(None).unwrap().is_empty());
+        let xml = first.xml(&[]);
         assert!(xml.starts_with("      <contact>\n        <cvParam cvRef=\"MS\" accession=\"MS:1000586\" name=\"contact name\" value=\"Thorsten Schramm\"/>\n"), "{xml}");
         assert!(xml.contains("value=\"Institut für Anorganische &amp; Analytische Chemie\"") && xml.contains("<userParam name=\"role\" value=\"PI\"/>") && xml.ends_with("      </contact>\n"), "{xml}");
+    }
+
+    #[test]
+    fn grouped_contact_resolves_and_preserves_unit_and_typed_parameters() {
+        let xml = r#"<mzML><fileDescription><contact><referenceableParamGroupRef ref="contact"/></contact></fileDescription>
+        <referenceableParamGroupList><referenceableParamGroup id="contact">
+        <cvParam cvRef="MS" accession="MS:1000586" name="contact name" value="42"/>
+        <userParam name="duration" value="4" type="xsd:int" unitAccession="UO:0000010"/>
+        </referenceableParamGroup></referenceableParamGroupList></mzML>"#;
+        let contact = read_from(xml.as_bytes()).unwrap().remove(0);
+        let stored = contact.index_json(0).unwrap();
+        assert_eq!(stored["contact_name"], "42");
+        assert!(stored.get("contact_affiliation").is_none());
+        assert_eq!(stored["parameters"][0]["value"], 4);
+        assert_eq!(stored["parameters"][0]["unit"], "UO:0000010");
+        let export = contact.xml(&[]);
+        assert!(export.contains(r#"accession="MS:1000586" name="contact name" value="42""#));
+        let reread = read_from(export.as_bytes()).unwrap().remove(0);
+        assert_eq!(reread.index_json(0).unwrap(), stored);
+        assert!(read_from(xml.replace(r#"ref="contact""#, r#"ref="absent""#).as_bytes()).is_err());
+    }
+
+    #[test]
+    fn legacy_dedicated_and_repeated_fields_restore_once_and_conflicts_are_reported() {
+        let mut item = json!({"contact_name":"Name","parameters":[{"accession":NAME,"name":"contact name","value":"Name"},
+            {"accession":"LAB:alpha","name":"laboratory role","unit":"LAB:hours","value":[1,2]}]});
+        let as_contact = |item: &Value| from_index(Some(&json!({"contacts":[item]}))).unwrap().remove(0);
+        let c = as_contact(&item);
+        assert_eq!(c.params.len(), 2);
+        let stored = c.index_json(0).unwrap();
+        assert_eq!(stored["parameters"][0]["accession"], "LAB:alpha");
+        let xml = c.xml(&[]);
+        assert_eq!(read_from(xml.as_bytes()).unwrap()[0].index_json(0).unwrap(), stored);
+        item["parameters"][0]["value"] = "Different".into();
+        assert!(as_contact(&item).index_json(0).unwrap_err().to_string().contains("conflicting"));
     }
 
     /// A header without a contact, and one whose text ends before the file description does.

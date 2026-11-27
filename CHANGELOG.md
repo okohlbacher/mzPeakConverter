@@ -4,11 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## [0.19.0-rc.6] — 2026-11-27
+## [0.19.0-rc.7] — 2026-11-27
 
 This release candidate targets [mzPeak 0.9 Draft 6](https://github.com/HUPO-PSI/mzPeak-specification/tree/d62f97c11f49eb1841149f390c56d49324c3e5d4).
 The on-disk format version stays at `0.9.0`.
 
+- Contact names and affiliations use the dedicated Draft 6 fields. Archive export restores them, and historical rewrites reject conflicting duplicate values. Recoverable damaged chromatograms retain coisolated ion metadata from the readable records.
 - Whole mzML exports fetch metadata for up to 512 nearby spectrum IDs at once, preserving scan, precursor and selected-ion association. A read-ahead error falls back to per-spectrum reads.
 - Coisolated selected ions retain their individual measurements and their association with the relevant precursor. Explicitly measured zero peak intensities survive a spectrum mzML round trip.
 - Scan and selected-ion tables accept FAIMS voltage ramp endpoints and preserve unfamiliar scalar mobility accessions.
