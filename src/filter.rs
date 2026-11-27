@@ -1095,9 +1095,9 @@ where
             } else {
                 out
             };
-            let out = if let Some(columns) = &repair.square_root_scale {
-                if let Some(updated) = columns.repair(&out)? {
-                    repair.scale_applied.set(true);
+            let out = if let Some(columns) = &repair.open_grid {
+                if let Some((updated, recovered_scale)) = columns.repair(&out)? {
+                    repair.scale_applied.set(repair.scale_applied.get() || recovered_scale);
                     updated
                 } else {
                     out
@@ -1608,7 +1608,7 @@ struct FooterRepair {
     array_index: Option<KeyValue>,
     migrate_grid: bool,
     repair_faims: bool,
-    square_root_scale: Option<SquareRootChunk>,
+    open_grid: Option<OpenGridChunk>,
     scale_applied: Cell<bool>,
     source_cv_usage: mzpeak_prototyping::cv_scope::CvUsage,
 }
@@ -1632,9 +1632,9 @@ impl FooterRepair {
             if let Some((_, key)) = signal_index_key(&entry.entity_type) {
                 if let Some(index) = axis_index(builder.metadata(), key)? {
                     if index["prefix"] == "chunk" {
-                        let (alias, scale) = check_chunk_coordinates(builder, &index, allow_legacy_scale)?;
+                        let (alias, open_grid) = check_chunk_coordinates(builder, &index, allow_legacy_scale)?;
                         repair.migrate_grid |= alias;
-                        repair.square_root_scale = scale;
+                        repair.open_grid = open_grid;
                     }
                 }
             }
@@ -1717,7 +1717,7 @@ impl FooterRepair {
     }
 
     fn needed(&self) -> bool {
-        self.missing_indexes || self.array_index.is_some() || self.migrate_grid || self.repair_faims || self.square_root_scale.is_some()
+        self.missing_indexes || self.array_index.is_some() || self.migrate_grid || self.repair_faims || self.open_grid.is_some()
     }
 
     fn copy_or_repair(&self, bytes: &[u8]) -> Result<Vec<u8>> {
@@ -1737,14 +1737,20 @@ fn historical_scale_writer(index: &serde_json::Value) -> bool {
     )
 }
 
-struct SquareRootChunk {
+struct OpenGridChunk {
     grid: String,
     start: String,
     end: String,
     codec: String,
 }
 
-impl SquareRootChunk {
+struct GridEndpoints {
+    start: f64,
+    end: f64,
+    scale: Option<f64>,
+}
+
+impl OpenGridChunk {
     fn find(index: &serde_json::Value, grids: &[String], start: &str, end: &str, codec: &str) -> Result<Option<Self>> {
         let entries = index["entries"].as_array().into_iter().flatten();
         // Only the m/z coordinate of the chunk itself has delta-coded indices and these bounds.
@@ -1761,9 +1767,10 @@ impl SquareRootChunk {
         Ok(Some(Self { grid: grid.into(), start: start.into(), end: end.into(), codec: codec.into() }))
     }
 
-    fn scales(&self, chunk: &StructArray, allow: bool) -> Result<Vec<Option<f64>>> {
-        use arrow::array::{AsArray, UInt32Array};
-        use mzpeak_prototyping::grid::{GridModelLike, SquareRootLinearGrid, grid_bound_agrees, legacy_square_root_scale};
+    fn endpoints(&self, chunk: &StructArray, allow: bool) -> Result<Vec<Option<GridEndpoints>>> {
+        use arrow::array::AsArray;
+        use arrow::datatypes::UInt32Type;
+        use mzpeak_prototyping::grid::{GridEncoding, GridModelLike, LinearGrid, SquareRootLinearGrid, grid_bound_agrees, legacy_square_root_scale};
 
         let grid = chunk.column_by_name(&self.grid).and_then(|x| x.as_struct_opt())
             .ok_or_else(|| anyhow!("missing declared primary grid {}", self.grid))?;
@@ -1777,47 +1784,70 @@ impl SquareRootChunk {
         let codec = curies(codec)?;
         let row_values = |col: &ArrayRef, row| col.as_list_opt::<i32>().filter(|a| a.is_valid(row)).map(|a| a.value(row))
             .or_else(|| col.as_list_opt::<i64>().filter(|a| a.is_valid(row)).map(|a| a.value(row)));
+        let bound_width = |name| {
+            let ty = chunk.column_by_name(name).expect("validated grid bound").data_type();
+            match ty {
+                DataType::Dictionary(_, value) => value.as_ref() == &DataType::Float32,
+                _ => ty == &DataType::Float32,
+            }
+        };
+        let as_width = |v: f64, f32_width| if f32_width { (v as f32) as f64 } else { v };
+        let (start_f32, end_f32) = (bound_width(&self.start), bound_width(&self.end));
         (0..chunk.len()).map(|row| {
-            if grid.is_null(row) || kind.value(row) != Some(SquareRootLinearGrid::ACCESSION)
+            let Some(model_type) = kind.value(row) else { return Ok(None) };
+            if grid.is_null(row) || !matches!(model_type, LinearGrid::ACCESSION | SquareRootLinearGrid::ACCESSION)
                 || codec.value(row) != Some(mzdata::curie!(MS:1003826)) {
                 return Ok(None);
             }
-            let params = row_values(params, row).ok_or_else(|| anyhow!("missing square-root grid parameters"))?;
+            let params = row_values(params, row).ok_or_else(|| anyhow!("missing open grid parameters"))?;
             let params = params.as_any().downcast_ref::<Float64Array>().filter(|a| a.null_count() == 0)
-                .ok_or_else(|| anyhow!("invalid square-root grid coefficient type"))?;
+                .ok_or_else(|| anyhow!("invalid open grid coefficient type"))?;
             let params = params.values().as_ref();
-            let [intercept, slope, ..] = params else { bail!("missing square-root grid coefficients") };
-            let scale = match params {
-                [_, _] => 1.0,
-                [_, _, s] if s.is_finite() && *s > 0.0 => *s,
-                _ => bail!("invalid square-root grid coefficient count or scale"),
-            };
+            if !matches!(params, [a, b] if a.is_finite() && b.is_finite())
+                && !matches!(params, [a, b, scale] if a.is_finite() && b.is_finite() && scale.is_finite() && *scale > 0.0)
+            {
+                bail!("invalid open grid coefficients");
+            }
+            let mut model = GridEncoding::from_parameters(model_type, params)
+                .ok_or_else(|| anyhow!("invalid open grid model"))?;
             let indices = row_values(indices, row).ok_or_else(|| anyhow!("missing square-root grid indices"))?;
-            let indices = indices.as_any().downcast_ref::<UInt32Array>().filter(|a| a.null_count() == 0 && !a.is_empty())
-                .ok_or_else(|| anyhow!("invalid square-root grid indices"))?;
+            if !matches!(indices.data_type(), DataType::UInt8 | DataType::UInt16 | DataType::UInt32)
+                || indices.is_empty() || indices.null_count() != 0
+            {
+                bail!("invalid open grid indices");
+            }
+            let indices = arrow::compute::cast(&indices, &DataType::UInt32)?;
+            let indices = indices.as_primitive::<UInt32Type>();
             let first = indices.value(0);
             let last = indices.values().iter().try_fold(0u32, |sum, x| sum.checked_add(*x))
-                .ok_or_else(|| anyhow!("square-root grid delta indices overflow"))?;
+                .ok_or_else(|| anyhow!("open grid delta indices overflow"))?;
             let (start, end) = match (start.is_valid(row), end.is_valid(row)) {
                 (true, true) => (start.value(row), end.value(row)),
-                _ => bail!("missing square-root grid bounds"),
+                _ => bail!("missing open grid bounds"),
             };
-            let model = SquareRootLinearGrid::new(*intercept, *slope, scale);
-            if grid_bound_agrees(model.from_index(first), start)
-                && grid_bound_agrees(model.from_index(last), end)
+            let mut scale = None;
+            if !grid_bound_agrees(model.from_index(first), start)
+                || !grid_bound_agrees(model.from_index(last), end)
             {
-                return Ok(None);
+                scale = (allow && model_type == SquareRootLinearGrid::ACCESSION)
+                    .then(|| legacy_square_root_scale(params, first, last, start, end))
+                    .flatten();
+                let Some(recovered) = scale else {
+                    bail!("{} m/z grid disagrees with chunk bounds; reconvert the source",
+                        if model_type == SquareRootLinearGrid::ACCESSION { "square-root" } else { "linear" });
+                };
+                model = SquareRootLinearGrid::new(params[0], params[1], recovered).into();
             }
-            if allow {
-                if let Some(scale) = legacy_square_root_scale(params, first, last, start, end) {
-                    return Ok(Some(scale));
-                }
+            let decoded_start = as_width(model.from_index(first), start_f32);
+            let decoded_end = as_width(model.from_index(last), end_f32);
+            if scale.is_some() || decoded_start != start || decoded_end != end {
+                return Ok(Some(GridEndpoints { start: decoded_start, end: decoded_end, scale }));
             }
-            bail!("square-root m/z grid disagrees with chunk bounds; reconvert the source")
+            Ok(None)
         }).collect()
     }
 
-    fn repair(&self, batch: &RecordBatch) -> Result<Option<RecordBatch>> {
+    fn repair(&self, batch: &RecordBatch) -> Result<Option<(RecordBatch, bool)>> {
         use arrow::array::{AsArray, Float64Builder, GenericListArray, GenericListBuilder, OffsetSizeTrait};
 
         fn add_scales<O: OffsetSizeTrait>(
@@ -1843,35 +1873,47 @@ impl SquareRootChunk {
 
         let root = batch.schema().index_of("chunk")?;
         let chunk = batch.column(root).as_struct();
-        let scales = self.scales(chunk, true)?;
-        if scales.iter().all(Option::is_none) {
+        let endpoints = self.endpoints(chunk, true)?;
+        if endpoints.iter().all(Option::is_none) {
             return Ok(None);
         }
-        let grid_index = chunk.fields().iter().position(|f| f.name() == &self.grid).unwrap();
-        let grid = chunk.column(grid_index).as_struct();
-        let param_index = grid.fields().iter().position(|f| f.name() == "parameters").unwrap();
-        let param_list = grid.column(param_index);
-        let updated_params = match param_list.data_type() {
-            DataType::List(field) => add_scales(param_list.as_list::<i32>(), field.clone(), &scales),
-            DataType::LargeList(field) => add_scales(param_list.as_list::<i64>(), field.clone(), &scales),
-            _ => bail!("unsupported square-root grid coefficient list type"),
-        };
-        let mut inner = grid.columns().to_vec();
-        inner[param_index] = updated_params;
         let mut children = chunk.columns().to_vec();
-        children[grid_index] = Arc::new(StructArray::try_new(grid.fields().clone(), inner, grid.nulls().cloned())?);
+        for (name, endpoint) in [(&self.start, true), (&self.end, false)] {
+            let col = chunk.fields().iter().position(|f| f.name() == name).unwrap();
+            let bounds = float_child(chunk, name).ok_or_else(|| anyhow!("unsupported open grid bound type"))?;
+            let updated = Float64Array::from_iter(bounds.iter().zip(&endpoints).map(|(old, exact)| {
+                exact.as_ref().map(|new| if endpoint { new.start } else { new.end }).or(old)
+            }));
+            children[col] = arrow::compute::cast(&updated, children[col].data_type())?;
+        }
+        let scales: Vec<_> = endpoints.iter().map(|row| row.as_ref().and_then(|row| row.scale)).collect();
+        let recovered_scale = scales.iter().any(Option::is_some);
+        if recovered_scale {
+            let grid_index = chunk.fields().iter().position(|f| f.name() == &self.grid).unwrap();
+            let grid = chunk.column(grid_index).as_struct();
+            let param_index = grid.fields().iter().position(|f| f.name() == "parameters").unwrap();
+            let param_list = grid.column(param_index);
+            let updated_params = match param_list.data_type() {
+                DataType::List(field) => add_scales(param_list.as_list::<i32>(), field.clone(), &scales),
+                DataType::LargeList(field) => add_scales(param_list.as_list::<i64>(), field.clone(), &scales),
+                _ => bail!("unsupported square-root grid coefficient list type"),
+            };
+            let mut inner = grid.columns().to_vec();
+            inner[param_index] = updated_params;
+            children[grid_index] = Arc::new(StructArray::try_new(grid.fields().clone(), inner, grid.nulls().cloned())?);
+        }
         let mut columns = batch.columns().to_vec();
         columns[root] = Arc::new(StructArray::try_new(chunk.fields().clone(), children, chunk.nulls().cloned())?);
-        Ok(Some(RecordBatch::try_new(batch.schema(), columns)?))
+        Ok(Some((RecordBatch::try_new(batch.schema(), columns)?, recovered_scale)))
     }
 }
 
-/// Read only the scalar chunk bounds and codec, plus the grid discriminator of any grid struct.
+/// Validate bounds in output order. Grid endpoints are redundant; basic and delta starts are anchors.
 fn check_chunk_coordinates<T: ChunkReader + 'static>(
     builder: ParquetRecordBatchReaderBuilder<T>,
     index: &serde_json::Value,
     allow_legacy_scale: bool,
-) -> Result<(bool, Option<SquareRootChunk>)> {
+) -> Result<(bool, Option<OpenGridChunk>)> {
     let child = |role: &str| -> Result<&str> {
         let mut names = index["entries"].as_array().into_iter().flatten()
             .filter(|entry| entry["buffer_format"] == role)
@@ -1892,17 +1934,17 @@ fn check_chunk_coordinates<T: ChunkReader + 'static>(
     let entity_index = fields.first().ok_or_else(|| anyhow!("no entity index in chunk schema"))?.name().clone();
     let grids: Vec<String> = fields.iter().filter(|field| matches!(field.data_type(), DataType::Struct(nested)
         if nested.iter().any(|child| child.name() == "grid_type"))).map(|f| f.name().clone()).collect();
-    let square_root = SquareRootChunk::find(index, &grids, start, end, codec)?;
+    let open_grid = OpenGridChunk::find(index, &grids, start, end, codec)?;
     let mut paths = vec![format!("chunk.{entity_index}"), format!("chunk.{start}"), format!("chunk.{end}"), format!("chunk.{codec}")];
     paths.extend(grids.iter().flat_map(|grid| [format!("chunk.{grid}.grid_type"), format!("chunk.{grid}.parameters")]));
-    if let Some(square_root) = &square_root {
-        paths.push(format!("chunk.{}.indices", square_root.grid));
+    if let Some(open_grid) = &open_grid {
+        paths.push(format!("chunk.{}.indices", open_grid.grid));
     }
     let projection = ProjectionMask::columns(builder.parquet_schema(), paths.iter().map(String::as_str));
 
     let mut previous: Option<(u64, f64)> = None;
     let mut migrate_grid = false;
-    let mut needs_scale = false;
+    let mut normalize = false;
     for batch in builder.with_projection(projection).build()? {
         let batch = batch?;
         let chunk = struct_col(&batch, "chunk").ok_or_else(|| anyhow!("missing chunk columns"))?;
@@ -1914,9 +1956,14 @@ fn check_chunk_coordinates<T: ChunkReader + 'static>(
         if encoding.null_count() > 0 {
             bail!("null chunk codec; reconvert the source to regenerate the chunk rows");
         }
-        for (index, (lo, hi)) in keys.iter().zip(first.iter().zip(last.iter())) {
+        let endpoints = open_grid.as_ref().map(|grid| grid.endpoints(chunk, allow_legacy_scale)).transpose()?;
+        for (row, (index, (lo, hi))) in keys.iter().zip(first.iter().zip(last.iter())).enumerate() {
             let (Some(index), Some(lo), Some(hi)) = (index, lo, hi) else {
                 bail!("null chunk index or bounds; reconvert the source to regenerate the chunk rows");
+            };
+            let (lo, hi) = match endpoints.as_ref().and_then(|rows| rows[row].as_ref()) {
+                Some(bound) => { normalize = true; (bound.start, bound.end) }
+                None => (lo, hi),
             };
             if !lo.is_finite() || !hi.is_finite() || lo > hi || previous.is_some_and(|(old, max)| {
                 old > index || (old == index && max > lo)
@@ -1924,9 +1971,6 @@ fn check_chunk_coordinates<T: ChunkReader + 'static>(
                 bail!("invalid or overlapping chunk bounds; reconvert the source to regenerate the chunk rows");
             }
             previous = Some((index, hi));
-        }
-        if let Some(square_root) = &square_root {
-            needs_scale |= square_root.scales(chunk, allow_legacy_scale)?.iter().any(Option::is_some);
         }
         for name in &grids {
             let Some(grid) = chunk.column_by_name(name).and_then(|array| array.as_any().downcast_ref::<StructArray>()) else { continue };
@@ -1966,7 +2010,7 @@ fn check_chunk_coordinates<T: ChunkReader + 'static>(
             }
         }
     }
-    Ok((migrate_grid, square_root.filter(|_| needs_scale)))
+    Ok((migrate_grid, open_grid.filter(|_| normalize)))
 }
 
 /// Find an array by CV accession and buffer role in the Parquet footer, independent of its name.
@@ -3186,17 +3230,31 @@ mod tests {
         assert!(inspect(&source, false).is_err());
         let inconsistent = facet(500.0, correctly_scaled_end + 1.0, &legacy, false);
         assert!(inspect(&inconsistent, true).is_err());
-        // A complete model can use stored bounds rounded to Float32 or
-        // shifted by a normal fitting residual. Neither warrants changing it.
+        // Bounds in a complete grid are redundant. Older writers stored the acquisition
+        // endpoints before fitting, so the rewrite can reconcile them without touching the grid.
         for (f32_bounds, residual) in [(true, 0.0), (true, 1e-6), (false, 1e-6)] {
             let nominal = facet(500.0 * (1.0 + residual), correctly_scaled_end * (1.0 - residual), &explicit, f32_bounds);
             let state = inspect(&nominal, false).unwrap();
-            assert!(state.square_root_scale.is_none());
+            assert_eq!(state.open_grid.is_some(), residual != 0.0);
             let rewritten = state.copy_or_repair(&nominal).unwrap();
             let read = |data: &[u8]| ParquetRecordBatchReaderBuilder::try_new(bytes_of(data))
                 .unwrap().build().unwrap().next().unwrap().unwrap();
-            assert_eq!(read(&nominal).columns(), read(&rewritten).columns());
+            assert_eq!(read(&facet(500.0, correctly_scaled_end, &explicit, f32_bounds)).columns(),
+                read(&rewritten).columns());
+            assert!(!state.scale_applied.get());
         }
+        let actual = [8.433892163656457_f64, 9.162734090609366e-5];
+        let actual_end = (actual[0] + 4.0 * actual[1]).powi(2);
+        let coarse_fit = facet(71.127839441, actual_end, &actual, false);
+        let state = inspect(&coarse_fit, false).unwrap();
+        assert!(state.open_grid.is_some());
+        let normalized = state.copy_or_repair(&coarse_fit).unwrap();
+        let read = |data: &[u8]| ParquetRecordBatchReaderBuilder::try_new(bytes_of(data))
+            .unwrap().build().unwrap().next().unwrap().unwrap();
+        assert_eq!(read(&normalized).columns(),
+            read(&facet(actual[0].powi(2), actual_end, &actual, false)).columns());
+        assert!(inspect(&normalized, false).unwrap().open_grid.is_none());
+
         let loose_legacy_bounds = facet(500.0 * (1.0 + 1e-6), correctly_scaled_end, &legacy, false);
         assert!(inspect(&loose_legacy_bounds, true).is_err());
         let gross_disagreement = facet(500.0, correctly_scaled_end * 2.0, &explicit, false);
@@ -3218,9 +3276,9 @@ mod tests {
         std::fs::remove_dir_all(&tmp).unwrap();
 
         let repair = inspect(&source, true).unwrap();
-        assert!(repair.square_root_scale.is_some());
+        assert!(repair.open_grid.is_some());
         let rewritten = repair.copy_or_repair(&source).unwrap();
-        assert!(inspect(&rewritten, false).unwrap().square_root_scale.is_none());
+        assert!(inspect(&rewritten, false).unwrap().open_grid.is_none());
         let read = |data: &[u8]| ParquetRecordBatchReaderBuilder::try_new(bytes_of(data))
             .unwrap().build().unwrap().next().unwrap().unwrap();
         let before = read(&source);
