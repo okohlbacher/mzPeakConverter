@@ -18,8 +18,6 @@ A unified converter from mass-spectrometry formats to the **mzPeak** format
 reference `mzpeak_prototyping` writer (vendored under `vendor/`).
 
 
-The 0.19.0 release candidate targets mzPeak 0.9 Draft 6. The review records the fixes, corpus results, interoperability findings and limits of the compliance claim. [Release review](docs/DRAFT6-RESULTS.md) · [Conformance plan](docs/DRAFT6-CONFORMANCE.md)
-
 ## The mzPeak format
 
 - 🌐 Website: **[mzpeak.org](https://mzpeak.org)** — overview, rationale, and the draft specification.
