@@ -1331,9 +1331,7 @@ impl StructVisitor<(u64, u64, &mzdata::spectrum::ScanEvent)> for ScanBuilder {
         }
         self.parameters
             .append_iter(item.params().iter().filter(|p| {
-                if crate::param::restore_precursor_window_param(p).is_some() {
-                    false
-                } else if let Some(c) = p.curie() {
+                if let Some(c) = p.curie() {
                     !self.curies_to_mask.contains(&c)
                 } else {
                     true
@@ -1692,7 +1690,9 @@ impl StructVisitor<mzdata::spectrum::Activation> for ActivationBuilder {
 
         self.parameters
             .append_iter(item.params().iter().chain(self.buffer.iter()).filter(|p| {
-                if let Some(c) = p.curie() {
+                if crate::param::restore_precursor_window_param(p).is_some() {
+                    false
+                } else if let Some(c) = p.curie() {
                     !self.curies_to_mask.contains(&c)
                 } else {
                     true
@@ -2282,6 +2282,8 @@ impl VisitorBase for SpectrumVisitor {
     }
 }
 
+const SPACING_MODEL_COLUMN: &str = "polynomial_delta_coordinate_interpolation";
+
 #[derive(Default, Debug)]
 pub struct SpectrumDetailsBuilder {
     index: UInt64Builder,
@@ -2351,7 +2353,7 @@ impl VisitorBase for SpectrumDetailsBuilder {
             ),
             field!("number_of_auxiliary_arrays", DataType::UInt32),
             field!(
-                "mz_delta_model",
+                SPACING_MODEL_COLUMN,
                 DataType::LargeList(field!("item", DataType::Float64))
             ),
         ];
@@ -2440,6 +2442,7 @@ impl VisitorBase for SpectrumDetailsBuilder {
                 curie!(MS:1000285),
                 Unit::DetectorCounts
             ),
+            metacol!("polynomial delta coordinate interpolation", [SPACING_MODEL_COLUMN], curie!(MS:1003821)),
         ]);
         for e in self.extra.iter() {
             cols.extend(e.map_metadata_columns());

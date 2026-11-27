@@ -846,7 +846,7 @@ impl<'a> ChunkDecoder<'a> {
         return rows;
     }
 
-    fn decode_batch(&mut self, batch: RecordBatch) {
+    fn decode_batch(&mut self, batch: RecordBatch) -> io::Result<()> {
         let root = batch.column(0).as_struct();
         let mut chunk_encodings: Vec<_> = Vec::new();
         let mut chunk_starts = Vec::new();
@@ -949,13 +949,14 @@ impl<'a> ChunkDecoder<'a> {
                                     );
                             },
                             GRID_ENCODING => {
-                                (ChunkingStrategy::Grid { chunk_size: 50.0, grid: None }).decode_arrow(
-                                    &chunk_vals,
-                                    start as f64,
-                                    end  as f64,
+                                let grid = chunk_vals.as_struct_opt().ok_or_else(|| {
+                                    io::Error::new(io::ErrorKind::InvalidData, "invalid main-axis grid struct")
+                                })?;
+                                BufferTransformDecoder::decode_main_grid(
+                                    grid, start as f64, end as f64,
+                                    self.array_indices().legacy_square_root,
                                     self.main_axis.as_mut().unwrap(),
-                                    self.delta_model
-                                );
+                                )?;
                             }
                             _ => {
                                 unimplemented!("{encoding}")
@@ -965,6 +966,9 @@ impl<'a> ChunkDecoder<'a> {
                 }
             }
 
+            if !did_decode && encoding == GRID_ENCODING {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "missing main-axis grid payload"));
+            }
             if !did_decode {
                 // An EMPTY chunk-values list means a SINGLE-POINT chunk: the start point is excluded
                 // from the values array, so a 1-point chunk stores nothing. The empty placeholder
@@ -1006,6 +1010,7 @@ impl<'a> ChunkDecoder<'a> {
                 }
             }
         }
+        Ok(())
     }
 
     fn array_indices(&self) -> &'a ArrayIndex {
@@ -1203,18 +1208,15 @@ impl<'a> ChunkScanDecoder<'a> {
                                     .extend(std::iter::repeat_n(entity_index, n_points_added));
                             }
                             GRID_ENCODING => {
-                                let delta_model = delta_model_cache.get(entity_index, || {
-                                    self.metadata.model_deltas_for(entity_index as usize)
-                                });
-                                let n_points_added = (ChunkingStrategy::Grid { chunk_size: 50.0, grid: None }).decode_arrow(
-                                    &chunk_vals,
-                                    start as f64,
-                                    end  as f64,
+                                let grid = chunk_vals.as_struct_opt().ok_or_else(|| {
+                                    ArrowError::InvalidArgumentError("invalid main-axis grid struct".into())
+                                })?;
+                                let n_points_added = BufferTransformDecoder::decode_main_grid(
+                                    grid, start as f64, end as f64,
+                                    self.array_indices().legacy_square_root,
                                     self.main_axis.as_mut().unwrap(),
-                                    delta_model.as_ref()
-                                );
-                                entity_idx_acc
-                                    .extend(std::iter::repeat_n(entity_index, n_points_added));
+                                ).map_err(|e| ArrowError::InvalidArgumentError(format!("spectrum/entity {entity_index}: {e}")))?;
+                                entity_idx_acc.extend(std::iter::repeat_n(entity_index, n_points_added));
                             }
                             _ => {
                                 unimplemented!("{encoding}")
@@ -1222,6 +1224,9 @@ impl<'a> ChunkScanDecoder<'a> {
                         }
                     }
                 }
+            }
+            if !did_decode && encoding == GRID_ENCODING {
+                return Err(ArrowError::InvalidArgumentError(format!("spectrum/entity {entity_index}: missing main-axis grid payload")));
             }
             if !did_decode {
                 // An EMPTY chunk-values list means a SINGLE-POINT chunk: the start point is excluded
@@ -1494,7 +1499,12 @@ impl<T: ChunkReader + 'static> ChunkDataReader<T> {
     ) -> io::Result<impl Iterator<Item = Result<RecordBatch, ArrowError>>> {
         let buffer_context = self.buffer_context();
         let (rows, row_group_indices, predicate) =
-            self.prepare_scan(index_range, query_range, array_indices, query_indices);
+            self.prepare_scan(
+                index_range,
+                query_range.filter(|_| !array_indices.legacy_square_root),
+                array_indices,
+                query_indices,
+            );
 
         let reader = self
             .builder
@@ -1521,7 +1531,7 @@ impl<T: ChunkReader + 'static> ChunkDataReader<T> {
     ) -> io::Result<BinaryArrayMap> {
         let mut decoder = ChunkDecoder::new(array_indices, delta_model);
         for batch in reader {
-            decoder.decode_batch(batch);
+            decoder.decode_batch(batch)?;
         }
         let bin_map = decoder.compile_buffers()?;
         Ok(bin_map)
@@ -1547,7 +1557,11 @@ impl<T: ChunkReader + 'static> ChunkDataReader<T> {
                 .with_projection(proj)
                 .build()?;
 
-            Self::decode_chunks(reader.flatten(), array_indices, delta_model)
+            let mut decoder = ChunkDecoder::new(array_indices, delta_model);
+            for batch in reader {
+                decoder.decode_batch(batch.map_err(io::Error::other)?)?;
+            }
+            Ok(decoder.compile_buffers()?)
         } else {
             let mut bin_map = BinaryArrayMap::new();
             for k in array_indices.iter().filter(|k| chunk_signal(k.buffer_format)) {
@@ -1592,7 +1606,12 @@ mod async_impl {
         ) -> io::Result<BoxStream<'a, Result<RecordBatch, ArrowError>>> {
             let buffer_context = self.buffer_context();
             let (rows, row_group_indices, predicate) =
-                self.prepare_scan(index_range, query_range, array_indices, query_indices);
+                self.prepare_scan(
+                index_range,
+                query_range.filter(|_| !array_indices.legacy_square_root),
+                array_indices,
+                query_indices,
+            );
 
             let reader = self
                 .builder
@@ -1635,7 +1654,7 @@ mod async_impl {
                 let mut decoder = ChunkDecoder::new(array_indices, delta_model);
 
                 while let Some(bat) = reader.next().await.transpose()? {
-                    decoder.decode_batch(bat);
+                    decoder.decode_batch(bat)?;
                 }
 
                 Ok(decoder.compile_buffers()?)

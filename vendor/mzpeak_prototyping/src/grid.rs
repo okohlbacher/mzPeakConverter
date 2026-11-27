@@ -228,6 +228,63 @@ pub struct SquareRootLinearGrid {
     pub scale: f64,
 }
 
+/// Identify an archive written by a converter version that could omit the fitted
+/// square-root scale. A historical converter listed only as an unrelated tool
+/// is insufficient evidence for modifying a scientific coordinate.
+pub fn legacy_square_root_producer(
+    run: Option<&serde_json::Value>,
+    processing: Option<&serde_json::Value>,
+    software: Option<&serde_json::Value>,
+) -> bool {
+    let Some(default) = run.and_then(|r| r["default_data_processing_id"].as_str()) else {
+        return false;
+    };
+    let mut conversions = processing.and_then(|v| v.as_array()).into_iter().flatten()
+        .filter(|pipeline| pipeline["id"] == default)
+        .flat_map(|pipeline| pipeline["methods"].as_array().into_iter().flatten())
+        .filter(|method| method["parameters"].as_array().into_iter().flatten()
+            .any(|param| param["accession"] == "MS:1000530"));
+    let Some(method) = conversions.next() else { return false };
+    if conversions.next().is_some() { return false; }
+    let Some(reference) = method["software_reference"].as_str() else { return false };
+    if reference != "mzpeak-convert" && !reference.strip_prefix("mzpeak-convert_")
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())) {
+        return false;
+    }
+    let mut tools = software.and_then(|v| v.as_array()).into_iter().flatten()
+        .filter(|tool| tool["id"] == reference);
+    let Some(tool) = tools.next() else { return false };
+    if tools.next().is_some() || !tool["parameters"].as_array().into_iter().flatten()
+        .any(|p| p["accession"] == "MS:1000799" && p["value"] == "mzpeak-convert") {
+        return false;
+    }
+    let Some(version) = tool["version"].as_str() else { return false };
+    let mut parts = version.split(['-', '+']).next().unwrap_or("").split('.');
+    parts.next() == Some("0")
+        && parts.next().and_then(|x| x.parse::<u32>().ok()).is_some_and(|x| x <= 18)
+        && parts.next().and_then(|x| x.parse::<u32>().ok()).is_some()
+        && parts.next().is_none()
+}
+
+/// Return the historical writer's literal scale only if both independent stored
+/// bounds verify it. Never fit a free parameter to the endpoints.
+pub fn legacy_square_root_scale(parameters: &[f64], first: u32, last: u32, start: f64, end: f64) -> Option<f64> {
+    const HISTORICAL_SCALE: f64 = 0.0005;
+    let &[intercept, slope] = parameters else { return None };
+    if first >= last || !intercept.is_finite() || !slope.is_finite() || slope <= 0.0
+        || !start.is_finite() || !end.is_finite() || start <= 0.0 || start >= end {
+        return None;
+    }
+    let low = f64::from(first) * slope + intercept;
+    let high = f64::from(last) * slope + intercept;
+    if low <= 0.0 || high <= low { return None; }
+    let (low, high) = (low * low, high * high);
+    let close = |value: f64, bound: f64| (value - bound).abs() <= 1e-9 * bound;
+    (!close(low, start) && !close(high, end)
+        && close(low / HISTORICAL_SCALE, start) && close(high / HISTORICAL_SCALE, end))
+        .then_some(HISTORICAL_SCALE)
+}
+
 impl Eq for SquareRootLinearGrid {}
 
 impl Ord for SquareRootLinearGrid {
@@ -363,7 +420,15 @@ impl GridModelLike for SquareRootLinearGrid {
     }
 
     fn parameters(&self) -> Vec<f64> {
-        vec![self.intercept, self.slope]
+        // DELIBERATE DEVIATION: upstream wrote `[b, a]` and dropped the scale, but `from_index`
+        // divides by it and the writer fits with scale 5e-4, so a reader (c defaults to 1, PSI-MS
+        // `[b, a, c]`) put m/z 849.52 at 0.42. `c` is written whenever it is not 1, so exact
+        // `[c0, c1, 1]` rows stay byte-identical.
+        if self.scale == 1.0 {
+            vec![self.intercept, self.slope]
+        } else {
+            vec![self.intercept, self.slope, self.scale]
+        }
     }
 
     fn from_param(parameters: &Param) -> Option<Self>

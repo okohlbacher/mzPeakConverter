@@ -25,10 +25,6 @@ use sha1::{Digest, Sha1};
 const ELEMENTS: [&[u8]; 2] = [b"<spectrum ", b"<chromatogram "];
 const INDEX_LIST: &[u8] = b"<indexList ";
 const CHECKSUM: &str = "<fileChecksum>";
-/// An offset is moved to an element start at most this far behind it: mzdata's are 9 bytes short
-/// (a line break and 8 spaces), and one that is further from any element is left as it is.
-const REACH: u64 = 64;
-
 /// A byte sink for `MzMLWriter` that makes the index's offsets and the file checksum true (see the
 /// module docs).
 pub struct IndexFixes<W: Write> {
@@ -37,7 +33,7 @@ pub struct IndexFixes<W: Write> {
     /// Bytes passed on, and hashed, so far.
     written: u64,
     /// Where each `<spectrum ` and `<chromatogram ` starts, ascending.
-    elements: Vec<u64>,
+    elements: [Vec<u64>; 2],
     /// Where `<indexList ` starts, once seen: from there on everything is held.
     index_list: Option<u64>,
     /// Bytes not passed on yet: a tail that may still become a start tag, or the index.
@@ -46,7 +42,7 @@ pub struct IndexFixes<W: Write> {
 
 impl<W: Write> IndexFixes<W> {
     pub fn new(inner: W) -> Self {
-        Self { inner, sha: Sha1::new(), written: 0, elements: Vec::new(), index_list: None, held: Vec::new() }
+        Self { inner, sha: Sha1::new(), written: 0, elements: Default::default(), index_list: None, held: Vec::new() }
     }
 
     fn pass(&mut self, n: usize) -> io::Result<()> {
@@ -73,8 +69,8 @@ impl<W: Write> IndexFixes<W> {
                 self.index_list = Some(self.written + lt as u64);
                 break lt;
             }
-            if ELEMENTS.iter().any(|e| rest.starts_with(e)) {
-                self.elements.push(self.written + lt as u64);
+            if let Some(kind) = ELEMENTS.iter().position(|e| rest.starts_with(e)) {
+                self.elements[kind].push(self.written + lt as u64);
             } else if ELEMENTS.iter().chain([&INDEX_LIST]).any(|e| e.starts_with(rest)) {
                 break lt;
             }
@@ -85,7 +81,9 @@ impl<W: Write> IndexFixes<W> {
 
     /// The document is complete: write the index with true offsets and the checksum.
     fn finish(&mut self) -> io::Result<()> {
-        if let (Some(index_list), Ok(index)) = (self.index_list, std::str::from_utf8(&self.held)) {
+        if let (Some(index_list), Ok(index)) = (self.index_list, std::str::from_utf8(&self.held))
+            && index.trim_end().ends_with("</indexedmzML>")
+        {
             let fixed = fix_index(index, index_list, &self.elements, self.sha.clone());
             self.held = fixed.into_bytes();
         }
@@ -119,25 +117,32 @@ impl<W: Write> Drop for IndexFixes<W> {
     }
 }
 
-/// The text from `<indexList ` to the end of the document with each `<offset>` moved to the
-/// element start that follows it within [`REACH`], `<indexListOffset>` set to `index_list`, no
+/// The text from `<indexList ` to the end of the document with offsets set from actual emission
+/// order in the matching index, `<indexListOffset>` set to `index_list`, no
 /// `<index>` without an offset ([`drop_empty_indexes`]), and the `<fileChecksum>` the SHA-1 of
 /// everything before the index (`sha` so far) and of this text up to and including the
 /// `<fileChecksum>` start tag.
-fn fix_index(index: &str, index_list: u64, elements: &[u64], mut sha: Sha1) -> String {
+fn fix_index(index: &str, index_list: u64, elements: &[Vec<u64>; 2], mut sha: Sha1) -> String {
     let mut out = String::with_capacity(index.len() + 64);
     let mut rest = index;
+    let mut current = None;
+    let mut positions = elements.each_ref().map(|offsets| offsets.iter().copied());
     while let Some(end) = rest.find("</") {
         let (before, tail) = rest.split_at(end);
+        if let Some((_, open)) = before.rsplit_once("<index name=\"") {
+            current = match open.split_once('"').map(|(name, _)| name) {
+                Some("spectrum") => Some(0usize),
+                Some("chromatogram") => Some(1usize),
+                _ => None,
+            };
+        }
         let digits = before.bytes().rev().take_while(u8::is_ascii_digit).count();
-        let number = before[before.len() - digits..].parse::<u64>().ok();
-        let moved = match number {
-            Some(n) if tail.starts_with("</offset>") => {
-                let next = elements[elements.partition_point(|&at| at < n)..].first().copied();
-                next.filter(|at| at - n <= REACH)
-            }
-            Some(_) if tail.starts_with("</indexListOffset>") => Some(index_list),
-            _ => None,
+        let moved = if tail.starts_with("</offset>") {
+            current.and_then(|kind| positions[kind].next())
+        } else if tail.starts_with("</indexListOffset>") {
+            Some(index_list)
+        } else {
+            None
         };
         match moved {
             Some(at) => {
@@ -325,23 +330,23 @@ mod tests {
     #[test]
     fn an_index_without_an_offset_is_left_out() {
         let index = "<indexList count=\"2\">\n    <index name=\"spectrum\">\n      <offset idRef=\"a\">100</offset>\n    </index>\n    <index name=\"chromatogram\">\n    </index>\n  </indexList>\n  <indexListOffset>7</indexListOffset>\n  <fileChecksum>0</fileChecksum>\n</indexedmzML>";
-        let fixed = fix_index(index, 900, &[109], Sha1::new());
+        let fixed = fix_index(index, 900, &[vec![109], vec![]], Sha1::new());
         assert_eq!(
             fixed.split_once("<indexListOffset>").unwrap().0,
             "<indexList count=\"1\">\n    <index name=\"spectrum\">\n      <offset idRef=\"a\">109</offset>\n    </index>\n  </indexList>\n  "
         );
         assert_eq!(checksum(&fixed).0, checksum(&fixed).1, "the checksum is of the text as it is written");
         let both = fixed.replace("count=\"1\"", "count=\"2\"").replace("</index>", "</index><index name=\"chromatogram\"><offset idRef=\"TIC\">300</offset></index>");
-        assert!(fix_index(&both, 900, &[109], Sha1::new()).contains("<indexList count=\"2\">"), "{both}");
+        assert!(fix_index(&both, 900, &[vec![109], vec![]], Sha1::new()).contains("<indexList count=\"2\">"), "{both}");
         let none = "<indexList count=\"2\"><index name=\"spectrum\"></index><index name=\"chromatogram\"> </index></indexList><fileChecksum>0</fileChecksum>";
-        assert_eq!(fix_index(none, 0, &[], Sha1::new()).split_once("<fileChecksum>").unwrap().0, none.split_once("<fileChecksum>").unwrap().0);
+        assert_eq!(fix_index(none, 0, &[vec![], vec![]], Sha1::new()).split_once("<fileChecksum>").unwrap().0, none.split_once("<fileChecksum>").unwrap().0);
     }
 
     #[test]
-    fn an_offset_far_from_any_element_is_left() {
+    fn a_large_product_splice_moves_later_offsets() {
         let index = "<indexList count=\"1\"><index name=\"spectrum\"><offset idRef=\"a\">100</offset><offset idRef=\"b\">500</offset><offset idRef=\"c\"></offset></index></indexList><indexListOffset>7</indexListOffset><fileChecksum>0</fileChecksum>";
-        let fixed = fix_index(index, 900, &[109, 700], Sha1::new());
-        assert!(fixed.contains("<offset idRef=\"a\">109</offset><offset idRef=\"b\">500</offset><offset idRef=\"c\"></offset>"), "{fixed}");
+        let fixed = fix_index(index, 900, &[vec![109, 700], vec![]], Sha1::new());
+        assert!(fixed.contains("<offset idRef=\"a\">109</offset><offset idRef=\"b\">700</offset><offset idRef=\"c\"></offset>"), "{fixed}");
         assert!(fixed.contains("<indexListOffset>900</indexListOffset>"), "{fixed}");
         assert_eq!(checksum(&fixed).0, checksum(&fixed).1);
     }

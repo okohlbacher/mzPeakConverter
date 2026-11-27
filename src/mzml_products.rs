@@ -105,6 +105,7 @@ impl Window {
 pub struct Captured {
     by_position: BTreeMap<usize, (String, Vec<Window>)>,
     precursor_windows: BTreeMap<usize, (String, Vec<(usize, mzdata::Param)>)>,
+    chromatogram_windows: BTreeMap<String, Vec<mzdata::Param>>,
 }
 
 impl Captured {
@@ -167,6 +168,28 @@ impl Captured {
         self.precursor_windows.len()
     }
 
+    pub fn attach_chromatogram_mobility(
+        &mut self,
+        chromatogram: &mut mzdata::spectrum::ChromatogramDescription,
+    ) {
+        if let Some(precursor) = chromatogram.precursor.first_mut()
+            && let Some(params) = self.chromatogram_windows.remove(&chromatogram.id)
+        {
+            for param in params {
+                if !precursor.activation.params.contains(&param) {
+                    precursor.activation.params.push(param);
+                }
+            }
+        }
+    }
+
+    pub fn finish_chromatogram_mobility(&self) -> Result<()> {
+        if let Some(id) = self.chromatogram_windows.keys().next() {
+            bail!("unmatched ion mobility isolation window in chromatogram {id:?}");
+        }
+        Ok(())
+    }
+
     /// The products of spectra never taken (spectra after a `MZPC_MAX_SPECTRA` cap, or one
     /// skipped): `(spectra, products)`.
     pub fn left(&self) -> (usize, usize) {
@@ -205,6 +228,7 @@ fn parse(input: impl io::BufRead) -> Result<Captured> {
     let mut group: Option<String> = None;
     let mut next_precursor = 0;
     let mut precursor = None;
+    let mut chromatogram = None;
     let mut precursor_window = false;
     loop {
         let event = reader.read_event_into(&mut buf).context("parsing the source's spectrum product lists")?;
@@ -219,6 +243,10 @@ fn parse(input: impl io::BufRead) -> Result<Captured> {
                         next_precursor = 0;
                     }
                     b"precursor" => precursor = None,
+                    b"chromatogram" => {
+                        chromatogram = None;
+                        next_precursor = 0;
+                    }
                     b"productList" if spectrum.is_some() => {
                         let (windows, _) = list.take().expect("a product list is open");
                         let (at, id) = spectrum.clone().expect("checked");
@@ -235,7 +263,7 @@ fn parse(input: impl io::BufRead) -> Result<Captured> {
                             open.in_window = false;
                         }
                     }
-                    b"spectrumList" => return Ok(out),
+                    b"run" => return Ok(out),
                     _ => {}
                 }
                 buf.clear();
@@ -267,13 +295,15 @@ fn parse(input: impl io::BufRead) -> Result<Captured> {
                     spectrum = None;
                 }
             }
-            b"precursor" if spectrum.is_some() => {
+            b"chromatogram" if !empty => chromatogram = value(&e, b"id"),
+            b"precursor" if spectrum.is_some() || chromatogram.is_some() => {
                 precursor = (!empty).then_some(next_precursor);
                 next_precursor += 1;
             }
             b"isolationWindow" if precursor.is_some() => precursor_window = !empty,
             b"cvParam" | b"userParam" | b"referenceableParamGroupRef" if precursor_window => {
-                let (at, id) = spectrum.as_ref().expect("precursor window belongs to a spectrum");
+                let id = spectrum.as_ref().map(|(_, id)| id)
+                    .or(chromatogram.as_ref()).expect("precursor window belongs to an entity");
                 let params = if name == b"referenceableParamGroupRef" {
                     value(&e, b"ref").and_then(|id| groups.get(&id).cloned()).unwrap_or_default()
                 } else {
@@ -281,8 +311,12 @@ fn parse(input: impl io::BufRead) -> Result<Captured> {
                 };
                 for p in params {
                     if let Some(param) = precursor_window_param(p, id)? {
-                        out.precursor_windows.entry(*at).or_insert_with(|| (id.clone(), Vec::new()))
-                            .1.push((precursor.expect("a precursor window is active"), param));
+                        if let Some((at, _)) = &spectrum {
+                            out.precursor_windows.entry(*at).or_insert_with(|| (id.clone(), Vec::new()))
+                                .1.push((precursor.expect("a precursor window is active"), param));
+                        } else {
+                            out.chromatogram_windows.entry(id.clone()).or_default().push(param);
+                        }
                     }
                 }
             }

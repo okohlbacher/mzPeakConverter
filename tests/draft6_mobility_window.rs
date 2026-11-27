@@ -188,7 +188,7 @@ fn standard_only_mobility_terms_survive_cli_archive_export_and_import() {
         ));
     }
     assert!(fixture.contains("<isolationWindow>"));
-    fs::write(&input, fixture.replacen("<isolationWindow>", &xml, 1)).unwrap();
+    fs::write(&input, fixture.replacen("<isolationWindow>", &xml, 2)).unwrap();
 
     let convert = |from: &std::path::Path, to: &std::path::Path, options: &[&str]| {
         let result = Command::new(env!("CARGO_BIN_EXE_mzpeak-convert"))
@@ -207,76 +207,77 @@ fn standard_only_mobility_terms_survive_cli_archive_export_and_import() {
     };
     let check = |path: &std::path::Path| {
         let mut reader = MzPeakReader::new(path).unwrap();
-        let batches = reader
-            .open_parquet("spectra_metadata_precursors.parquet")
-            .unwrap()
-            .build()
-            .unwrap();
-        let mut found = Vec::new();
-        for batch in batches {
-            let batch = batch.unwrap();
-            let windows = batch
-                .column_by_name("isolation_window")
-                .unwrap()
-                .as_struct();
-            for row in windows
-                .column_by_name("parameters")
-                .unwrap()
-                .as_list::<i64>()
-                .iter()
-                .flatten()
-            {
-                let params = row.as_struct();
-                let accessions = params
-                    .column_by_name("accession")
+        for facet in [
+            "spectra_metadata_precursors.parquet",
+            "chromatograms_metadata_precursors.parquet",
+        ] {
+            let batches = reader.open_parquet(facet).unwrap().build().unwrap();
+            let mut found = Vec::new();
+            for batch in batches {
+                let batch = batch.unwrap();
+                let windows = batch
+                    .column_by_name("isolation_window")
                     .unwrap()
-                    .as_string::<i32>();
-                let units = params.column_by_name("unit").unwrap().as_string::<i32>();
-                let values = params.column_by_name("value").unwrap().as_struct();
-                let values = values
-                    .column_by_name("float")
+                    .as_struct();
+                for row in windows
+                    .column_by_name("parameters")
                     .unwrap()
-                    .as_primitive::<Float64Type>();
-                for (i, accession) in accessions.iter().enumerate() {
-                    if let Some(accession) = accession.filter(|s| s.starts_with("MS:100401")) {
-                        found.push((
-                            accession.to_owned(),
-                            units.value(i).to_owned(),
-                            values.value(i),
-                        ));
+                    .as_list::<i64>()
+                    .iter()
+                    .flatten()
+                {
+                    let params = row.as_struct();
+                    let accessions = params
+                        .column_by_name("accession")
+                        .unwrap()
+                        .as_string::<i32>();
+                    let units = params.column_by_name("unit").unwrap().as_string::<i32>();
+                    let values = params.column_by_name("value").unwrap().as_struct();
+                    let values = values
+                        .column_by_name("float")
+                        .unwrap()
+                        .as_primitive::<Float64Type>();
+                    for (i, accession) in accessions.iter().enumerate() {
+                        if let Some(accession) = accession.filter(|s| s.starts_with("MS:100401")) {
+                            found.push((
+                                accession.to_owned(),
+                                units.value(i).to_owned(),
+                                values.value(i),
+                            ));
+                        }
                     }
                 }
-            }
-            let activation = batch.column_by_name("activation").unwrap().as_struct();
-            let params = activation
-                .column_by_name("parameters")
-                .unwrap()
-                .as_list::<i64>();
-            for row in params.iter().flatten() {
-                let names = row
-                    .as_struct()
-                    .column_by_name("name")
+                let activation = batch.column_by_name("activation").unwrap().as_struct();
+                let params = activation
+                    .column_by_name("parameters")
                     .unwrap()
-                    .as_string::<i64>();
-                assert!(
-                    !names
-                        .iter()
-                        .flatten()
-                        .any(|s| s.starts_with("mzPeak precursor isolation window "))
-                );
+                    .as_list::<i64>();
+                for row in params.iter().flatten() {
+                    let names = row
+                        .as_struct()
+                        .column_by_name("name")
+                        .unwrap()
+                        .as_string::<i64>();
+                    assert!(
+                        !names
+                            .iter()
+                            .flatten()
+                            .any(|s| s.starts_with("mzPeak precursor isolation window "))
+                    );
+                }
             }
+            let expected: Vec<_> = terms
+                .iter()
+                .map(|(acc, _, value)| {
+                    (
+                        acc.to_string(),
+                        "UO:0000010".to_owned(),
+                        value.parse::<f64>().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(found, expected);
         }
-        let expected: Vec<_> = terms
-            .iter()
-            .map(|(acc, _, value)| {
-                (
-                    acc.to_string(),
-                    "UO:0000010".to_owned(),
-                    value.parse::<f64>().unwrap(),
-                )
-            })
-            .collect();
-        assert_eq!(found, expected);
         for spectrum in reader.iter() {
             for precursor in spectrum.precursor_iter() {
                 for ion in &precursor.ions {
@@ -289,7 +290,7 @@ fn standard_only_mobility_terms_survive_cli_archive_export_and_import() {
     };
     convert(&input, &archive, &[]);
     check(&archive);
-    convert(&archive, &exported, &["--to", "mzML"]);
+    convert(&archive, &exported, &["--to", "mzml"]);
     let text = fs::read_to_string(&exported).unwrap();
     for (term, _, _) in terms {
         assert!(text.contains(term), "export lost {term}");

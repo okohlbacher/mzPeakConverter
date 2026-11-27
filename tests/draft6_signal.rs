@@ -105,6 +105,14 @@ fn unequal_arrays_remain_intact_in_point_and_chunk_archives() {
             Some(1)
         );
 
+        use mzpeak_prototyping::archive::{DataKind, EntityType};
+        let spacing = "polynomial_delta_coordinate_interpolation";
+        let entry = reader.file_index().find_entry(&EntityType::Spectrum, &DataKind::Metadata).unwrap();
+        let mappings = serde_json::to_value(&entry.column_mapping).unwrap();
+        assert!(mappings.as_array().unwrap().iter().any(|m| {
+            m["path"] == spacing && m["accession"] == "MS:1003821"
+        }), "{mappings}");
+
         let mut counts = Vec::new();
         let mut sizes = Vec::new();
         for batch in reader
@@ -114,6 +122,8 @@ fn unequal_arrays_remain_intact_in_point_and_chunk_archives() {
             .unwrap()
         {
             let batch = batch.unwrap();
+            assert!(batch.column_by_name("mz_delta_model").is_none());
+            assert!(batch.column_by_name(spacing).unwrap().as_list::<i64>().values().as_primitive_opt::<Float64Type>().is_some());
             let count = batch
                 .column_by_name("number_of_auxiliary_arrays")
                 .unwrap()

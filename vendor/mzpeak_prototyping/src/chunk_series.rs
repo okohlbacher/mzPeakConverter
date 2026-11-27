@@ -1,3 +1,4 @@
+use std::io;
 use std::collections::{HashMap, HashSet};
 use std::ops::AddAssign;
 use std::sync::Arc;
@@ -926,56 +927,102 @@ impl BufferTransformDecoder {
     }
 
     pub fn grid_decode_at(array: &StructArray, i: usize, delta_indices_sorted: bool) -> ArrayRef {
-        let indices_arr = array.column_by_name("indices").unwrap();
-        let grid_type_arr = array.column_by_name("grid_type").unwrap();
-        let parameters_arr = array.column_by_name("parameters").unwrap();
-
-        macro_rules! grid_type_curie {
-            ($i:expr) => {
-                if let Some(grid_type) = grid_type_arr.as_string_opt::<i64>() {
-                    grid_type.value($i).parse::<CURIE>().unwrap()
-                } else if let Some(grid_type) = grid_type_arr.as_string_opt::<i32>() {
-                    grid_type.value($i).parse().unwrap()
-                } else {
-                    unimplemented!()
-                }
-            };
-        }
-
-        macro_rules! parameters_at {
-            ($i:expr) => {
-                if let Some(parameters) = parameters_arr.as_list_opt::<i64>() {
-                    let tmp = parameters.value($i);
-                    tmp
-                } else if let Some(parameters) = parameters_arr.as_list_opt::<i32>() {
-                    let tmp = parameters.value($i);
-                    tmp
-                } else {
-                    unimplemented!()
-                }
-            };
-        }
-
-        macro_rules! indices_at {
-            ($i:expr) => {
-                if let Some(parameters) = indices_arr.as_list_opt::<i64>() {
-                    let tmp = parameters.value($i);
-                    tmp
-                } else if let Some(parameters) = indices_arr.as_list_opt::<i32>() {
-                    let tmp = parameters.value($i);
-                    tmp
-                } else {
-                    unimplemented!()
-                }
-            };
-        }
-
-        let grid_type = grid_type_curie!(i);
-        let parameters = parameters_at!(i);
-        let indices = indices_at!(i);
-        let parameters = parameters.as_primitive::<Float64Type>();
-        let grid = GridEncoding::from_parameters(grid_type, parameters.values()).unwrap();
+        let (indices, grid) = Self::grid_model_at(array, i);
         Self::grid_decode_values(&indices, &grid, delta_indices_sorted)
+    }
+
+    /// Decode the main-axis grid only after checking its model against both stored bounds.
+    /// A legacy correction is permitted only for the historical producer and independently
+    /// verified endpoints. Explicit grids also receive a coarse consistency check.
+    pub(crate) fn decode_main_grid(
+        array: &StructArray,
+        start: f64,
+        end: f64,
+        legacy_square_root: bool,
+        accumulator: &mut DataArray,
+    ) -> io::Result<usize> {
+        let invalid = |msg: String| io::Error::new(io::ErrorKind::InvalidData, msg);
+        let (indices, grid_type, parameters) = Self::grid_parts_at(array, 0)
+            .ok_or_else(|| invalid("invalid main-axis grid struct".into()))?;
+        let mut grid = GridEncoding::from_parameters(grid_type, parameters.values())
+            .ok_or_else(|| invalid(format!("invalid main-axis grid model {grid_type}")))?;
+        if !matches!(indices.data_type(), DataType::UInt8 | DataType::UInt16 | DataType::UInt32)
+            || indices.null_count() != 0 || indices.is_empty()
+        {
+            return Err(invalid("invalid main-axis grid index list".into()));
+        }
+        let indices = arrow::compute::cast(&indices, &DataType::UInt32).map_err(io::Error::other)?;
+        let indices = indices.as_primitive::<UInt32Type>();
+        let first = indices.value(0);
+        let last = indices.values().iter().try_fold(0u32, |sum, delta| sum.checked_add(*delta))
+            .ok_or_else(|| invalid("main-axis grid delta indices overflow u32".into()))?;
+        let matches_bound = |prediction: f64, bound: f64| {
+            prediction.is_finite() && bound.is_finite()
+                && (prediction - bound).abs() <= 1e-4 * bound.abs().max(1.0)
+        };
+        if !matches_bound(grid.from_index(first), start) || !matches_bound(grid.from_index(last), end) {
+            let scale = if legacy_square_root && grid_type == crate::grid::SquareRootLinearGrid::ACCESSION {
+                crate::grid::legacy_square_root_scale(parameters.values(), first, last, start, end)
+            } else {
+                None
+            };
+            let Some(scale) = scale else {
+                return Err(invalid(format!(
+                    "grid row's model {grid_type} {:?} decodes its endpoint indices {first}..{last} \
+                     to {}..{}, which disagrees with the stored chunk bounds {start}..{end}. \
+                     Re-convert the source file with a fixed writer",
+                    parameters.values(), grid.from_index(first), grid.from_index(last),
+                )));
+            };
+            grid = crate::grid::SquareRootLinearGrid::new(parameters.value(0), parameters.value(1), scale).into();
+        }
+        let mut index = 0;
+        for delta in indices.values() {
+            index += delta;
+            let value = grid.from_index(index);
+            match accumulator.dtype() {
+                BinaryDataArrayType::Float64 => accumulator.push(value)?,
+                BinaryDataArrayType::Float32 => accumulator.push(value as f32)?,
+                other => return Err(invalid(format!("unsupported grid coordinate type {other:?}"))),
+            }
+        }
+        Ok(indices.len())
+    }
+
+    fn grid_model_at(array: &StructArray, i: usize) -> (ArrayRef, GridEncoding) {
+        let (indices, grid_type, parameters) = Self::grid_parts_at(array, i).unwrap();
+        let grid = GridEncoding::from_parameters(grid_type, parameters.values()).unwrap();
+        (indices, grid)
+    }
+
+    fn grid_parts_at(
+        array: &StructArray,
+        i: usize,
+    ) -> Option<(ArrayRef, CURIE, Float64Array)> {
+        if i >= array.len() || array.is_null(i) {
+            return None;
+        }
+        let list = |key| {
+            let array = array.column_by_name(key)?;
+            if array.is_null(i) {
+                return None;
+            }
+            array.as_list_opt::<i64>().map(|array| array.value(i))
+                .or_else(|| array.as_list_opt::<i32>().map(|array| array.value(i)))
+        };
+        let grid_type = array.column_by_name("grid_type")?;
+        if grid_type.is_null(i) {
+            return None;
+        }
+        let grid_type = grid_type.as_string_opt::<i64>().map(|array| array.value(i))
+            .or_else(|| grid_type.as_string_opt::<i32>().map(|array| array.value(i)))?;
+        let grid_type = crate::param::parse_curie(grid_type).ok()?;
+        let parameters = list("parameters")?;
+        let parameters = parameters.as_primitive_opt::<Float64Type>()?;
+        if parameters.null_count() > 0 {
+            return None;
+        }
+        Some((list("indices")?, grid_type, parameters.clone()))
     }
 
     pub fn grid_decode_values(array: &ArrayRef, model: &GridEncoding, delta_indices_sorted: bool) -> ArrayRef {
@@ -1989,6 +2036,66 @@ mod test {
     use super::*;
     use arrow::array::RecordBatch;
     use mzdata::{MZReader, params::Unit, prelude::*};
+
+    /// One chunk-dimension `MS:1003825` grid row, as stored: `[grid_type, parameters, indices]`.
+    fn sqrt_row(params: &[f64], indices: &[u32]) -> StructArray {
+        let mut p = LargeListBuilder::new(Float64Builder::new()).with_field(Field::new("item", DataType::Float64, false));
+        p.values().append_slice(params);
+        p.append(true);
+        let mut i = LargeListBuilder::new(UInt32Builder::new()).with_field(Field::new("item", DataType::UInt32, false));
+        i.values().append_slice(indices);
+        i.append(true);
+        let gt = LargeStringArray::from_iter_values(["MS:1003825"]);
+        StructArray::new(
+            BufferTransformEncoder::grid_fields(DataType::UInt32).into(),
+            vec![Arc::new(gt) as ArrayRef, Arc::new(p.finish()), Arc::new(i.finish())],
+            None,
+        )
+    }
+
+    /// Public PXD065872 model and first index, plus a synthetic second index large enough
+    /// to verify both independently stored bounds.
+    #[test]
+    fn legacy_grid_requires_a_proven_producer_and_two_verified_endpoints() {
+        let (b, a, k) = (0.6517348245658185, 5.244405853694945e-16, 149773932u32);
+        let model = crate::grid::SquareRootLinearGrid::new(b, a, 0.0005);
+        let (start, end) = (model.from_index(k), model.from_index(k + 300_000_000));
+        let decode = |row: &StructArray, start, end, historical| {
+            let mut out = DataArray::from_name_and_type(&ArrayType::MZArray, BinaryDataArrayType::Float64);
+            BufferTransformDecoder::decode_main_grid(row, start, end, historical, &mut out)?;
+            Ok::<_, io::Error>(out.to_f64().unwrap().into_owned())
+        };
+        let released = sqrt_row(&[b, a], &[k, 300_000_000]);
+        assert!(decode(&released, start, end, false).is_err());
+        assert!(decode(&released, start, end + 1.0, true).is_err());
+        assert!(decode(&sqrt_row(&[b, a], &[k]), start, start, true).is_err());
+        assert_eq!(decode(&released, start, end, true).unwrap(), [start, end]);
+        let corrected = sqrt_row(&[b, a, 0.0005], &[k, 300_000_000]);
+        assert_eq!(decode(&corrected, start, end, false).unwrap(), [start, end]);
+
+        let model = crate::grid::SquareRootLinearGrid::new(20.04406369844617, 0.0001405098562718421, 1.0);
+        let exact = sqrt_row(&model.parameters()[..2], &[0, 91, 2]);
+        let (start, end) = (model.from_index(0), model.from_index(93));
+        assert_eq!(decode(&exact, start, end, true).unwrap(), [start, model.from_index(91), end]);
+    }
+
+    /// The writer stores the fitted scale, so a fitted sqrt grid decodes to what it encoded.
+    #[test]
+    fn fitted_sqrt_grid_keeps_its_scale() {
+        use crate::grid::SquareRootLinearGrid;
+        let mzs = [849.5167678723276, 849.5180, 849.5195, 849.52086324535];
+        let fit = SquareRootLinearGrid::fit(&mzs, 849.51, 849.53, 5e-4).unwrap();
+        let params = fit.parameters();
+        assert_eq!(params.len(), 3, "{params:?}");
+        let back = GridEncoding::from_parameters(SquareRootLinearGrid::ACCESSION, &params).unwrap();
+        for &mz in &mzs {
+            let i = fit.to_index(mz);
+            assert_eq!(back.from_index(i), fit.from_index(i));
+            assert!((back.from_index(i) - mz).abs() < 1e-3, "{mz}");
+        }
+        // Scale 1 still writes the two-parameter form, byte-identical to earlier output.
+        assert_eq!(SquareRootLinearGrid::new(20.0, 1e-4, 1.0).parameters().len(), 2);
+    }
 
     /// B.1 structural guard: the signal-array classifier flags m/z, intensity, and `tof`
     /// (a non-standard array), but not benign columns like time or a mobility array.

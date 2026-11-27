@@ -217,9 +217,7 @@ impl<
         // Going through the by-index path also picks up the loading preference and the per-spectrum
         // TOF-grid reconstruction, which this branch never applied.
         if self.detail_level == DetailLevel::Full {
-            if let Some(spec) = self.get_spectrum_by_index(description.index) {
-                return Some(spec);
-            }
+            return self.get_spectrum_by_index(description.index);
         }
         Some(MultiLayerSpectrum::from_arrays_and_description(
             BinaryArrayMap::new(),
@@ -1856,10 +1854,20 @@ impl<
 
     /// Retrieve a complete spectrum by its index
     pub fn get_spectrum(&mut self, index: usize) -> Option<MultiLayerSpectrum<C, D>> {
-        let description = self
-            .get_spectrum_metadata(index as u64)
-            .inspect_err(|e| log::error!("Failed to read spectrum metadata for {index}: {e}"))
-            .ok()??;
+        self.try_get_spectrum(index)
+            .inspect_err(|e| log::error!("Failed to read spectrum {index}: {e}"))
+            .ok()
+            .flatten()
+    }
+
+    /// Retrieve a spectrum without discarding a signal decoding error.
+    pub fn try_get_spectrum(&mut self, index: usize) -> io::Result<Option<MultiLayerSpectrum<C, D>>> {
+        let Some(description) = self.get_spectrum_metadata(index as u64)? else {
+            return Ok(None);
+        };
+        let missing = || {
+            io::Error::new(io::ErrorKind::InvalidData, format!("missing declared signal for spectrum {index}"))
+        };
         let (arrays, peaks) = if self.detail_level == DetailLevel::Full {
             let mut read_profiles = self
                 .metadata
@@ -1896,9 +1904,8 @@ impl<
                 .get(index)
                 .is_some_and(|count| *count > 0);
             let arrays = if read_profiles || (!read_peaks && has_auxiliary) {
-                self.get_spectrum_arrays(index as u64)
-                    .inspect_err(|e| log::error!("Failed to read spectrum data for {index}: {e}"))
-                    .ok()??
+                self.get_spectrum_arrays(index as u64)?
+                    .ok_or_else(missing)?
             } else {
                 BinaryArrayMap::new()
             };
@@ -1909,20 +1916,18 @@ impl<
             let peaks = if read_peaks && !read_profiles && (has_auxiliary || has_ascii_peaks) {
                 // Typed peak representations omit auxiliary arrays and ASCII annotations.
                 let arrays = self
-                    .get_spectrum_peak_arrays_with_params(index as u64, Some(description.params()))
-                    .inspect_err(|e| log::error!("Failed to read spectrum peak arrays for {index}: {e}"))
-                    .ok()??;
+                    .get_spectrum_peak_arrays_with_params(index as u64, Some(description.params()))?
+                    .ok_or_else(missing)?;
                 if has_auxiliary || arrays.iter().any(|(_, array)| array.dtype == mzdata::spectrum::BinaryDataArrayType::ASCII) {
                     PeakDataLevel::RawData(arrays)
                 } else {
-                    PeakDataLevel::try_from(&arrays).ok()?
+                    PeakDataLevel::try_from(&arrays).map_err(io::Error::other)?
                 }
             } else if read_peaks {
                 // The description is already in hand: hand its params to the peaks path so a
                 // per-spectrum TOF grid does not re-read the metadata row.
-                self.get_spectrum_peaks_with_params(index as u64, Some(description.params()))
-                    .inspect_err(|e| log::error!("Failed to read spectrum peak data for {index}: {e}"))
-                    .ok()??
+                self.get_spectrum_peaks_with_params(index as u64, Some(description.params()))?
+                    .ok_or_else(missing)?
             } else {
                 PeakDataLevel::Missing
             };
@@ -1962,7 +1967,7 @@ impl<
             }
         }
 
-        Some(spectrum)
+        Ok(Some(spectrum))
     }
 
     /// Retrieve multiple spectra by index, internally scheduling the reads more efficiently.

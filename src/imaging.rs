@@ -158,11 +158,12 @@ fn scan_position(sc: &mzdata::spectrum::ScanEvent) -> Option<(i64, i64)> {
 /// Which of `accessions` occur anywhere in a file's bytes. The detector's probes sample six spectra,
 /// so positions stated only on the others were lost with no trace (review 2026-09-30 B11); this
 /// finds them with one streamed byte search — no array is decoded; 2.5 s on a 6.4 GB mzML. Stops
-/// once all are found. The accessions share their first byte (`IMS:` terms): one pass finds that
-/// byte and tests each accession there.
+/// once all are found. The first bytes let the scan skip positions that cannot start a match.
 pub fn file_mentions<const N: usize>(path: &Path, accessions: [&str; N]) -> std::io::Result<[bool; N]> {
-    let first = accessions[0].as_bytes()[0];
-    assert!(accessions.iter().all(|a| a.as_bytes().first() == Some(&first)), "{accessions:?}");
+    let mut starts = [false; 256];
+    for accession in accessions {
+        starts[accession.as_bytes()[0] as usize] = true;
+    }
     let mut f = std::fs::File::open(path)?;
     // An accession split across two blocks is found in the next: each block keeps the previous
     // block's last `longest − 1` bytes in front.
@@ -176,7 +177,7 @@ pub fn file_mentions<const N: usize>(path: &Path, accessions: [&str; N]) -> std:
         }
         let block = &buf[..carried + n];
         let mut at = 0;
-        while let Some(i) = block[at..].iter().position(|&b| b == first) {
+        while let Some(i) = block[at..].iter().position(|&b| starts[b as usize]) {
             at += i;
             for (hit, acc) in found.iter_mut().zip(accessions) {
                 *hit |= block[at..].starts_with(acc.as_bytes());

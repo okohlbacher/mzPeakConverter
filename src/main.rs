@@ -3053,6 +3053,7 @@ fn convert_to_mzml(
     let source_chroms: Vec<Chromatogram> = source_chroms
         .into_iter()
         .map(|mut c| {
+            products.attach_chromatogram_mobility(c.description_mut());
             let zeros = stated.chromatogram(c.id());
             mzml_unstated::mark_precursors(c.description_mut().precursor.iter_mut(), zeros);
             if let Some(r) = source_refs.as_mut() {
@@ -3061,6 +3062,7 @@ fn convert_to_mzml(
             c
         })
         .collect();
+    products.finish_chromatogram_mobility()?;
     // After the chromatograms' arrays were checked too.
     if let Some(r) = &source_refs {
         r.warn_mzml(input, "source");
@@ -3367,77 +3369,107 @@ fn filter_mzpeak_to_mzml(input: &Path, output: &Path, opts: &filter::FilterOpts)
     // there no spectrum gets a `scan start time` nobody stated (all 1,196 of the Thaliana run's).
     let untimed = reader.file_index().metadata.get("imaging").is_some_and(imaging::states_no_time);
     let stated = if untimed { mzml_unstated::Zeros::NONE } else { mzml_unstated::Zeros::TIME };
-    for (position, item) in items.iter().enumerate() {
-        match *item {
-            ExportItem::Mass(i) => {
-                if let Some(p) = products_by_spectrum.get(&(i as u64)) {
-                    queue.borrow_mut().push_back((position, mzml_products::xml(p)));
-                }
-                let mut spec = reader
-                    .get_spectrum_by_index(i)
-                    .ok_or_else(|| anyhow!("spectrum {i} vanished between metadata and data passes"))?;
-                let from_arrays = (peak_mobility || peak_wide) && with_peak_facet_arrays(&mut reader, i, &mut spec, peak_wide)?;
-                if !from_arrays && spec.peaks.as_ref().is_none_or(|p| p.is_empty()) && spec.arrays.as_ref().is_none_or(|a| a.is_empty()) {
-                    let (mz, intensity) = match spec.signal_continuity() {
-                        mzdata::spectrum::SignalContinuity::Profile => empty_types.0,
-                        _ => empty_types.1,
-                    };
-                    spec.peaks = None;
-                    spec.arrays = Some(empty_signal_arrays(mz, intensity));
-                }
-                if from_arrays && peak_mobility && ims_compact {
-                    let d = spec.description();
-                    if !d.precursor.is_empty() && !d.params.iter().any(|p| p.name == "ion mobility lower limit") {
-                        whole_frames += 1;
+    // mzdata encodes each array with zlib before writing it. Prepare bounded batches
+    // of spectra in file order and run those independent encoders in parallel.
+    let mut next = 0;
+    while next < items.len() {
+        let batch_start = next;
+        let mut ready: Vec<(ExportItem, MultiLayerSpectrum)> = Vec::new();
+        let mut held = 0usize;
+        while next < items.len() && ready.len() < 64 && held < 64 << 20 {
+            let item = items[next];
+            next += 1;
+            let spec = match item {
+                ExportItem::Mass(i) => {
+                    let mut spec = reader
+                        .try_get_spectrum(i).with_context(|| format!("reading spectrum {i} for mzML export"))?
+                        .ok_or_else(|| anyhow!("spectrum {i} vanished between metadata and data passes"))?;
+                    let from_arrays = (peak_mobility || peak_wide) && with_peak_facet_arrays(&mut reader, i, &mut spec, peak_wide)?;
+                    if !from_arrays && spec.peaks.as_ref().is_none_or(|p| p.is_empty()) && spec.arrays.as_ref().is_none_or(|a| a.is_empty()) {
+                        let (mz, intensity) = match spec.signal_continuity() {
+                            mzdata::spectrum::SignalContinuity::Profile => empty_types.0,
+                            _ => empty_types.1,
+                        };
+                        spec.peaks = None;
+                        spec.arrays = Some(empty_signal_arrays(mz, intensity));
                     }
-                }
-                correct_reader_terms(spec.description_mut());
-                demote_mzp_params(spec.description_mut());
-                unconfigure(spec.description_mut(), unconfigured.get(&(i as u64)));
-                index_refs.check_scans(spec.description_mut());
-                configurations.apply(spec.description_mut());
-                encode_source_file_ref(spec.description_mut());
-                unreferenced += drop_references_to(spec.description_mut(), &left_out);
-                if let Some(arrays) = spec.arrays.as_mut() {
-                    strip_grid_axis(arrays);
-                    inexact_intensities += widen_integer_intensities(arrays).map_err(|e| anyhow!("spectrum {i}: intensity array: {e}"))?;
-                }
-                write_mzml_spectrum(&mut w, &mut spec, stated).map_err(|e| anyhow!("writing spectrum {i} to mzML: {e}"))?;
-            }
-            ExportItem::Wavelength(k) => {
-                let mut spec = reader
-                    .get_wavelength_spectrum(k as usize)
-                    .ok_or_else(|| anyhow!("wavelength spectrum {k} vanished between metadata and data passes"))?;
-                if mass_ids.contains(spec.id()) {
-                    bail!("wavelength spectrum {:?} has a mass spectrum's id, and an mzML indexes one element per id", spec.id());
-                }
-                let descr = spec.description_mut();
-                demote_mzp_params(descr);
-                unconfigure(descr, unconfigured_wavelength.get(&k));
-                configurations.apply(descr);
-                // The archive's summary columns are computed from the arrays when it is written, and its
-                // reader hands each back as a parameter. Import drops what a source stated for the total
-                // ion current, base peak and lambda max (the archive of ProteoWizard's Waters PDA file no
-                // longer holds its stated TIC), and keeps a stated observed wavelength range in the
-                // parameters, after the computed copy. So every copy of the first four goes, and of the
-                // range only a stated copy stays: a source that stated none gains none.
-                descr.params.retain(|p| !p.curie().is_some_and(|c| IMPORT_COMPUTED_WAVELENGTH_SUMMARIES.contains(&c)));
-                for range in [curie!(MS:1000619), curie!(MS:1000618)] {
-                    if let Some(computed) = descr.params.iter().position(|p| p.curie() == Some(range)) {
-                        descr.params.remove(computed);
+                    if from_arrays && peak_mobility && ims_compact {
+                        let d = spec.description();
+                        if !d.precursor.is_empty() && !d.params.iter().any(|p| p.name == "ion mobility lower limit") {
+                            whole_frames += 1;
+                        }
                     }
-                }
-                // An archive without its wavelength scans facet (`--drop-aux` can take it) gives the
-                // spectrum no scan, and so no time, where the metadata facet has one.
-                if descr.acquisition.scans.is_empty() {
-                    if let Some(t) = wavelength_time[&k] {
-                        let mut scan = mzdata::spectrum::ScanEvent::default();
-                        scan.start_time = t;
-                        scan.instrument_configuration_id = configurations.default;
-                        descr.acquisition.scans.push(scan);
+                    correct_reader_terms(spec.description_mut());
+                    demote_mzp_params(spec.description_mut());
+                    unconfigure(spec.description_mut(), unconfigured.get(&(i as u64)));
+                    index_refs.check_scans(spec.description_mut());
+                    configurations.apply(spec.description_mut());
+                    encode_source_file_ref(spec.description_mut());
+                    unreferenced += drop_references_to(spec.description_mut(), &left_out);
+                    if let Some(arrays) = spec.arrays.as_mut() {
+                        strip_grid_axis(arrays);
+                        inexact_intensities += widen_integer_intensities(arrays).map_err(|e| anyhow!("spectrum {i}: intensity array: {e}"))?;
                     }
+                    spec
                 }
-                write_wavelength_spectrum(&mut w, &mut spec)?;
+                ExportItem::Wavelength(k) => {
+                    let mut spec = reader
+                        .get_wavelength_spectrum(k as usize)
+                        .ok_or_else(|| anyhow!("wavelength spectrum {k} vanished between metadata and data passes"))?;
+                    if mass_ids.contains(spec.id()) {
+                        bail!("wavelength spectrum {:?} has a mass spectrum's id, and an mzML indexes one element per id", spec.id());
+                    }
+                    let descr = spec.description_mut();
+                    demote_mzp_params(descr);
+                    unconfigure(descr, unconfigured_wavelength.get(&k));
+                    configurations.apply(descr);
+                    // The archive's summary columns are computed from the arrays when it is written, and its
+                    // reader hands each back as a parameter. Import drops what a source stated for the total
+                    // ion current, base peak and lambda max (the archive of ProteoWizard's Waters PDA file no
+                    // longer holds its stated TIC), and keeps a stated observed wavelength range in the
+                    // parameters, after the computed copy. So every copy of the first four goes, and of the
+                    // range only a stated copy stays: a source that stated none gains none.
+                    descr.params.retain(|p| !p.curie().is_some_and(|c| IMPORT_COMPUTED_WAVELENGTH_SUMMARIES.contains(&c)));
+                    for range in [curie!(MS:1000619), curie!(MS:1000618)] {
+                        if let Some(computed) = descr.params.iter().position(|p| p.curie() == Some(range)) {
+                            descr.params.remove(computed);
+                        }
+                    }
+                    // An archive without its wavelength scans facet (`--drop-aux` can take it) gives the
+                    // spectrum no scan, and so no time, where the metadata facet has one.
+                    if descr.acquisition.scans.is_empty() {
+                        if let Some(t) = wavelength_time[&k] {
+                            let mut scan = mzdata::spectrum::ScanEvent::default();
+                            scan.start_time = t;
+                            scan.instrument_configuration_id = configurations.default;
+                            descr.acquisition.scans.push(scan);
+                        }
+                    }
+                    spec
+                }
+            };
+            held = held.saturating_add(spec.arrays.as_ref().map_or(0, |a| a.iter().map(|(_, x)| x.data.len()).sum()));
+            held = held.saturating_add(spec.peaks.as_ref().map_or(0, |p| p.len() * std::mem::size_of::<mzpeaks::CentroidPeak>()));
+            held = held.saturating_add(spec.deconvoluted_peaks.as_ref().map_or(0, |p| p.len() * std::mem::size_of::<mzpeaks::DeconvolutedPeak>()));
+            ready.push((item, spec));
+        }
+        {
+            use rayon::prelude::*;
+            let registry = &w.data_array_compression;
+            ready.par_iter_mut().try_for_each(|(item, spec)| match *item {
+                ExportItem::Mass(i) => pre_encode_arrays(spec, |a| registry.get_compression_method_for(a)).map_err(|e| anyhow!("spectrum {i}: encoding arrays: {e}")),
+                ExportItem::Wavelength(_) => Ok(()),
+            })?;
+        }
+        for (offset, (item, mut spec)) in ready.into_iter().enumerate() {
+            match item {
+                ExportItem::Mass(i) => {
+                    if let Some(product) = products_by_spectrum.get(&(i as u64)) {
+                        queue.borrow_mut().push_back((batch_start + offset, mzml_products::xml(product)));
+                    }
+                    write_mzml_spectrum(&mut w, &mut spec, stated).map_err(|e| anyhow!("writing spectrum {i} to mzML: {e}"))?;
+                }
+                ExportItem::Wavelength(_) => write_wavelength_spectrum(&mut w, &mut spec)?,
             }
         }
     }
@@ -3502,6 +3534,68 @@ fn filter_mzpeak_to_mzml(input: &Path, output: &Path, opts: &filter::FilterOpts)
     write_source_chromatograms_mzml(&mut w, chroms.into_iter())?;
 
     finish_mzml(w, tmp_guard, output)
+}
+
+/// Encode a mass spectrum's arrays as the mzML writer would (its compression for each array's type
+/// and data type, through the same `store_compressed`), so the writer copies them as they are.
+/// Only the arrays the writer writes: a spectrum with a peak list writes that instead. An ASCII
+/// array (written uncompressed, [`mzml_ascii`]) and an empty one ([`empty_arrays_for_mzml`]) are
+/// left to the writer.
+fn pre_encode_arrays(
+    spec: &mut MultiLayerSpectrum,
+    method_for: impl Fn(&DataArray) -> mzdata::spectrum::bindata::BinaryCompressionType,
+) -> Result<()> {
+    use mzdata::spectrum::bindata::BinaryCompressionType;
+    if spec.peaks.as_ref().is_some_and(|p| !p.is_empty()) || spec.deconvoluted_peaks.as_ref().is_some_and(|p| !p.is_empty()) {
+        return Ok(());
+    }
+    for (_, array) in spec.arrays.iter_mut().flat_map(|a| a.iter_mut()) {
+        let target = method_for(array);
+        if array.compression == BinaryCompressionType::Decoded
+            && target != BinaryCompressionType::Decoded
+            && array.dtype != BinaryDataArrayType::ASCII
+            && !array.data.is_empty()
+        {
+            array.store_compressed(target)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn pre_encoded_arrays_write_the_same_bytes() {
+    use mzdata::spectrum::bindata::BinaryCompressionType;
+    let spectrum = || {
+        let mut arrays = BinaryArrayMap::new();
+        let mz: Vec<u8> = (0..5000).flat_map(|i| (100.0 + i as f64 * 0.013).to_le_bytes()).collect();
+        let intensity: Vec<u8> = (0..5000).flat_map(|i| (((i * 7919) % 1000) as f32).to_le_bytes()).collect();
+        arrays.add(DataArray::wrap(&ArrayType::MZArray, BinaryDataArrayType::Float64, mz));
+        arrays.add(DataArray::wrap(&ArrayType::IntensityArray, BinaryDataArrayType::Float32, intensity));
+        arrays.add(DataArray::wrap(&ArrayType::nonstandard("empty"), BinaryDataArrayType::Float32, Vec::new()));
+        let mut s = MultiLayerSpectrum::default();
+        s.description_mut().id = "scan=1".into();
+        s.description_mut().ms_level = 1;
+        s.arrays = Some(arrays);
+        s
+    };
+    let write = |pre: bool| {
+        let mut buf = Vec::new();
+        {
+            let mut w = mzdata::io::mzml::MzMLWriter::new(&mut buf);
+            let mut s = spectrum();
+            if pre {
+                pre_encode_arrays(&mut s, |a| w.get_compression_method_for(a)).unwrap();
+                let arrays = s.arrays.as_ref().unwrap();
+                assert_eq!(arrays.get(&ArrayType::MZArray).unwrap().compression, BinaryCompressionType::Zlib);
+                assert_eq!(arrays.get(&ArrayType::nonstandard("empty")).unwrap().compression, BinaryCompressionType::Decoded);
+            }
+            write_mzml_spectrum(&mut w, &mut s, mzml_unstated::Zeros::TIME).unwrap();
+            w.close().unwrap();
+        }
+        buf
+    };
+    assert_eq!(String::from_utf8(write(false)).unwrap(), String::from_utf8(write(true)).unwrap());
 }
 
 /// Clear the spectrum references of `descr` that name one of `left_out` — a precursor's
@@ -6216,6 +6310,7 @@ fn convert_file(
 
     let read = std::cell::Cell::new(0usize);
     let source = chromatograms_by_index(&mut reader, read_path).map(|mut chrom| {
+        products.attach_chromatogram_mobility(chrom.description_mut());
         read.set(read.get() + 1);
         if let Some(refs) = source_refs.as_mut() {
             refs.chromatogram_processing(&mut chrom);
@@ -6223,6 +6318,7 @@ fn convert_file(
         chrom
     });
     let chromatogram_transforms = finish_chromatograms(&mut writer, input, &ms1, source, synth_chroms && time_stated)?;
+    products.finish_chromatogram_mobility()?;
     warn_unread_chromatograms(input, read_path, read.get());
     if let Some(r) = &source_refs {
         r.restore_scan_configurations(&mut writer);

@@ -166,6 +166,8 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
     crate::reject_legacy_tof_delta(input, index.pointer("/metadata/ims_calibration"))?;
     validate_grid_json(&index)?;
     let mut grid_migrated = migrate_grid_json(&mut index);
+    let allow_legacy_scale = historical_scale_writer(&index);
+    let mut scale_repaired = false;
     // `--pixel-size` on the archive's own grid, before anything is re-encoded: a contradiction with
     // a stated size is refused here.
     if let Some(user) = &opts.pixel_size {
@@ -279,7 +281,7 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
     let mut repairs = HashMap::new();
     for (name, file) in &orig_files {
         if !dropped_by_request(name) && known_parquet(file) && !(omit_wavelength && file.entity_type == EntityType::WavelengthSpectrum) {
-            let repair = archive.inspect_parquet(input, file).with_context(|| format!("checking facet {name}"))?;
+            let repair = archive.inspect_parquet(input, file, allow_legacy_scale).with_context(|| format!("checking facet {name}"))?;
             grid_migrated |= repair.migrate_grid;
             repairs.insert(name.clone(), repair);
         }
@@ -346,6 +348,7 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
             } else {
                 repair.copy_or_repair(&bytes)
             }.with_context(|| format!("rewriting facet {name}"))?;
+            scale_repaired |= repair.scale_applied.get();
             // Through the hashing path: the bytes changed, so the SHA-512 must be recomputed. The
             // entry is the source's, and `start_for_entry` + `write_all` shipped its old checksum on
             // the re-encoded bytes (review 2026-09-30).
@@ -387,7 +390,7 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
     if grid_migrated {
         declare_grid_upgrade(&mut index)?;
     }
-    carry_index_metadata(&mut w, &index, opts, input, &dropped, &injected, spectra, &renumbered, imaging_removed)?;
+    carry_index_metadata(&mut w, &index, opts, input, &dropped, &injected, spectra, &renumbered, imaging_removed, scale_repaired)?;
 
     // ── injection (Phase 1) ─────────────────────────────────────────────────────────────────────
     // Reuse the forward-path verbatim embed. --image needs the carried marker's pixel grid, so it
@@ -1092,6 +1095,16 @@ where
             } else {
                 out
             };
+            let out = if let Some(columns) = &repair.square_root_scale {
+                if let Some(updated) = columns.repair(&out)? {
+                    repair.scale_applied.set(true);
+                    updated
+                } else {
+                    out
+                }
+            } else {
+                out
+            };
             let out = if repair.repair_faims {
                 repair_legacy_faims_params(&out)?.unwrap_or(out)
             } else {
@@ -1595,11 +1608,13 @@ struct FooterRepair {
     array_index: Option<KeyValue>,
     migrate_grid: bool,
     repair_faims: bool,
+    square_root_scale: Option<SquareRootChunk>,
+    scale_applied: Cell<bool>,
     source_cv_usage: mzpeak_prototyping::cv_scope::CvUsage,
 }
 
 impl FooterRepair {
-    fn inspect_reader<T: ChunkReader + 'static>(builder: ParquetRecordBatchReaderBuilder<T>, entry: &FileEntry) -> Result<Self> {
+    fn inspect_reader<T: ChunkReader + 'static>(builder: ParquetRecordBatchReaderBuilder<T>, entry: &FileEntry, allow_legacy_scale: bool) -> Result<Self> {
         let mut repair = Self::inspect(builder.schema(), builder.metadata(), entry)?;
         if matches!((&entry.entity_type, &entry.data_kind), (EntityType::Spectrum, DataKind::Scans)) {
             let paths = builder.parquet_schema().columns().iter()
@@ -1617,7 +1632,9 @@ impl FooterRepair {
             if let Some((_, key)) = signal_index_key(&entry.entity_type) {
                 if let Some(index) = axis_index(builder.metadata(), key)? {
                     if index["prefix"] == "chunk" {
-                        repair.migrate_grid |= check_chunk_coordinates(builder, &index)?;
+                        let (alias, scale) = check_chunk_coordinates(builder, &index, allow_legacy_scale)?;
+                        repair.migrate_grid |= alias;
+                        repair.square_root_scale = scale;
                     }
                 }
             }
@@ -1700,7 +1717,7 @@ impl FooterRepair {
     }
 
     fn needed(&self) -> bool {
-        self.missing_indexes || self.array_index.is_some() || self.migrate_grid || self.repair_faims
+        self.missing_indexes || self.array_index.is_some() || self.migrate_grid || self.repair_faims || self.square_root_scale.is_some()
     }
 
     fn copy_or_repair(&self, bytes: &[u8]) -> Result<Vec<u8>> {
@@ -1712,11 +1729,148 @@ impl FooterRepair {
     }
 }
 
+/// Only the archive's originating conversion can establish the legacy writer convention.
+fn historical_scale_writer(index: &serde_json::Value) -> bool {
+    let meta = &index["metadata"];
+    mzpeak_prototyping::grid::legacy_square_root_producer(
+        meta.get("run"), meta.get("data_processing_method_list"), meta.get("software_list"),
+    )
+}
+
+struct SquareRootChunk {
+    grid: String,
+    start: String,
+    end: String,
+    codec: String,
+}
+
+impl SquareRootChunk {
+    fn find(index: &serde_json::Value, grids: &[String], start: &str, end: &str, codec: &str) -> Result<Option<Self>> {
+        let entries = index["entries"].as_array().into_iter().flatten();
+        // Only the m/z coordinate of the chunk itself has delta-coded indices and these bounds.
+        let mut main = entries.filter(|entry| entry["array_type"] == "MS:1000514"
+            && entry["buffer_format"] == "chunk_transform"
+            && entry["transform"] == "MS:1003826"
+            && entry["buffer_priority"] == "primary")
+            .filter_map(|entry| entry["path"].as_str()?.strip_prefix("chunk."))
+            .filter(|path| grids.iter().any(|grid| grid == path));
+        let Some(grid) = main.next() else { return Ok(None) };
+        if main.next().is_some() {
+            bail!("multiple primary m/z grids in one facet");
+        }
+        Ok(Some(Self { grid: grid.into(), start: start.into(), end: end.into(), codec: codec.into() }))
+    }
+
+    fn scales(&self, chunk: &StructArray, allow: bool) -> Result<Vec<Option<f64>>> {
+        use arrow::array::{AsArray, UInt32Array};
+        use mzpeak_prototyping::grid::{GridModelLike, SquareRootLinearGrid, legacy_square_root_scale};
+
+        let grid = chunk.column_by_name(&self.grid).and_then(|x| x.as_struct_opt())
+            .ok_or_else(|| anyhow!("missing declared primary grid {}", self.grid))?;
+        let (Some(kind), Some(params), Some(indices), Some(codec), Some(start), Some(end)) = (
+            grid.column_by_name("grid_type"), grid.column_by_name("parameters"), grid.column_by_name("indices"),
+            chunk.column_by_name(&self.codec), float_child(chunk, &self.start), float_child(chunk, &self.end),
+        ) else { bail!("incomplete primary grid {}", self.grid) };
+        let curies = |column| AnyCURIEArray::try_from(column)
+            .map_err(|_| anyhow!("invalid primary grid codec or model discriminator"));
+        let kind = curies(kind)?;
+        let codec = curies(codec)?;
+        let row_values = |col: &ArrayRef, row| col.as_list_opt::<i32>().filter(|a| a.is_valid(row)).map(|a| a.value(row))
+            .or_else(|| col.as_list_opt::<i64>().filter(|a| a.is_valid(row)).map(|a| a.value(row)));
+        let agrees = |a: f64, b: f64| a.is_finite() && (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0);
+        (0..chunk.len()).map(|row| {
+            if grid.is_null(row) || kind.value(row) != Some(SquareRootLinearGrid::ACCESSION)
+                || codec.value(row) != Some(mzdata::curie!(MS:1003826)) {
+                return Ok(None);
+            }
+            let params = row_values(params, row).ok_or_else(|| anyhow!("missing square-root grid parameters"))?;
+            let params = params.as_any().downcast_ref::<Float64Array>().filter(|a| a.null_count() == 0)
+                .ok_or_else(|| anyhow!("invalid square-root grid coefficient type"))?;
+            let params = params.values().as_ref();
+            let [intercept, slope, ..] = params else { bail!("missing square-root grid coefficients") };
+            let scale = match params {
+                [_, _] => 1.0,
+                [_, _, s] if s.is_finite() && *s > 0.0 => *s,
+                _ => bail!("invalid square-root grid coefficient count or scale"),
+            };
+            let indices = row_values(indices, row).ok_or_else(|| anyhow!("missing square-root grid indices"))?;
+            let indices = indices.as_any().downcast_ref::<UInt32Array>().filter(|a| a.null_count() == 0 && !a.is_empty())
+                .ok_or_else(|| anyhow!("invalid square-root grid indices"))?;
+            let first = indices.value(0);
+            let last = indices.values().iter().try_fold(0u32, |sum, x| sum.checked_add(*x))
+                .ok_or_else(|| anyhow!("square-root grid delta indices overflow"))?;
+            let (start, end) = match (start.is_valid(row), end.is_valid(row)) {
+                (true, true) => (start.value(row), end.value(row)),
+                _ => bail!("missing square-root grid bounds"),
+            };
+            let model = SquareRootLinearGrid::new(*intercept, *slope, scale);
+            if agrees(model.from_index(first), start) && agrees(model.from_index(last), end) {
+                return Ok(None);
+            }
+            if allow {
+                if let Some(scale) = legacy_square_root_scale(params, first, last, start, end) {
+                    return Ok(Some(scale));
+                }
+            }
+            bail!("square-root m/z grid disagrees with chunk bounds; reconvert the source")
+        }).collect()
+    }
+
+    fn repair(&self, batch: &RecordBatch) -> Result<Option<RecordBatch>> {
+        use arrow::array::{AsArray, Float64Builder, GenericListArray, GenericListBuilder, OffsetSizeTrait};
+
+        fn add_scales<O: OffsetSizeTrait>(
+            list: &GenericListArray<O>, field: Arc<Field>, scales: &[Option<f64>],
+        ) -> ArrayRef {
+            let mut builder = GenericListBuilder::<O, Float64Builder>::new(Float64Builder::new()).with_field(field);
+            for (row, scale) in scales.iter().enumerate() {
+                if list.is_null(row) {
+                    builder.append(false);
+                    continue;
+                }
+                let params = list.value(row);
+                for value in params.as_primitive::<arrow::datatypes::Float64Type>().iter() {
+                    builder.values().append_option(value);
+                }
+                if let Some(scale) = scale {
+                    builder.values().append_value(*scale);
+                }
+                builder.append(true);
+            }
+            Arc::new(builder.finish())
+        }
+
+        let root = batch.schema().index_of("chunk")?;
+        let chunk = batch.column(root).as_struct();
+        let scales = self.scales(chunk, true)?;
+        if scales.iter().all(Option::is_none) {
+            return Ok(None);
+        }
+        let grid_index = chunk.fields().iter().position(|f| f.name() == &self.grid).unwrap();
+        let grid = chunk.column(grid_index).as_struct();
+        let param_index = grid.fields().iter().position(|f| f.name() == "parameters").unwrap();
+        let param_list = grid.column(param_index);
+        let updated_params = match param_list.data_type() {
+            DataType::List(field) => add_scales(param_list.as_list::<i32>(), field.clone(), &scales),
+            DataType::LargeList(field) => add_scales(param_list.as_list::<i64>(), field.clone(), &scales),
+            _ => bail!("unsupported square-root grid coefficient list type"),
+        };
+        let mut inner = grid.columns().to_vec();
+        inner[param_index] = updated_params;
+        let mut children = chunk.columns().to_vec();
+        children[grid_index] = Arc::new(StructArray::try_new(grid.fields().clone(), inner, grid.nulls().cloned())?);
+        let mut columns = batch.columns().to_vec();
+        columns[root] = Arc::new(StructArray::try_new(chunk.fields().clone(), children, chunk.nulls().cloned())?);
+        Ok(Some(RecordBatch::try_new(batch.schema(), columns)?))
+    }
+}
+
 /// Read only the scalar chunk bounds and codec, plus the grid discriminator of any grid struct.
 fn check_chunk_coordinates<T: ChunkReader + 'static>(
     builder: ParquetRecordBatchReaderBuilder<T>,
     index: &serde_json::Value,
-) -> Result<bool> {
+    allow_legacy_scale: bool,
+) -> Result<(bool, Option<SquareRootChunk>)> {
     let child = |role: &str| -> Result<&str> {
         let mut names = index["entries"].as_array().into_iter().flatten()
             .filter(|entry| entry["buffer_format"] == role)
@@ -1737,12 +1891,17 @@ fn check_chunk_coordinates<T: ChunkReader + 'static>(
     let entity_index = fields.first().ok_or_else(|| anyhow!("no entity index in chunk schema"))?.name().clone();
     let grids: Vec<String> = fields.iter().filter(|field| matches!(field.data_type(), DataType::Struct(nested)
         if nested.iter().any(|child| child.name() == "grid_type"))).map(|f| f.name().clone()).collect();
+    let square_root = SquareRootChunk::find(index, &grids, start, end, codec)?;
     let mut paths = vec![format!("chunk.{entity_index}"), format!("chunk.{start}"), format!("chunk.{end}"), format!("chunk.{codec}")];
     paths.extend(grids.iter().flat_map(|grid| [format!("chunk.{grid}.grid_type"), format!("chunk.{grid}.parameters")]));
+    if let Some(square_root) = &square_root {
+        paths.push(format!("chunk.{}.indices", square_root.grid));
+    }
     let projection = ProjectionMask::columns(builder.parquet_schema(), paths.iter().map(String::as_str));
 
     let mut previous: Option<(u64, f64)> = None;
     let mut migrate_grid = false;
+    let mut needs_scale = false;
     for batch in builder.with_projection(projection).build()? {
         let batch = batch?;
         let chunk = struct_col(&batch, "chunk").ok_or_else(|| anyhow!("missing chunk columns"))?;
@@ -1764,6 +1923,9 @@ fn check_chunk_coordinates<T: ChunkReader + 'static>(
                 bail!("invalid or overlapping chunk bounds; reconvert the source to regenerate the chunk rows");
             }
             previous = Some((index, hi));
+        }
+        if let Some(square_root) = &square_root {
+            needs_scale |= square_root.scales(chunk, allow_legacy_scale)?.iter().any(Option::is_some);
         }
         for name in &grids {
             let Some(grid) = chunk.column_by_name(name).and_then(|array| array.as_any().downcast_ref::<StructArray>()) else { continue };
@@ -1803,7 +1965,7 @@ fn check_chunk_coordinates<T: ChunkReader + 'static>(
             }
         }
     }
-    Ok(migrate_grid)
+    Ok((migrate_grid, square_root.filter(|_| needs_scale)))
 }
 
 /// Find an array by CV accession and buffer role in the Parquet footer, independent of its name.
@@ -2226,13 +2388,20 @@ fn carry_index_metadata(
     spectra: Option<&Survivors>,
     renumbered: &[&str],
     imaging_removed: bool,
+    scale_repaired: bool,
 ) -> Result<()> {
     // Signal rows left the archive: a block that counts them no longer describes it.
     let signal_rewritten = spectra.is_some_and(|s| s.kept.len() != s.total);
     let mut dropped_blocks = if imaging_removed { vec!["imaging"] } else { Vec::new() };
     let empty = serde_json::Map::new();
     let meta = index.get("metadata").and_then(|m| m.as_object()).unwrap_or(&empty);
-    let step = FilterStep::plan(meta, opts);
+    let mut step = FilterStep::plan(meta, opts);
+    if scale_repaired {
+        step.processing["methods"][0]["parameters"].as_array_mut().unwrap().push(serde_json::json!({
+            "accession": null, "name": "transformation", "unit": null,
+            "value": "materialized historical square-root m/z grid scale 0.0005 verified against both chunk endpoints"
+        }));
+    }
     let mut meta = meta.clone();
     let filter_method = &step.processing["methods"][0];
     let processing = meta.entry("data_processing_method_list").or_insert_with(|| serde_json::json!([]));
@@ -2485,7 +2654,7 @@ impl RewriteInput {
         Ok(bytes)
     }
 
-    fn inspect_parquet(&mut self, archive_path: &Path, entry: &FileEntry) -> Result<FooterRepair> {
+    fn inspect_parquet(&mut self, archive_path: &Path, entry: &FileEntry, allow_legacy_scale: bool) -> Result<FooterRepair> {
         use mzpeak_prototyping::archive::ArchiveFacetReader;
 
         let name = &entry.name;
@@ -2495,7 +2664,7 @@ impl RewriteInput {
                 if zip_member.compression() != zip::CompressionMethod::Stored {
                     drop(zip_member);
                     let bytes = bytes::Bytes::from(self.read(name)?);
-                    let mut repair = FooterRepair::inspect_reader(ParquetRecordBatchReaderBuilder::try_new(bytes.clone())?, entry)?;
+                    let mut repair = FooterRepair::inspect_reader(ParquetRecordBatchReaderBuilder::try_new(bytes.clone())?, entry, allow_legacy_scale)?;
                     repair.source_cv_usage = parquet_cv_usage(bytes, entry)?;
                     return Ok(repair);
                 }
@@ -2508,7 +2677,7 @@ impl RewriteInput {
             }
         };
         let builder = ParquetRecordBatchReaderBuilder::try_new(member.try_clone()?)?;
-        let mut repair = FooterRepair::inspect_reader(builder, entry)?;
+        let mut repair = FooterRepair::inspect_reader(builder, entry, allow_legacy_scale)?;
         repair.source_cv_usage = parquet_cv_usage(member, entry)?;
         Ok(repair)
     }
@@ -2769,7 +2938,7 @@ mod tests {
         writer.close().unwrap();
         let entry = FileEntry::new("scan-info".to_owned(), EntityType::Spectrum, DataKind::Scans);
         let inspect = |bytes: &[u8]| FooterRepair::inspect_reader(
-            ParquetRecordBatchReaderBuilder::try_new(bytes_of(bytes)).unwrap(), &entry).unwrap();
+            ParquetRecordBatchReaderBuilder::try_new(bytes_of(bytes)).unwrap(), &entry, false).unwrap();
 
         let repair = inspect(&bytes);
         assert!(repair.repair_faims);
@@ -2931,6 +3100,117 @@ mod tests {
     }
 
     #[test]
+    fn historical_square_root_rewrite_only_repairs_provenanced_primary_bounds() {
+        use arrow::array::{AsArray, ListArray, StringArray};
+        use arrow::datatypes::{Float64Type, UInt32Type};
+
+        let field = |name: &str, array: ArrayRef| {
+            (Arc::new(Field::new(name, array.data_type().clone(), true)), array)
+        };
+        let grid = || {
+            let params = ListArray::from_iter_primitive::<Float64Type, _, _>([
+                Some([Some(0.5), Some(0.01)]),
+            ]);
+            let indices = ListArray::from_iter_primitive::<UInt32Type, _, _>([
+                Some([Some(0), Some(2), Some(2)]),
+            ]);
+            StructArray::from(vec![
+                field("grid_type", Arc::new(StringArray::from(vec!["MS:1003825"]))),
+                field("parameters", Arc::new(params)),
+                field("indices", Arc::new(indices)),
+            ])
+        };
+        let facet = |hi: f64| {
+            let data = StructArray::from(vec![
+                field("spectrum_index", Arc::new(UInt64Array::from(vec![0]))),
+                field("lower", Arc::new(Float64Array::from(vec![500.0]))),
+                field("upper", Arc::new(Float64Array::from(vec![hi]))),
+                field("method", Arc::new(StringArray::from(vec!["MS:1003826"]))),
+                field("coordinates", Arc::new(ListArray::from_iter_primitive::<Float64Type, _, _>([None::<Vec<Option<f64>>>]))),
+                field("renamed_primary", Arc::new(grid())),
+                field("keep_secondary", Arc::new(grid())),
+            ]);
+            let entries: Vec<_> = [
+                ("chunk.lower", "chunk_start", "MS:1000514"),
+                ("chunk.upper", "chunk_end", "MS:1000514"),
+                ("chunk.method", "chunk_encoding", "MS:1000514"),
+                ("chunk.coordinates", "chunk_values", "MS:1000514"),
+                ("chunk.renamed_primary", "chunk_transform", "MS:1000514"),
+                ("chunk.keep_secondary", "chunk_secondary", "MS:1003008"),
+            ].into_iter().map(|(path, role, term)| serde_json::json!({
+                "path": path, "buffer_format": role, "array_type": term,
+                "buffer_priority": "primary", "transform": "MS:1003826",
+            })).collect();
+            let index = serde_json::json!({"prefix": "chunk", "entries": entries}).to_string();
+            parquet(vec![("chunk", Arc::new(data))], &[("spectrum_array_index", &index)])
+        };
+        let versioned = |version: &str| serde_json::json!({
+            "metadata": {
+                "run": {"default_data_processing_id": "convert"},
+                "software_list": [{"id": "mzpeak-convert", "version": version, "parameters":[{"accession":"MS:1000799","value":"mzpeak-convert"}]}],
+                "data_processing_method_list": [
+                    {"id":"convert", "methods": [
+                        {"software_reference":"mzpeak-convert", "parameters":[{"accession":"MS:1000530"}]}
+                    ]}
+                ]
+            }
+        });
+        assert!(historical_scale_writer(&versioned("0.17.2")));
+        assert!(!historical_scale_writer(&versioned("0.19.0-rc.1")));
+        assert!(!historical_scale_writer(&serde_json::json!({})));
+        let mut mislabeled = versioned("0.17.2");
+        mislabeled["metadata"]["software_list"][0]["parameters"][0]["value"] = serde_json::json!("other");
+        assert!(!historical_scale_writer(&mislabeled));
+        let mut ambiguous = versioned("0.17.2");
+        let methods = ambiguous["metadata"]["data_processing_method_list"][0]["methods"].as_array_mut().unwrap();
+        methods.push(serde_json::json!({"software_reference":"third_party", "parameters":[{"accession":"MS:1000530"}]}));
+        assert!(!historical_scale_writer(&ambiguous));
+
+        let entry = FileEntry::new("profile".into(), EntityType::Spectrum, DataKind::DataArray);
+        let inspect = |data: &[u8], allowed| FooterRepair::inspect_reader(
+            ParquetRecordBatchReaderBuilder::try_new(bytes_of(data)).unwrap(), &entry, allowed);
+        let correctly_scaled_end = (0.5_f64 + 4.0 * 0.01).powi(2) / 0.0005;
+        let source = facet(correctly_scaled_end);
+        assert!(inspect(&source, false).is_err());
+        let inconsistent = facet(correctly_scaled_end + 1.0);
+        assert!(inspect(&inconsistent, true).is_err());
+
+        let tmp = std::env::temp_dir().join(format!("mzpc-legacy-grid-{}", std::process::id()));
+        let input = tmp.join("unpacked.mzpeak");
+        std::fs::create_dir_all(&input).unwrap();
+        std::fs::write(input.join(&entry.name), &inconsistent).unwrap();
+        let mut index = versioned("0.17.2");
+        index["files"] = serde_json::to_value([&entry]).unwrap();
+        std::fs::write(input.join("mzpeak_index.json"), index.to_string()).unwrap();
+        let destination = tmp.join("output.mzpeak");
+        std::fs::write(&destination, b"existing output").unwrap();
+        let error = run(&input, &destination, &FilterOpts::default()).unwrap_err();
+        assert!(format!("{error:#}").contains("square-root m/z grid disagrees"));
+        assert_eq!(std::fs::read(&destination).unwrap(), b"existing output");
+        assert!(!destination.with_extension("mzpeak.tmp").exists());
+        std::fs::remove_dir_all(&tmp).unwrap();
+
+        let repair = inspect(&source, true).unwrap();
+        assert!(repair.square_root_scale.is_some());
+        let rewritten = repair.copy_or_repair(&source).unwrap();
+        assert!(inspect(&rewritten, false).unwrap().square_root_scale.is_none());
+        let read = |data: &[u8]| ParquetRecordBatchReaderBuilder::try_new(bytes_of(data))
+            .unwrap().build().unwrap().next().unwrap().unwrap();
+        let before = read(&source);
+        let after = read(&rewritten);
+        let old = before.column(0).as_struct();
+        let new = after.column(0).as_struct();
+        for (child, left) in old.column_names().iter().zip(old.columns()) {
+            if *child != "renamed_primary" {
+                assert_eq!(Some(left), new.column_by_name(child));
+            }
+        }
+        let primary = new.column_by_name("renamed_primary").unwrap().as_struct();
+        let params = primary.column_by_name("parameters").unwrap().as_list::<i32>().value(0);
+        assert_eq!(params.as_primitive::<Float64Type>().values().as_ref(), &[0.5, 0.01, 0.0005]);
+    }
+
+    #[test]
     fn legacy_bruker_grid_upgrade_keeps_coefficients_and_refuses_ambiguous_rows() {
         use arrow::datatypes::{Float64Type, UInt32Type};
         let facet = |coefficients: Vec<f64>, hi: Option<f64>, encoding: Option<&str>| {
@@ -2976,13 +3256,13 @@ mod tests {
         ] {
             let bytes = facet(params, hi, encoded);
             let builder = ParquetRecordBatchReaderBuilder::try_new(bytes_of(&bytes)).unwrap();
-            assert!(FooterRepair::inspect_reader(builder, &entry).is_err());
+            assert!(FooterRepair::inspect_reader(builder, &entry, false).is_err());
         }
         let original = facet(coefficients, Some(130.0), codec);
         let builder = ParquetRecordBatchReaderBuilder::try_new(bytes_of(&original)).unwrap();
         let before = builder.build().unwrap().next().unwrap().unwrap();
         let repair = FooterRepair::inspect_reader(
-            ParquetRecordBatchReaderBuilder::try_new(bytes_of(&original)).unwrap(), &entry).unwrap();
+            ParquetRecordBatchReaderBuilder::try_new(bytes_of(&original)).unwrap(), &entry, false).unwrap();
         assert!(repair.migrate_grid);
         let upgraded = repair.copy_or_repair(&original).unwrap();
         let builder = ParquetRecordBatchReaderBuilder::try_new(bytes_of(&upgraded)).unwrap();

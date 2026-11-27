@@ -203,13 +203,14 @@ pub(crate) async fn load_indices_from<T: AsyncArchiveSource>(
         this.wavelength_spectra = Some(meta);
     }
 
-    let bundle = ReaderMetadata::new(
+    let mut bundle = ReaderMetadata::new(
         this.mz_metadata,
         this.spectra,
         this.chromatograms,
         this.wavelength_spectra,
     );
 
+    bundle.set_legacy_grid_producer(handle.file_index());
     Ok((bundle, this.query_index))
 }
 

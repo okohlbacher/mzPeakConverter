@@ -758,19 +758,39 @@ mod test {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[test_log::test]
     async fn test_local_opendal() -> io::Result<()> {
-        let mut cmd = match std::process::Command::new("miniserve").args([ ".", "--port", "8030"]).spawn() {
-            Ok(cmd) => cmd,
-            Err(e) => {
-                log::warn!("miniserve not installed, http client tests not run, {e}");
-                return Ok(())
+        struct Server(std::process::Child);
+        impl Drop for Server {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
             }
+        }
+        let socket = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let address = socket.local_addr()?;
+        drop(socket);
+        let child = std::process::Command::new("miniserve")
+            .args([".", "--interfaces", "127.0.0.1", "--port", &address.port().to_string()])
+            .stdout(std::process::Stdio::null()).spawn();
+        let mut server = match child {
+            Ok(child) => Server(child),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                log::warn!("miniserve not installed, skipping HTTP transport test");
+                return Ok(());
+            }
+            Err(e) => return Err(e),
         };
-        let handle = AsyncArchiveReader::<AsyncZipArchiveSource>::from_url("http://127.0.0.1:8030/small.mzpeak").await?;
-        let handle  = handle.archive;
-        // let op = opendal::Operator::from_uri("http://127.0.0.1:8030/").unwrap();
-        // let store = Arc::new(object_store_opendal::OpendalStore::new(op));
-        // let handle = AsyncZipArchiveSource::new(store, "/small.mzpeak".into()).await?;
-
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::net::TcpStream::connect(address).is_err() {
+            if let Some(status) = server.0.try_wait()? {
+                return Err(io::Error::other(format!("miniserve exited before accepting connections ({status})")));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "miniserve startup"));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let url = format!("http://{address}/small.mzpeak");
+        let handle = AsyncArchiveReader::<AsyncZipArchiveSource>::from_url(&url).await?.archive;
         for (i, f) in handle.file_names().iter().enumerate() {
             if f.ends_with(MzPeakArchiveType::SpectrumMetadata.tag_file_suffix()) {
                 let dataset = handle.read_index(i, None).await?;
@@ -786,7 +806,6 @@ mod test {
         let mut reader = handle.open_stream("mzpeak_index.json").await?;
         reader.read_to_string(&mut buf).await?;
         assert!(buf.len() > 0);
-        cmd.kill()?;
         Ok(())
     }
 }

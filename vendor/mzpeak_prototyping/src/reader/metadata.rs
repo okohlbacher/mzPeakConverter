@@ -270,6 +270,24 @@ impl ReaderMetadata {
         }
     }
 
+    pub(crate) fn set_legacy_grid_producer(&mut self, metadata: &crate::archive::FileIndex) {
+        let metadata = &metadata.metadata;
+        if crate::grid::legacy_square_root_producer(
+            metadata.get("run"),
+            metadata.get("data_processing_method_list"),
+            metadata.get("software_list"),
+        ) {
+            Arc::make_mut(&mut self.spectra.array_indices).legacy_square_root = true;
+            if let Some(peaks) = self.spectra.peak_indices.as_mut() {
+                Arc::make_mut(&mut peaks.array_indices).legacy_square_root = true;
+            }
+            Arc::make_mut(&mut self.chromatograms.array_indices).legacy_square_root = true;
+            if let Some(wavelength) = self.wavelength_spectra.as_mut() {
+                Arc::make_mut(&mut wavelength.array_indices).legacy_square_root = true;
+            }
+        }
+    }
+
     pub fn model_deltas_for(&self, index: usize) -> Option<RegressionDeltaModel<f64>> {
         self.spectra
             .mz_model_deltas
@@ -737,13 +755,14 @@ pub(crate) fn load_indices_from<T: ArchiveSource>(
         this.wavelength_spectra = Some(meta);
     }
 
-    let bundle = ReaderMetadata::new(
+    let mut bundle = ReaderMetadata::new(
         this.mz_metadata,
         this.spectra,
         this.chromatograms,
         this.wavelength_spectra,
     );
 
+    bundle.set_legacy_grid_producer(handle.file_index());
     log::trace!("Finished loading reader metadata");
     Ok((bundle, this.query_index))
 }

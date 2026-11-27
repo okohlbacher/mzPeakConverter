@@ -1406,6 +1406,7 @@ pub struct ArrayIndex {
     pub prefix: String,
     /// The collection of array index entries
     entries: Vec<ArrayIndexEntry>,
+    pub(crate) legacy_square_root: bool,
 }
 
 impl ArrayIndex {
@@ -1413,6 +1414,7 @@ impl ArrayIndex {
         Self {
             prefix,
             entries: entries.into_values().collect(),
+            legacy_square_root: false,
         }
     }
 
@@ -1494,6 +1496,7 @@ impl From<SerializedArrayIndex> for ArrayIndex {
         Self {
             prefix: value.prefix,
             entries,
+            legacy_square_root: false,
         }
     }
 }
