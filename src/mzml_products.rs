@@ -8,14 +8,9 @@
 //! (`SpectrumBuilder::append_products`); the mzML exports put them back with [`Splice`], a byte
 //! sink under mzdata's writer, which also has no field to write them from.
 //!
-//! What is kept: each `<product>` with one `<isolationWindow>` stating the target m/z (MS:1000827)
-//! and either both offsets (MS:1000828, MS:1000829) or neither, in m/z (MS:1000040). The values
-//! are stored as the archive's float32 columns, offsets as stated (no bounds arithmetic), and
-//! written back as the shortest decimal of that float32. Anything else a product states — another
-//! term, a `userParam`, a param group reference, one offset alone, no target, another unit — is
-//! refused with an error naming the spectrum: nothing in the archive's window or the mzML export
-//! would hold it. No product is tied to a precursor (`precursor_index` is null): mzML states no
-//! such relation.
+//! Target and offsets are independent, optional m/z fields. Parameters and explicit precursor
+//! relationships travel with the products. mzML has no native product-to-precursor link or
+//! product-level parameter list, so an isolation-window user parameter carries those fields.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -24,28 +19,60 @@ use std::path::Path;
 use std::rc::Rc;
 
 use anyhow::{anyhow, bail, Context, Result};
-use mzdata::spectrum::{IsolationWindow, IsolationWindowState, Product};
+use mzpeak_prototyping::{
+    param::{LiteralCvParam, MOBILITY_WINDOW_DERIVATION, carry_precursor_window_param, precursor_mobility_accession},
+    reader::{ProductParameter, SpectrumProduct},
+};
 use quick_xml::events::{BytesStart, Event};
 
 use crate::mzml_isolation::find;
 use crate::mzml_refs::value;
 
-/// One product's isolation window, as stored: target and offsets in m/z.
-#[derive(Debug, Clone, Copy, PartialEq)]
+const LITERAL_PARAMETER: &str = "mzPeak product parameter";
+const PRODUCT_METADATA: &str = "mzPeak product metadata";
+
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct ProductMetadata {
+    precursor_id: Option<String>,
+    absent_window: bool,
+    parameters: Vec<ProductParameter>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Window {
-    pub target: f64,
-    pub offsets: Option<(f64, f64)>,
+    pub present: bool,
+    pub target: Option<f64>,
+    pub lower: Option<f64>,
+    pub upper: Option<f64>,
+    pub parameters: Vec<ProductParameter>,
+    metadata: ProductMetadata,
 }
 
 impl Window {
-    /// The window as the writer's product builder takes it: offsets stated go in as offsets
-    /// (`Offset` state, written as given), a target alone as a window of unknown width.
-    pub fn product(&self) -> Product {
-        let w = match self.offsets {
-            Some((lo, hi)) => IsolationWindow::new(self.target as f32, lo as f32, hi as f32, IsolationWindowState::Offset),
-            None => IsolationWindow::new(self.target as f32, 0.0, 0.0, IsolationWindowState::Complete),
+    pub fn from_archive(product: SpectrumProduct, precursor_id: Option<String>) -> Self {
+        Self {
+            present: product.window_present,
+            target: product.target,
+            lower: product.lower_offset,
+            upper: product.upper_offset,
+            parameters: product.window_parameters,
+            metadata: ProductMetadata { precursor_id, parameters: product.parameters, ..Default::default() },
+        }
+    }
+
+    pub fn append_to(self, writer: &mut mzpeak_prototyping::writer::SpectrumBuilder) {
+        let row = SpectrumProduct {
+            source_index: 0,
+            precursor_index: None,
+            product_index: None,
+            window_present: self.present,
+            target: self.target,
+            lower_offset: self.lower,
+            upper_offset: self.upper,
+            parameters: self.metadata.parameters,
+            window_parameters: self.parameters,
         };
-        Product::new(w)
+        writer.append_product(&row, self.metadata.precursor_id.as_deref());
     }
 }
 
@@ -54,6 +81,7 @@ impl Window {
 #[derive(Debug, Default)]
 pub struct Captured {
     by_position: BTreeMap<usize, (String, Vec<Window>)>,
+    precursor_windows: BTreeMap<usize, (String, Vec<(usize, mzdata::Param)>)>,
 }
 
 impl Captured {
@@ -79,6 +107,32 @@ impl Captured {
         }
     }
 
+    pub fn attach_precursor_mobility(
+        &mut self,
+        position: usize,
+        spectrum: &mut mzdata::spectrum::SpectrumDescription,
+    ) -> Result<()> {
+        let Some((id, terms)) = self.precursor_windows.remove(&position) else {
+            return Ok(());
+        };
+        if id != spectrum.id {
+            bail!("spectrum {position} from the mobility window metadata has id {id:?}, got {:?}", spectrum.id);
+        }
+        for (index, param) in terms {
+            let Some(precursor) = spectrum.precursor.iter_mut().nth(index) else {
+                bail!("spectrum {id:?} has no precursor {index} for its ion mobility isolation window");
+            };
+            if !precursor.activation.params.contains(&param) {
+                precursor.activation.params.push(param);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn remaining_precursor_windows(&self) -> usize {
+        self.precursor_windows.len()
+    }
+
     /// The products of spectra never taken (spectra after a `MZPC_MAX_SPECTRA` cap, or one
     /// skipped): `(spectra, products)`.
     pub fn left(&self) -> (usize, usize) {
@@ -86,11 +140,12 @@ impl Captured {
     }
 }
 
-/// Every spectrum's products in the mzML or imzML at `path`; none when the file never mentions
-/// `<productList` (one byte scan, no XML parse).
+/// Capture product windows and precursor mobility terms with the same streamed XML pass.
 pub fn read(path: &Path) -> Result<Captured> {
-    let [mentioned] = crate::imaging::file_mentions(path, ["<productList"]).with_context(|| format!("reading {}", path.display()))?;
-    if !mentioned {
+    let mentioned = crate::imaging::file_mentions(path, [
+        "productList", "MS:1004014", "MS:1004015", "MS:1004016",
+    ]).with_context(|| format!("reading {}", path.display()))?;
+    if !mentioned.into_iter().any(|present| present) {
         return Ok(Captured::default());
     }
     let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
@@ -100,9 +155,8 @@ pub fn read(path: &Path) -> Result<Captured> {
 /// Where the pass stands inside a spectrum's product list.
 #[derive(Default)]
 struct Open {
-    product: Option<Vec<(String, String, Option<String>)>>,
+    product: Option<Window>,
     in_window: bool,
-    windows: usize,
 }
 
 fn parse(input: impl io::BufRead) -> Result<Captured> {
@@ -113,14 +167,24 @@ fn parse(input: impl io::BufRead) -> Result<Captured> {
     let mut spectrum: Option<(usize, String)> = None;
     let mut position = 0usize;
     let mut list: Option<(Vec<Window>, Open)> = None;
+    let mut groups: BTreeMap<String, Vec<ProductParameter>> = BTreeMap::new();
+    let mut group: Option<String> = None;
+    let mut next_precursor = 0;
+    let mut precursor = None;
+    let mut precursor_window = false;
     loop {
         let event = reader.read_event_into(&mut buf).context("parsing the source's spectrum product lists")?;
         let (e, empty) = match &event {
             Event::Start(e) => (Some(e.clone()), false),
             Event::Empty(e) => (Some(e.clone()), true),
             Event::End(e) => {
-                match e.name().as_ref() {
-                    b"spectrum" => spectrum = None,
+                match e.local_name().as_ref() {
+                    b"referenceableParamGroup" => group = None,
+                    b"spectrum" => {
+                        spectrum = None;
+                        next_precursor = 0;
+                    }
+                    b"precursor" => precursor = None,
                     b"productList" if spectrum.is_some() => {
                         let (windows, _) = list.take().expect("a product list is open");
                         let (at, id) = spectrum.clone().expect("checked");
@@ -128,11 +192,11 @@ fn parse(input: impl io::BufRead) -> Result<Captured> {
                     }
                     b"product" => {
                         if let Some((windows, open)) = list.as_mut() {
-                            let id = &spectrum.as_ref().expect("in a spectrum").1;
-                            windows.push(window(id, open)?);
+                            windows.extend(open.product.take());
                         }
                     }
                     b"isolationWindow" => {
+                        precursor_window = false;
                         if let Some((_, open)) = list.as_mut() {
                             open.in_window = false;
                         }
@@ -150,13 +214,42 @@ fn parse(input: impl io::BufRead) -> Result<Captured> {
             }
         };
         let e = e.expect("start or empty");
-        let name = e.name().as_ref().to_vec();
-        match name.as_slice() {
+        let local = e.local_name();
+        let name = local.as_ref();
+        match name {
+            b"referenceableParamGroup" if !empty && spectrum.is_none() => {
+                group = value(&e, b"id");
+                if let Some(id) = &group {
+                    groups.entry(id.clone()).or_default();
+                }
+            }
+            b"cvParam" | b"userParam" if group.is_some() => {
+                groups.get_mut(group.as_ref().unwrap()).unwrap().push(read_parameter(&e, name == b"cvParam"));
+            }
             b"spectrum" => {
                 spectrum = Some((position, value(&e, b"id").unwrap_or_default()));
                 position += 1;
                 if empty {
                     spectrum = None;
+                }
+            }
+            b"precursor" if spectrum.is_some() => {
+                precursor = (!empty).then_some(next_precursor);
+                next_precursor += 1;
+            }
+            b"isolationWindow" if precursor.is_some() => precursor_window = !empty,
+            b"cvParam" | b"userParam" | b"referenceableParamGroupRef" if precursor_window => {
+                let (at, id) = spectrum.as_ref().expect("precursor window belongs to a spectrum");
+                let params = if name == b"referenceableParamGroupRef" {
+                    value(&e, b"ref").and_then(|id| groups.get(&id).cloned()).unwrap_or_default()
+                } else {
+                    vec![read_parameter(&e, name == b"cvParam")]
+                };
+                for p in params {
+                    if let Some(param) = precursor_window_param(p, id)? {
+                        out.precursor_windows.entry(*at).or_insert_with(|| (id.clone(), Vec::new()))
+                            .1.push((precursor.expect("a precursor window is active"), param));
+                    }
                 }
             }
             b"productList" if spectrum.is_some() => {
@@ -169,8 +262,12 @@ fn parse(input: impl io::BufRead) -> Result<Captured> {
             }
             _ if list.is_some() => {
                 let id = &spectrum.as_ref().expect("in a spectrum").1;
-                let (_, open) = list.as_mut().expect("checked");
-                child(id, &name, &e, empty, open)?;
+                let (windows, open) = list.as_mut().expect("checked");
+                if name == b"product" && empty {
+                    windows.push(Window::default());
+                } else {
+                    child(id, name, &e, empty, open, &groups)?;
+                }
             }
             _ => {}
         }
@@ -178,75 +275,127 @@ fn parse(input: impl io::BufRead) -> Result<Captured> {
     }
 }
 
-/// One element inside a spectrum's `<productList>`.
-fn child(id: &str, name: &[u8], e: &BytesStart, empty: bool, open: &mut Open) -> Result<()> {
-    let refuse = |what: String| anyhow!("spectrum {id:?}: its productList states {what}, which the archive's product window does not hold: refused");
+fn precursor_window_param(p: ProductParameter, id: &str) -> Result<Option<mzdata::Param>> {
+    let value = if p.accession.as_deref().is_some_and(precursor_mobility_accession) {
+        let value = p.value.as_f64().or_else(|| p.value.as_str().and_then(|s| s.trim().parse().ok()));
+        let Some(value) = value.filter(|n| n.is_finite()) else {
+            bail!("spectrum {id:?} has an invalid precursor mobility isolation term {:?}: {}", p.accession, p.value);
+        };
+        mzdata::params::Value::Float(value)
+    } else if p.accession.is_none() && p.name == MOBILITY_WINDOW_DERIVATION {
+        mzdata::params::Value::String(p.value.as_str().unwrap_or_default().to_owned())
+    } else {
+        return Ok(None);
+    };
+    let literal = LiteralCvParam { name: p.name, accession: p.accession, unit: p.unit };
+    Ok(Some(carry_precursor_window_param(literal, value)))
+}
+
+fn read_parameter(e: &BytesStart, controlled: bool) -> ProductParameter {
+    let text = value(e, b"value");
+    let value = match (value(e, b"type").as_deref(), text) {
+        (_, None) => serde_json::Value::Null,
+        (Some("xsd:boolean" | "xs:boolean"), Some(v)) => match v.as_str() {
+            "true" | "1" => true.into(),
+            "false" | "0" => false.into(),
+            _ => v.into(),
+        },
+        (Some("xsd:long" | "xsd:int" | "xsd:integer" | "xs:long" | "xs:int" | "xs:integer"), Some(v)) => {
+            v.parse::<i64>().map_or_else(|_| v.into(), Into::into)
+        }
+        (Some("xsd:double" | "xsd:float" | "xs:double" | "xs:float"), Some(v)) => {
+            v.parse::<f64>().ok().and_then(serde_json::Number::from_f64).map_or_else(|| v.into(), Into::into)
+        }
+        (_, Some(v)) => v.into(),
+    };
+    ProductParameter {
+        name: crate::mzml_refs::value(e, b"name").unwrap_or_default(),
+        accession: controlled.then(|| crate::mzml_refs::value(e, b"accession")).flatten(),
+        unit: crate::mzml_refs::value(e, b"unitAccession"),
+        value,
+    }
+}
+
+/// One element inside a spectrum's product list.
+fn child(
+    id: &str,
+    name: &[u8],
+    e: &BytesStart,
+    empty: bool,
+    open: &mut Open,
+    groups: &BTreeMap<String, Vec<ProductParameter>>,
+) -> Result<()> {
     match name {
-        b"product" => {
-            open.product = Some(Vec::new());
-            open.windows = 0;
-            if empty {
-                return Err(refuse("a product without an isolationWindow".into()));
-            }
-        }
+        b"product" => open.product = Some(Window::default()),
         b"isolationWindow" if open.product.is_some() => {
-            open.windows += 1;
-            if open.windows > 1 {
-                return Err(refuse("a product with two isolationWindows".into()));
+            let window = open.product.as_mut().unwrap();
+            if window.present {
+                bail!("spectrum {id:?} has a product with two isolation windows");
             }
+            window.present = true;
             open.in_window = !empty;
-            if empty {
-                return Err(refuse("an empty isolationWindow".into()));
+        }
+        b"cvParam" | b"userParam" if open.in_window => {
+            let p = read_parameter(e, name == b"cvParam");
+            let window = open.product.as_mut().unwrap();
+            if p.accession.is_none() && p.unit.is_none() {
+                if let Some(text) = p.value.as_str() {
+                    if p.name == PRODUCT_METADATA {
+                        if let Ok(meta) = serde_json::from_str::<ProductMetadata>(text) {
+                            window.present = !meta.absent_window;
+                            window.metadata = meta;
+                            return Ok(());
+                        }
+                    }
+                    if p.name == LITERAL_PARAMETER {
+                        if let Ok(literal) = serde_json::from_str::<ProductParameter>(text) {
+                            window.parameters.push(literal);
+                            return Ok(());
+                        }
+                    }
+                }
+                // The general mzML compatibility pass encodes foreign vocabulary bindings
+                // before handing the XML to mzdata. Product parameters keep those fields.
+                if let Some(binding) = p.name.strip_prefix("mzPeak literal CV ") {
+                    if let Ok(mut literal) = serde_json::from_str::<ProductParameter>(binding) {
+                        literal.value = p.value;
+                        capture_parameter(window, literal);
+                        return Ok(());
+                    }
+                }
+            }
+            capture_parameter(window, p);
+        }
+        b"referenceableParamGroupRef" if open.in_window => {
+            let group = value(e, b"ref").unwrap_or_default();
+            let params = groups.get(&group).ok_or_else(|| anyhow!("spectrum {id:?} references unknown product parameter group {group:?}"))?;
+            let window = open.product.as_mut().unwrap();
+            for p in params {
+                capture_parameter(window, p.clone());
             }
         }
-        b"cvParam" if open.in_window => {
-            let acc = value(e, b"accession").unwrap_or_default();
-            let v = value(e, b"value").unwrap_or_default();
-            let unit = value(e, b"unitAccession");
-            open.product.as_mut().expect("in a product").push((acc, v, unit));
-        }
-        other => {
-            let tag = String::from_utf8_lossy(other);
-            let what = match value(e, b"accession").or_else(|| value(e, b"name")).or_else(|| value(e, b"ref")) {
-                Some(n) => format!("<{tag}> {n:?}"),
-                None => format!("<{tag}>"),
-            };
-            return Err(refuse(what));
-        }
+        _ => bail!("spectrum {id:?} has an unexpected element <{}> in its product list", String::from_utf8_lossy(name)),
     }
     Ok(())
 }
 
-/// The window of the product that just closed.
-fn window(id: &str, open: &mut Open) -> Result<Window> {
-    let params = open.product.take().unwrap_or_default();
-    let refuse = |what: String| anyhow!("spectrum {id:?}: a product states {what}, which the archive's product window does not hold: refused");
-    if open.windows == 0 {
-        return Err(refuse("no isolationWindow".into()));
-    }
-    let (mut target, mut lower, mut upper) = (None, None, None);
-    for (acc, v, unit) in params {
-        let slot = match acc.as_str() {
-            "MS:1000827" => &mut target,
-            "MS:1000828" => &mut lower,
-            "MS:1000829" => &mut upper,
-            _ => return Err(refuse(format!("the term {acc:?}"))),
-        };
-        if unit.as_deref().is_some_and(|u| u != "MS:1000040") {
-            return Err(refuse(format!("{acc} in {}", unit.unwrap_or_default())));
-        }
-        let x: f32 = v.trim().parse().map_err(|_| refuse(format!("{acc} = {v:?}, not a number")))?;
-        if !x.is_finite() || slot.replace(x as f64).is_some() {
-            return Err(refuse(format!("{acc} twice or not finite")));
-        }
-    }
-    let target = target.ok_or_else(|| refuse("no isolation window target m/z (MS:1000827)".into()))?;
-    let offsets = match (lower, upper) {
-        (Some(l), Some(u)) => Some((l, u)),
-        (None, None) => None,
-        _ => return Err(refuse("one isolation window offset without the other".into())),
+fn capture_parameter(window: &mut Window, p: ProductParameter) {
+    let slot = match p.accession.as_deref() {
+        Some("MS:1000827") => Some(&mut window.target),
+        Some("MS:1000828") => Some(&mut window.lower),
+        Some("MS:1000829") => Some(&mut window.upper),
+        _ => None,
     };
-    Ok(Window { target, offsets })
+    if let Some(slot) = slot.filter(|_| matches!(p.unit.as_deref(), None | Some("MS:1000040"))) {
+        if slot.is_none() {
+            let parsed = p.value.as_str().and_then(|v| v.trim().parse::<f64>().ok()).or_else(|| p.value.as_f64());
+            if let Some(v) = parsed.filter(|x| x.is_finite() && (*x as f32).is_finite()) {
+                *slot = Some(v as f32 as f64);
+                return;
+            }
+        }
+    }
+    window.parameters.push(p);
 }
 
 /// A stored value as mzML text: the shortest decimal of the float32 the archive holds (or of the
@@ -266,19 +415,61 @@ fn param(acc: &str, name: &str, x: f64) -> String {
     )
 }
 
+fn escaped(value: &str) -> String {
+    quick_xml::escape::escape(value).replace('\n', "&#10;").replace('\r', "&#13;").replace('\t', "&#9;")
+}
+
+fn user_param(name: &str, value: &str) -> String {
+    format!("<userParam name=\"{}\" value=\"{}\"/>", escaped(name), escaped(value))
+}
+
+fn parameter(p: &ProductParameter) -> String {
+    if p.unit.is_none() && !matches!(p.name.as_str(), PRODUCT_METADATA | LITERAL_PARAMETER) {
+        if let Some(v) = p.value.as_str() {
+            if let Some(acc) = p.accession.as_deref().filter(|a| a.starts_with("MS:") || a.starts_with("UO:")) {
+                let cv = acc.split_once(':').unwrap().0;
+                return format!("<cvParam cvRef=\"{cv}\" accession=\"{}\" name=\"{}\" value=\"{}\"/>",
+                    escaped(acc), escaped(&p.name), escaped(v));
+            }
+            if p.accession.is_none() {
+                return user_param(&p.name, v);
+            }
+        }
+    }
+    // Other namespaces and types may lack a usable declaration or textual mzML equivalent.
+    user_param(LITERAL_PARAMETER, &serde_json::to_string(p).expect("serializing product parameter"))
+}
+
 /// A spectrum's `<productList>` element.
 pub fn xml(windows: &[Window]) -> String {
     let mut s = format!("<productList count=\"{}\">\n", windows.len());
     for w in windows {
-        s.push_str("  <product>\n    <isolationWindow>\n      ");
-        s.push_str(&param("MS:1000827", "isolation window target m/z", w.target));
-        if let Some((lo, hi)) = w.offsets {
-            s.push_str("\n      ");
-            s.push_str(&param("MS:1000828", "isolation window lower offset", lo));
-            s.push_str("\n      ");
-            s.push_str(&param("MS:1000829", "isolation window upper offset", hi));
+        let carrier = w.metadata.precursor_id.is_some() || !w.metadata.parameters.is_empty();
+        if !w.present && !carrier {
+            s.push_str("<product/>\n");
+            continue;
         }
-        s.push_str("\n    </isolationWindow>\n  </product>\n");
+        s.push_str("<product><isolationWindow>\n");
+        for (acc, name, value) in [
+            ("MS:1000827", "isolation window target m/z", w.target),
+            ("MS:1000828", "isolation window lower offset", w.lower),
+            ("MS:1000829", "isolation window upper offset", w.upper),
+        ] {
+            if let Some(value) = value {
+                s.push_str(&param(acc, name, value));
+            }
+        }
+        let (cv, user): (Vec<_>, Vec<_>) = w.parameters.iter().map(parameter)
+            .partition(|xml| xml.starts_with("<cvParam "));
+        for p in cv.into_iter().chain(user) {
+            s.push_str(&p);
+        }
+        if carrier {
+            let mut metadata = w.metadata.clone();
+            metadata.absent_window = !w.present;
+            s.push_str(&user_param(PRODUCT_METADATA, &serde_json::to_string(&metadata).expect("serializing product metadata")));
+        }
+        s.push_str("</isolationWindow></product>\n");
     }
     s.push_str("</productList>\n");
     s
@@ -449,8 +640,8 @@ mod tests {
         assert_eq!(c.count(), 3);
         let a = c.take(0, "a&1").unwrap().unwrap();
         assert_eq!(a, vec![
-            Window { target: 300.25f32 as f64, offsets: Some((0.35f32 as f64, 0.5)) },
-            Window { target: 412.7f32 as f64, offsets: None },
+            Window { present: true, target: Some(300.25), lower: Some(0.35f32 as f64), upper: Some(0.5), ..Default::default() },
+            Window { present: true, target: Some(412.7f32 as f64), ..Default::default() },
         ]);
         assert!(c.take(1, "b").unwrap().is_none());
         assert!(c.take(2, "x").is_err(), "an id mismatch is refused");
@@ -461,21 +652,22 @@ mod tests {
     }
 
     #[test]
-    fn refuses_what_the_window_cannot_hold() {
-        for bad in [
-            r#"<cvParam accession="MS:1000827" value="1"/><userParam name="q3 note" value="x"/>"#,
-            r#"<cvParam accession="MS:1000827" value="1"/><cvParam accession="MS:1000828" value="1"/>"#,
-            r#"<cvParam accession="MS:1000828" value="1"/><cvParam accession="MS:1000829" value="1"/>"#,
-            r#"<cvParam accession="MS:1000827" value="1"/><cvParam accession="MS:1000500" value="1"/>"#,
-            r#"<cvParam accession="MS:1000827" value="1" unitAccession="UO:0000221"/>"#,
-            r#"<referenceableParamGroupRef ref="g"/><cvParam accession="MS:1000827" value="1"/>"#,
-        ] {
-            let doc = format!(r#"<spectrumList><spectrum id="s"><productList count="1"><product><isolationWindow>{bad}</isolationWindow></product></productList></spectrum></spectrumList>"#);
-            let e = parse(doc.as_bytes()).unwrap_err().to_string();
-            assert!(e.contains("\"s\"") && e.contains("refused"), "{bad}: {e}");
-        }
-        let doc = r#"<spectrumList><spectrum id="s"><productList count="1"><product/></productList></spectrum></spectrumList>"#;
-        assert!(parse(doc.as_bytes()).is_err());
+    fn reads_sparse_windows_and_group_parameters() {
+        let doc = r#"<referenceableParamGroup id="g"><userParam name="act" value="013"/></referenceableParamGroup>
+<spectrumList><spectrum id="s"><productList count="3"><product/><product><isolationWindow/></product>
+<product><isolationWindow><referenceableParamGroupRef ref="g"/>
+<cvParam accession="MS:1000828" value="1"/>
+<cvParam accession="CHMO:0000470" name="mass spectrometry" value="&amp;"/>
+</isolationWindow></product></productList></spectrum></spectrumList>"#;
+        let mut captured = parse(doc.as_bytes()).unwrap();
+        let w = captured.take(0, "s").unwrap().unwrap();
+        assert!(!w[0].present);
+        assert!(w[1].present && w[1].target.is_none());
+        assert_eq!(w[2].lower, Some(1.0));
+        assert_eq!(w[2].upper, None);
+        assert_eq!(w[2].parameters[0].value, "013");
+        assert_eq!(w[2].parameters[1].accession.as_deref(), Some("CHMO:0000470"));
+        assert_eq!(w[2].parameters[1].value, "&");
     }
 
     #[test]

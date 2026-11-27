@@ -3009,6 +3009,7 @@ fn convert_to_mzml(
         }
         // By the type's axis, not `!is_mass_spectrum()`: mzdata tests a type's direct parents only,
         // so MS:1000789 and MS:1000790, which ARE mass spectra, would count as something else.
+        products.attach_precursor_mobility(i, spec.description_mut())?;
         if let Some(p) = products.take(i, spec.id())? {
             queue.borrow_mut().push_back((written, mzml_products::xml(&p)));
         }
@@ -3073,6 +3074,10 @@ fn convert_to_mzml(
 /// (`capped`) those of the spectra left out are left out with them; otherwise one is a spectrum
 /// the lane never reached, and is refused rather than dropped.
 fn product_report(products: &mzml_products::Captured, capped: bool) -> Result<()> {
+    let remaining_windows = products.remaining_precursor_windows();
+    if remaining_windows > 0 && !capped {
+        bail!("ion mobility isolation windows remain unmatched for {remaining_windows} spectra");
+    }
     let (spectra, n) = products.left();
     if n == 0 && spectra == 0 {
         return Ok(());
@@ -3244,33 +3249,26 @@ fn filter_mzpeak_to_mzml(input: &Path, output: &Path, opts: &filter::FilterOpts)
     });
     let contents = archived.file_description().contents.clone();
     let scan_settings = archived.scan_settings().cloned().unwrap_or_default();
-    // The spectra's SRM/MRM products (`spectra_metadata_products`), by the spectrum's index;
-    // whatever a row states beyond the window an mzML product holds is refused, not dropped.
+    // Read the standard product columns. An archive-to-archive rewrite separately retains
+    // extension columns, which have no field in mzML's product schema.
     let stored_products = reader.spectrum_products().with_context(|| format!("reading the spectrum products of {}", input.display()))?;
     if !stored_products.uninterpreted.is_empty() {
-        bail!(
-            "{}: its spectrum products state {} beside the isolation window, which an mzML <product> cannot hold here: refused",
-            input.display(),
-            stored_products.uninterpreted.join(", ")
-        );
+        log::warn!("{}: spectrum product columns without an mzML representation: {}",
+            input.display(), stored_products.uninterpreted.join(", "));
     }
     let mut products_by_spectrum: std::collections::BTreeMap<u64, Vec<mzml_products::Window>> = Default::default();
-    for r in &stored_products.rows {
-        if let Some(parent) = r.precursor_index {
-            bail!(
-                "{}: a product of spectrum {} names precursor {parent}; an mzML <product> belongs to its spectrum and \
-                 cannot name one: refused",
-                input.display(),
-                r.source_index
-            );
-        }
-        let target = r.target.ok_or_else(|| anyhow!("{}: a product of spectrum {} has no isolation window target: refused", input.display(), r.source_index))?;
-        let offsets = match (r.lower_offset, r.upper_offset) {
-            (Some(l), Some(u)) => Some((l, u)),
-            (None, None) => None,
-            _ => bail!("{}: a product of spectrum {} has one isolation window offset without the other: refused", input.display(), r.source_index),
-        };
-        products_by_spectrum.entry(r.source_index).or_default().push(mzml_products::Window { target, offsets });
+    let parents: HashSet<_> = stored_products.rows.iter().filter_map(|r| r.precursor_index).collect();
+    let parent_ids: std::collections::HashMap<_, _> = if parents.is_empty() {
+        Default::default()
+    } else {
+        reader.get_index().iter().filter(|(_, i)| parents.contains(i)).map(|(id, i)| (*i, id.to_string())).collect()
+    };
+    for r in stored_products.rows {
+        let parent = r.precursor_index
+            .map(|i| parent_ids.get(&i).cloned()
+                .ok_or_else(|| anyhow!("a product of spectrum {} references absent precursor {i}", r.source_index)))
+            .transpose()?;
+        products_by_spectrum.entry(r.source_index).or_default().push(mzml_products::Window::from_archive(r, parent));
     }
     // The imaging vocabulary as the archive declares it; an archive that states imaging terms
     // without declaring it — in its file content, in its scan settings, or as the pixel positions
@@ -6159,11 +6157,13 @@ fn convert_file(
         if let Some(a) = tdf_points.as_mut() {
             source_tally.add_not_handed_over(a.observe(entry.id(), counted));
         }
+        products.attach_precursor_mobility(n, entry.description_mut())?;
         let own_products = products.take(n, entry.id())?;
         writer.write_spectrum(&entry)?;
         if let Some(p) = own_products {
-            let p: Vec<_> = p.iter().map(mzml_products::Window::product).collect();
-            writer.spectrum_entry_buffer_mut().append_products(&p);
+            for product in p {
+                product.append_to(writer.spectrum_entry_buffer_mut());
+            }
         }
         n += 1;
     }

@@ -923,6 +923,19 @@ impl StructVisitor<mzdata::Param> for ParamBuilder {
     }
 }
 
+impl StructVisitor<crate::reader::ProductParameter> for ParamBuilder {
+    fn append_value(&mut self, item: &crate::reader::ProductParameter) -> bool {
+        self.curie.0.append_option(item.accession.as_deref());
+        self.name.append_value(&item.name);
+        self.unit.0.append_option(item.unit.as_deref());
+        let param: mzdata::Param = crate::param::MetaParam {
+            value: item.value.clone(),
+            ..Default::default()
+        }.into();
+        self.value.append_value(&param.value)
+    }
+}
+
 impl ArrayBuilder for ParamBuilder {
     fn len(&self) -> usize {
         self.name.len()
@@ -2795,7 +2808,7 @@ pub struct SpectrumBuilder {
     pub(crate) selected_ion: SelectedIonBuilder,
     /// VENDORED PATCH (mzPeakConverter, Draft 6): the SRM/MRM products (Q3 windows) of each
     /// spectrum. mzdata's `SpectrumDescription` has no products, so the caller hands them over with
-    /// [`SpectrumBuilder::append_products`] right after the spectrum. Same builder and schema as the
+    /// [`SpectrumBuilder::append_product`] right after the spectrum. Same builder and schema as the
     /// chromatogram products.
     product: ProductBuilder,
     product_index_counter: u64,
@@ -2904,17 +2917,22 @@ impl SpectrumBuilder {
         self.product.finish()
     }
 
-    /// The products of the spectrum appended last, in source order, `product_index` counting on
-    /// over the run. `precursor_index` is null: mzML ties a product to its spectrum, not to one of
-    /// the spectrum's precursors, so no relation is invented.
-    pub fn append_products(&mut self, products: &[mzdata::spectrum::Product]) {
-        let Some(source) = self.spectrum_index_counter.checked_sub(1) else {
-            return;
-        };
-        for p in products {
-            self.product.append_value(&(source, None, self.product_index_counter, p));
-            self.product_index_counter += 1;
-        }
+    /// Append the Q3 selections of the last spectrum. The caller supplies the precursor only
+    /// when the source explicitly stated it.
+    pub fn append_product(&mut self, product: &crate::reader::SpectrumProduct, precursor_id: Option<&str>) {
+        let Some(source) = self.spectrum_index_counter.checked_sub(1) else { return };
+        let precursor = precursor_id.and_then(|id| self.id_to_index.get(id)).copied();
+        self.product.source_index.append_value(source);
+        self.product.precursor_index.append_option(precursor);
+        self.product.product_index.append_value(self.product_index_counter);
+        let window = &mut self.product.isolation_window;
+        window.target.append_option(product.target.map(|v| v as f32));
+        window.lower_bound.append_option(product.lower_offset.map(|v| v as f32));
+        window.upper_bound.append_option(product.upper_offset.map(|v| v as f32));
+        window.parameters.append_iter(&product.window_parameters);
+        self.product.parameters.append_iter(&product.parameters);
+        self.product.window_validity.append(product.window_present);
+        self.product_index_counter += 1;
     }
 
     pub fn add_visitors_from(&mut self, visitors: SpectrumFieldVisitors) {
@@ -3405,12 +3423,27 @@ impl ArrayBuilder for ChromatogramDetailsBuilder {
 /// m/z was gone from the archive and from its mzML export. The schema is the spectrum products
 /// schema: `source_index` the chromatogram, `precursor_index` the precursor's (normally null),
 /// `product_index` 0-based over all rows, `isolation_window` the window.
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub struct ProductBuilder {
     source_index: UInt64Builder,
     precursor_index: UInt64Builder,
     product_index: UInt64Builder,
     isolation_window: IsolationWindowBuilder,
+    window_validity: arrow::array::NullBufferBuilder,
+    parameters: ParamListBuilder,
+}
+
+impl Default for ProductBuilder {
+    fn default() -> Self {
+        Self {
+            source_index: Default::default(),
+            precursor_index: Default::default(),
+            product_index: Default::default(),
+            isolation_window: Default::default(),
+            window_validity: arrow::array::NullBufferBuilder::new(0),
+            parameters: Default::default(),
+        }
+    }
 }
 
 impl ArrayBuilder for ProductBuilder {
@@ -3425,8 +3458,9 @@ impl ArrayBuilder for ProductBuilder {
             finish_it!(self.precursor_index),
             finish_it!(self.product_index),
             self.isolation_window.finish(),
+            self.parameters.finish(),
         ];
-        Arc::new(StructArray::new(fields.into(), arrays, None))
+        Self::finish_with_validity(fields, arrays, self.window_validity.finish())
     }
 
     fn finish_cloned(&self) -> ArrayRef {
@@ -3436,8 +3470,9 @@ impl ArrayBuilder for ProductBuilder {
             finish_cloned!(self.precursor_index),
             finish_cloned!(self.product_index),
             self.isolation_window.finish_cloned(),
+            self.parameters.finish_cloned(),
         ];
-        Arc::new(StructArray::new(fields.into(), arrays, None))
+        Self::finish_with_validity(fields, arrays, self.window_validity.finish_cloned())
     }
 
     anyways!();
@@ -3450,6 +3485,8 @@ impl StructVisitor<(u64, Option<u64>, u64, &mzdata::spectrum::Product)> for Prod
         self.precursor_index.append_option(*j);
         self.product_index.append_value(*k);
         self.isolation_window.append_value(&item.isolation_window);
+        self.parameters.append_empty();
+        self.window_validity.append_non_null();
         true
     }
 }
@@ -3461,6 +3498,7 @@ impl VisitorBase for ProductBuilder {
             field!("precursor_index", DataType::UInt64),
             field!("product_index", DataType::UInt64),
             field!("isolation_window", self.isolation_window.as_struct_type()),
+            self.parameters.fields().remove(0),
         ]
     }
 
@@ -3469,6 +3507,8 @@ impl VisitorBase for ProductBuilder {
         self.precursor_index.append_null();
         self.product_index.append_null();
         self.isolation_window.append_null();
+        self.parameters.append_null();
+        self.window_validity.append_null();
     }
 
     fn map_metadata_columns(&self) -> Vec<MetadataColumn> {
@@ -3478,6 +3518,21 @@ impl VisitorBase for ProductBuilder {
             cols.push(col);
         }
         cols
+    }
+}
+
+
+impl ProductBuilder {
+    fn finish_with_validity(
+        fields: Vec<FieldRef>,
+        mut arrays: Vec<ArrayRef>,
+        validity: Option<arrow::buffer::NullBuffer>,
+    ) -> ArrayRef {
+        if validity.is_some() {
+            let window = arrays[3].as_any().downcast_ref::<StructArray>().expect("isolation window struct");
+            arrays[3] = Arc::new(StructArray::new(window.fields().clone(), window.columns().to_vec(), validity));
+        }
+        Arc::new(StructArray::new(fields.into(), arrays, None))
     }
 }
 

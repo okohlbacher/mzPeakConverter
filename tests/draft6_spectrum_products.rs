@@ -2,7 +2,7 @@
 //! spectrum's SRM/MRM Q3 windows, which mzdata's mzML reader parses and drops, end to end —
 //! source mzML → archive → vendored reader → subset archive → exported mzML (and the direct
 //! mzML → mzML export) — with every id, window value, `product_index`, index offset and the file
-//! checksum checked. What the lanes cannot hold is refused, not dropped.
+//! checksum checked. Third-party extension columns are retained by archive rewrites.
 //!
 //! The source is `tiny_centroid_only.mzML` with product lists put into spectra 0 (one window) and 2
 //! (three: offsets, target only, offsets), and spectra 1 and 2 made MS2 so `--ms-level 2` keeps 1 and
@@ -299,9 +299,9 @@ fn with_products(archive: &Path, dst: &Path, table: &RecordBatch) {
 
 /// Third-party rows: a `precursor_index` naming a spectrum and a column this build does not know.
 /// A subset rewrite keeps both, the reference and `source_index` renumbered with the spectra, the
-/// product_index renumbered over the kept rows; an mzML export, which could hold neither, refuses.
+/// product_index renumbered over the kept rows. mzML uses a reversible precursor reference.
 #[test]
-fn third_party_rows_are_kept_by_a_rewrite_and_refused_by_an_mzml_export() {
+fn third_party_rows_are_kept_by_a_rewrite_and_projected_by_an_mzml_export() {
     let dir = scratch("third-party");
     let src = source(&dir);
     let archive = dir.join("full.mzpeak");
@@ -331,30 +331,61 @@ fn third_party_rows_are_kept_by_a_rewrite_and_refused_by_an_mzml_export() {
     let w = out.column_by_name("isolation_window").unwrap().as_any().downcast_ref::<StructArray>().unwrap().clone();
     assert_eq!(w.len(), 3);
 
-    for from in [&edited, &subset] {
-        let r = mzpc(from, &dir.join("refused.mzML"), &["--to", "mzml"]);
-        assert!(!r.status.success(), "{}: an mzML export of third-party products must be refused", from.display());
-        let log = String::from_utf8_lossy(&r.stderr);
-        assert!(log.contains("refused") && (log.contains("transition_name") || log.contains("names precursor")), "{log}");
+    for (i, from) in [&edited, &subset].into_iter().enumerate() {
+        let xml = dir.join(format!("export-{i}.mzML"));
+        ok(&mzpc(from, &xml, &["--to", "mzml"]));
+        let text = std::fs::read_to_string(&xml).unwrap();
+        assert!(text.contains("mzPeak product metadata") && text.contains(IDS[1]));
+        assert!(!text.contains("transition_name"));
+        assert_index_and_checksum("third-party export", &text);
+        let restored = dir.join(format!("restored-{i}.mzpeak"));
+        ok(&mzpc(&xml, &restored, &[]));
+        assert_eq!(rows(&restored), rows(from));
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A source product the archive cannot hold (a userParam on its window) is refused by every lane
-/// that reads it, not dropped.
+/// Sparse product windows and literal parameters survive both mzML lanes and archive rewrite.
 #[test]
-fn an_unholdable_source_product_is_refused() {
-    let dir = scratch("refused");
+fn sparse_windows_and_literal_parameters_survive_the_cli() {
+    let dir = scratch("sparse");
     let src = source(&dir);
-    let text = std::fs::read_to_string(&src).unwrap().replacen("</isolationWindow>", "<userParam name=\"Q3 note\" value=\"x\"/></isolationWindow>", 1);
-    let bad = dir.join("bad.mzML");
-    std::fs::write(&bad, text).unwrap();
-    for (out, extra) in [(dir.join("bad.mzpeak"), &[][..]), (dir.join("bad-out.mzML"), &["--to", "mzml"][..])] {
-        let r = mzpc(&bad, &out, extra);
-        assert!(!r.status.success(), "{}", out.display());
-        let log = String::from_utf8_lossy(&r.stderr);
-        assert!(log.contains("scan=19") && log.contains("refused"), "{log}");
-        assert!(!out.exists(), "no output left behind: {}", out.display());
+    let text = std::fs::read_to_string(&src).unwrap();
+    let text = text
+        .replacen(r#"<productList count="1">"#, r#"<productList count="3">"#, 1)
+        .replacen(r#"<cvParam cvRef="MS" accession="MS:1000829" name="isolation window upper offset" value="0.35" unitCvRef="MS" unitAccession="MS:1000040" unitName="m/z"/>"#, "", 1)
+        .replacen("</isolationWindow>", r#"<cvParam cvRef="CHMO" accession="CHMO:0000470" name="mass spectrometry" value="label &amp; 1"/><userParam name="Q3 note" value="013 &amp; 1"/></isolationWindow>"#, 1)
+        .replacen("</productList>", "<product/><product><isolationWindow/></product></productList>", 1);
+    let (start, _) = text.split_once("<cvList").unwrap();
+    let cv_list = &text[start.len()..];
+    let end = cv_list.find('>').unwrap();
+    let count_at = cv_list.find(r#"count=""#).unwrap() + 7;
+    let count_end = cv_list[count_at..end].find('"').unwrap() + count_at;
+    let count: usize = cv_list[count_at..count_end].parse().unwrap();
+    let text = text.replacen(&format!("count=\"{count}\""), &format!("count=\"{}\"", count + 1), 1)
+        .replacen("</cvList>", r#"<cv id="CHMO" fullName="Chemical Methods Ontology" version="2026-05-28" URI="https://purl.obolibrary.org/obo/chmo/releases/2026-05-28/chmo.owl"/></cvList>"#, 1);
+    std::fs::write(&src, text).unwrap();
+    let archive = dir.join("archive.mzpeak");
+    ok(&mzpc(&src, &archive, &[]));
+    let sparse = |path: &Path| MzPeakReader::new(path).unwrap().spectrum_products().unwrap().rows;
+    let expected = sparse(&archive);
+    assert_eq!((expected[0].lower_offset, expected[0].upper_offset), (Some(0.35f32 as f64), None));
+    assert_eq!(expected[0].window_parameters[0].accession.as_deref(), Some("CHMO:0000470"));
+    assert_eq!(expected[0].window_parameters[0].value, "label & 1");
+    assert_eq!(expected[0].window_parameters[1].name, "Q3 note");
+    assert_eq!(expected[0].window_parameters[1].value, "013 & 1");
+    assert!(!expected[1].window_present && expected[2].window_present);
+    assert_eq!(expected[2].target, None);
+
+    for (i, from) in [&src, &archive].into_iter().enumerate() {
+        let output = dir.join(format!("export-{i}.mzML"));
+        ok(&mzpc(from, &output, &["--to", "mzml"]));
+        let reimport = dir.join(format!("reimport-{i}.mzpeak"));
+        ok(&mzpc(&output, &reimport, &[]));
+        assert_eq!(sparse(&reimport), expected);
     }
+    let rewrite = dir.join("rewrite.mzpeak");
+    ok(&mzpc(&archive, &rewrite, &["--ms-level", "1,2"]));
+    assert_eq!(sparse(&rewrite), expected);
     let _ = std::fs::remove_dir_all(&dir);
 }

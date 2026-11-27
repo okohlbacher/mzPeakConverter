@@ -1423,9 +1423,8 @@ impl<
     /// (`spectra_metadata_products.parquet`) row by row, in table order; empty when the archive has
     /// none. mzdata's `SpectrumDescription` has no products, so they are handed over beside the
     /// spectra. The window is read as stored (target and offsets, no bounds arithmetic). Whatever a
-    /// row states that these fields do not hold — a non-empty `parameters` list, a column this
-    /// reader does not know with a value in it — is named in `uninterpreted`, for the caller to
-    /// refuse rather than drop.
+    /// row states in optional extension columns is named in `uninterpreted`. This projection
+    /// keeps standard parameter lists and their literal accession and unit strings.
     pub fn spectrum_products(&mut self) -> io::Result<SpectrumProducts> {
         use arrow::array::{Array, AsArray, ListArray, LargeListArray, StructArray};
         use arrow::datatypes::{DataType, Float64Type, UInt64Type};
@@ -1475,7 +1474,7 @@ impl<
                 }
             };
             for (name, col) in batch.schema().fields().iter().zip(batch.columns()) {
-                if !matches!(name.name().as_str(), "source_index" | "precursor_index" | "product_index" | "isolation_window") {
+                if !matches!(name.name().as_str(), "source_index" | "precursor_index" | "product_index" | "isolation_window" | "parameters") {
                     if (0..col.len()).any(|r| non_empty(col, r)) {
                         note(name.name().clone());
                     }
@@ -1483,7 +1482,7 @@ impl<
             }
             if let Some(w) = window {
                 for (f, col) in w.fields().iter().zip(w.columns()) {
-                    if !matches!(f.name().as_str(), "isolation_window_target" | "isolation_window_lower_offset" | "isolation_window_upper_offset")
+                    if !matches!(f.name().as_str(), "isolation_window_target" | "isolation_window_lower_offset" | "isolation_window_upper_offset" | "parameters")
                         && (0..col.len()).any(|r| w.is_valid(r) && non_empty(col, r))
                     {
                         note(format!("isolation_window.{}", f.name()));
@@ -1491,18 +1490,25 @@ impl<
                 }
             }
             let opt = |a: &Option<arrow::array::Float64Array>, r: usize| a.as_ref().filter(|a| a.is_valid(r)).map(|a| a.value(r));
+            let product_parameters = batch.column_by_name("parameters");
+            let window_parameters = child("parameters");
             for r in 0..batch.num_rows() {
                 if source.is_null(r) {
                     note("source_index (null)".into());
                     continue;
                 }
+                let window_present = window.is_some_and(|w| w.is_valid(r));
+                let window_parameters = if window_present { product_parameters_at(window_parameters.as_ref(), r)? } else { Vec::new() };
                 rows.push(SpectrumProduct {
                     source_index: source.value(r),
                     precursor_index: precursor.as_ref().filter(|a| a.is_valid(r)).map(|a| a.value(r)),
                     product_index: product.as_ref().filter(|a| a.is_valid(r)).map(|a| a.value(r)),
-                    target: opt(&target, r),
-                    lower_offset: opt(&lower, r),
-                    upper_offset: opt(&upper, r),
+                    window_present,
+                    target: window_present.then(|| opt(&target, r)).flatten(),
+                    lower_offset: window_present.then(|| opt(&lower, r)).flatten(),
+                    upper_offset: window_present.then(|| opt(&upper, r)).flatten(),
+                    parameters: product_parameters_at(product_parameters, r)?,
+                    window_parameters,
                 });
             }
         }
@@ -3159,12 +3165,73 @@ fn restore_processing_references(
 /// stored ([`MzPeakReader::spectrum_products`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpectrumProduct {
+    pub window_present: bool,
+    pub parameters: Vec<ProductParameter>,
+    pub window_parameters: Vec<ProductParameter>,
     pub source_index: u64,
     pub precursor_index: Option<u64>,
     pub product_index: Option<u64>,
     pub target: Option<f64>,
     pub lower_offset: Option<f64>,
     pub upper_offset: Option<f64>,
+}
+
+/// A registered or user-defined product parameter as stored on disk.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ProductParameter {
+    pub name: String,
+    pub accession: Option<String>,
+    pub unit: Option<String>,
+    #[serde(default)]
+    pub value: serde_json::Value,
+}
+
+fn product_parameters_at(
+    column: Option<&arrow::array::ArrayRef>,
+    row: usize,
+) -> io::Result<Vec<ProductParameter>> {
+    use arrow::array::{Array, AsArray};
+    use arrow::datatypes::{Float64Type, Int64Type};
+    let Some(column) = column.filter(|c| c.is_valid(row)) else { return Ok(Vec::new()) };
+    let list = column
+        .as_list_opt::<i32>()
+        .map(|a| a.value(row))
+        .or_else(|| column.as_list_opt::<i64>().map(|a| a.value(row)))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "product parameters must be a list"))?;
+    let params = list.as_struct_opt().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "product parameters must contain structs")
+    })?;
+    fn text(c: Option<&arrow::array::ArrayRef>, row: usize) -> Option<String> {
+        let c = c.filter(|c| c.is_valid(row))?;
+        c.as_string_opt::<i32>()
+            .map(|a| a.value(row))
+            .or_else(|| c.as_string_opt::<i64>().map(|a| a.value(row)))
+            .map(str::to_owned)
+    }
+    let values = params.column_by_name("value").and_then(|a| a.as_struct_opt());
+    let mut out = Vec::with_capacity(params.len());
+    for i in (0..params.len()).filter(|&i| params.is_valid(i)) {
+        let get = |name: &str| values.filter(|a| a.is_valid(i))
+            .and_then(|a| a.column_by_name(name)).filter(|a| a.is_valid(i));
+        let value = if let Some(v) = text(get("string"), i) {
+            v.into()
+        } else if let Some(v) = get("integer").and_then(|a| a.as_primitive_opt::<Int64Type>()) {
+            v.value(i).into()
+        } else if let Some(v) = get("float").and_then(|a| a.as_primitive_opt::<Float64Type>()) {
+            serde_json::Number::from_f64(v.value(i)).map_or_else(|| v.value(i).to_string().into(), Into::into)
+        } else if let Some(v) = get("boolean").and_then(|a| a.as_boolean_opt()) {
+            v.value(i).into()
+        } else {
+            serde_json::Value::Null
+        };
+        out.push(ProductParameter {
+            name: text(params.column_by_name("name"), i).unwrap_or_default(),
+            accession: text(params.column_by_name("accession"), i),
+            unit: text(params.column_by_name("unit"), i),
+            value,
+        });
+    }
+    Ok(out)
 }
 
 /// The spectrum products of an archive, and what its rows state that [`SpectrumProduct`] does not
