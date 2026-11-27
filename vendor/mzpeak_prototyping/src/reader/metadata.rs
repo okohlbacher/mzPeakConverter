@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     io,
     ops::Deref,
-    sync::{Arc, OnceLock},
+    sync::{Arc, OnceLock, atomic::{AtomicBool, Ordering}},
 };
 
 use crate::{
@@ -51,6 +51,9 @@ pub trait ReaderFacetMetadataLike {
         let (id, stored_index) = self.id_index().get_index(usize::try_from(index).ok()?)?;
         (index == stored_index).then_some(id)
     }
+    fn precursor_ambiguity_warning(&self) -> Option<&AtomicBool> {
+        None
+    }
     fn primary_metadata_map(&self) -> Option<&MetadataMapping>;
     fn precursor_metadata_map(&self) -> Option<&MetadataMapping>;
     fn scan_metadata_map(&self) -> Option<&MetadataMapping>;
@@ -63,6 +66,7 @@ pub struct SpectrumMetadataFacet {
     pub(crate) array_indices: Arc<ArrayIndex>,
     pub(crate) id_index: OffsetIndex,
     sparse_id_ordinals: OnceLock<HashMap<u64, usize, BuildIdentityHasher<u64>>>,
+    precursor_ambiguity_warned: Arc<AtomicBool>,
     pub(crate) mz_model_deltas: Vec<Option<Vec<f64>>>,
     pub(crate) auxiliary_array_counts: Vec<u32>,
     pub(crate) spectrum_metadata_map: Option<MetadataMapping>,
@@ -98,6 +102,10 @@ impl ReaderFacetMetadataLike for SpectrumMetadataFacet {
         });
         let ordinal = *sparse.get(&index)?;
         self.id_index.get_index(ordinal).map(|(id, _)| id)
+    }
+
+    fn precursor_ambiguity_warning(&self) -> Option<&AtomicBool> {
+        Some(&self.precursor_ambiguity_warned)
     }
 
     fn primary_metadata_map(&self) -> Option<&MetadataMapping> {
@@ -139,6 +147,7 @@ impl SpectrumMetadataFacet {
             array_indices: spectrum_array_indices,
             id_index: spectrum_id_index,
             sparse_id_ordinals: OnceLock::new(),
+            precursor_ambiguity_warned: Arc::new(AtomicBool::new(false)),
             mz_model_deltas,
             auxiliary_array_counts: spectrum_auxiliary_array_counts,
             spectrum_metadata_map,
@@ -1183,7 +1192,8 @@ impl<'a, T: ReaderFacetMetadataLike + 'a> SpectrumMetadataDecoder<'a, T> {
             .collect();
 
         self.precursors =
-            PrecursorSelectedIonAssembler::new(self.precursors, self.selected_ions).build();
+            PrecursorSelectedIonAssembler::new(self.precursors, self.selected_ions)
+                .build(self.metadata.precursor_ambiguity_warning());
 
         for Indexed(idx, scan) in self.scan_events {
             if let Some(i) = index_map.get(&idx).copied() {
@@ -1236,7 +1246,14 @@ impl PrecursorSelectedIonAssembler {
         Self { precursors, selected_ions }
     }
 
-    pub fn build(mut self) -> Vec<DoubleIndexed<Precursor>> {
+    pub fn build(mut self, warned: Option<&AtomicBool>) -> Vec<DoubleIndexed<Precursor>> {
+        let warn = |source, parent: Option<u64>, precursor_count, ion_count| {
+            if warned.is_some_and(|flag| !flag.swap(true, Ordering::Relaxed)) {
+                log::warn!(
+                    "Ambiguous legacy selected-ion ownership at source index {source}, parent {parent:?}:                      {precursor_count} compatible precursor rows and {ion_count} selected ions without                      enough information to assign every owner. Falling back to the first compatible precursor."
+                );
+            }
+        };
         let mut precursor_rows: HashMap<u64, Vec<usize>> = HashMap::new();
         let mut by_parent: HashMap<(u64, Option<u64>), Vec<usize>> = HashMap::new();
         for (row, precursor) in self.precursors.iter().enumerate() {
@@ -1263,18 +1280,32 @@ impl PrecursorSelectedIonAssembler {
             let key = (source, parent);
             let owner = if let Some(group) = by_parent.get(&key) {
                 let ordinal = seen_by_parent.entry(key).or_default();
-                let row = if group.len() == counts_by_parent[&key] { group[*ordinal] } else { group[0] };
+                let occurrence = *ordinal;
                 *ordinal += 1;
                 let hinted = ion.owner.and_then(|ordinal| rows.get(ordinal as usize).copied())
                     .filter(|&row| self.precursors[row].1 == parent);
-                hinted.or(Some(row))
+                let ion_count = counts_by_parent[&key];
+                if hinted.is_none() && group.len() > 1 && group.len() != ion_count {
+                    warn(source, parent, group.len(), ion_count);
+                }
+                hinted.or_else(|| Some(if group.len() == ion_count { group[occurrence] } else { group[0] }))
             } else if parent.is_some() {
-                positional.filter(|&row| self.precursors[row].1.is_none())
-                    .or_else(|| by_parent.get(&(source, None)).map(|group| group[0]))
+                positional.filter(|&row| self.precursors[row].1.is_none()).or_else(|| {
+                    let group = by_parent.get(&(source, None))?;
+                    if group.len() > 1 {
+                        warn(source, parent, group.len(), counts_by_parent[&key]);
+                    }
+                    group.first().copied()
+                })
             } else {
                 // Old archives may omit a key on the ion even though their
                 // precursor table states it.
-                positional.or_else(|| rows.first().copied())
+                positional.or_else(|| {
+                    if rows.len() > 1 {
+                        warn(source, parent, rows.len(), counts_by_parent[&key]);
+                    }
+                    rows.first().copied()
+                })
             };
 
             if let Some(row) = owner {
@@ -1305,13 +1336,35 @@ mod precursor_join_tests {
             ion(20, Some(0), 210.0), ion(20, Some(3), 220.0), ion(20, Some(99), 230.0),
             ion(30, Some(0), 300.0), ion(30, Some(3), 310.0), ion(30, Some(0), 320.0),
         ];
-        let output = PrecursorSelectedIonAssembler::new(precursors, ions).build();
+        let output = PrecursorSelectedIonAssembler::new(precursors, ions).build(None);
         let keys: Vec<_> = output.iter().map(|p| (p.0, p.1)).collect();
         let mz: Vec<Vec<_>> = output.iter().map(|p| p.2.ions.iter().map(|i| i.mz).collect()).collect();
         assert_eq!(keys, [(10, Some(0)), (10, None), (20, Some(0)), (20, Some(3)),
                           (20, Some(0)), (30, Some(3)), (30, Some(0))]);
         assert_eq!(mz, [vec![110.0], vec![100.0], vec![200.0], vec![220.0],
                         vec![210.0], vec![310.0], vec![300.0, 320.0]]);
+    }
+
+    #[test]
+    fn a_valid_owner_hint_suppresses_legacy_ambiguity() {
+        let precursors = vec![DoubleIndexed(10, None, Precursor::default()); 2];
+        let ion = |owner, mz| DoubleIndexed(10, None, SelectedIonMetadata {
+            ion: mzdata::spectrum::SelectedIon { mz, ..Default::default() }, owner,
+        });
+        let warned = AtomicBool::new(false);
+        let output = PrecursorSelectedIonAssembler::new(
+            precursors.clone(),
+            vec![ion(Some(0), 100.0), ion(Some(1), 200.0), ion(Some(1), 210.0)],
+        ).build(Some(&warned));
+        assert!(!warned.load(Ordering::Relaxed));
+        assert_eq!(output[0].2.ions.len(), 1);
+        assert_eq!(output[1].2.ions.len(), 2);
+        let output = PrecursorSelectedIonAssembler::new(
+            precursors,
+            vec![ion(None, 100.0), ion(Some(99), 200.0), ion(None, 210.0)],
+        ).build(Some(&warned));
+        assert!(warned.load(Ordering::Relaxed));
+        assert_eq!(output[0].2.ions.len(), 3);
     }
 }
 
@@ -1519,7 +1572,8 @@ impl<'a> ChromatogramMetadataDecoder<'a> {
 
         // This sorts the precursor list in addition to merging in the selected ions
         self.precursors =
-            PrecursorSelectedIonAssembler::new(self.precursors, self.selected_ions).build();
+            PrecursorSelectedIonAssembler::new(self.precursors, self.selected_ions)
+                .build(self.metadata.spectra.precursor_ambiguity_warning());
 
         // Row order, as for spectra: the order the writer was given them in.
         for DoubleIndexed(idx, _prec_idx, precursor) in self.precursors.into_iter() {

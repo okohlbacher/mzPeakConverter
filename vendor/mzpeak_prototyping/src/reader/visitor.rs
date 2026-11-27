@@ -2538,6 +2538,10 @@ impl<'a> MzSelectedIonVisitor<'a> {
             .zip(names.into_iter().enumerate())
             .filter(|(seen, _)| !seen)
         {
+            if colname == "selected_ion_index" {
+                // A row identifier, never an ownership FK or a scientific parameter.
+                continue;
+            }
             let mapping = self.metadata_map().traverse::<&str>(&[], colname);
             if colname == crate::param::PRECURSOR_ORDINAL_COLUMN
                 && mapping.is_some_and(|col| col.accession.is_none()
