@@ -26,11 +26,19 @@ import pyarrow.parquet as pq
 ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / "tools" / "check_draft6.py"
 SPEC = Path(os.environ.get("MZPEAK_SPEC", "/tmp/mzpeak-review-spec"))
-RUNS = Path(os.environ.get("MZPEAK_RUNS", "/tmp/mzpeak-review-runs"))
+BINARY = Path(os.environ.get("MZPEAK_CONVERT", ROOT / "target" / "release" / "mzpeak-convert")).resolve()
 sys.path.insert(0, str(TOOL.parent))
 import check_draft6  # noqa: E402
 
 U64 = pa.uint64()
+
+
+def cli_archive(directory, source, *options):
+    if not BINARY.is_file():
+        raise unittest.SkipTest(f"build the converter or set MZPEAK_CONVERT: {BINARY}")
+    archive = directory / "converted.mzpeak"
+    subprocess.run([BINARY, ROOT / "tests" / source, "-o", archive, *options], check=True, capture_output=True)
+    return archive
 
 
 def parquet_bytes(table, kv=None, page_index=True, stats=True):
@@ -459,14 +467,15 @@ is_a: UO:0000000
         self.assertEqual(run(good), 0)
         self.assertEqual(run(good, bad), 1)
 
-    # ---- real converter outputs, when present
-    @unittest.skipUnless((RUNS / "truncated.mzpeak").is_file(), "no review runs")
+    # ---- actual CLI outputs from the committed fixtures
     def test_real_truncated_fails(self):
-        self.assertFalse(check_draft6.check_archive(RUNS / "truncated.mzpeak", self.spec)["ok"])
+        archive = cli_archive(self.tmp, "fixtures/tiny.pwiz.1.1.mzML")
+        with archive.open("r+b") as stream:
+            stream.truncate(archive.stat().st_size // 2)
+        self.assertFalse(check_draft6.check_archive(archive, self.spec)["ok"])
 
-    @unittest.skipUnless((RUNS / "default.mzpeak").is_file(), "no review runs")
     def test_real_default_reports_counts(self):
-        r = check_draft6.check_archive(RUNS / "default.mzpeak", self.spec)
+        r = check_draft6.check_archive(cli_archive(self.tmp, "fixtures/tiny.pwiz.1.1.mzML"), self.spec)
         self.assertGreater(r["counts"].get("column_chunks_checked", 0), 0, r)
         self.assertGreater(r["counts"].get("members_hashed", 0), 0, r)
 
@@ -479,7 +488,6 @@ DELTA, BASIC, NPL, GRID, SLOF = "MS:1003089", "MS:1000576", "MS:1002312", "MS:10
 GRID_T = pa.struct([pa.field("grid_type", pa.large_string(), False),
                     pa.field("parameters", pa.large_list(pa.field("item", pa.float64(), False)), False),
                     pa.field("indices", pa.large_list(pa.field("item", pa.uint32(), False)), False)])
-RC2 = Path(os.environ.get("MZPEAK_RC2", "/tmp/mzpc-rc2-cross"))
 try:
     import pynumpress
 except ImportError:
@@ -740,7 +748,7 @@ class DeepSignal(unittest.TestCase):
         self.assertNotEqual(subprocess.run([sys.executable, str(TOOL), "--spec", str(SPEC), "--deep-max-chunks", "1", str(good)],
                                            capture_output=True).returncode, 0)
 
-    # ---- real CLI outputs (rc2 release archives), mutated in exactly one place
+    # ---- real CLI outputs, mutated in exactly one place
     def mutate_real(self, archive, member, fn):
         """Rewrite one Parquet member of a real archive via fn(chunk struct pylist cols) and repack."""
         out = self.tmp / ("mut-" + archive.name)
@@ -774,9 +782,8 @@ class DeepSignal(unittest.TestCase):
         cols["intensity"][r + 1] = cols["intensity"][r + 1] + [cols["intensity"][r][-1]]
         cols["intensity"][r] = cols["intensity"][r][:-1]
 
-    @unittest.skipUnless((RC2 / "rc2-writer-nonumpress.mzpeak").is_file(), "no rc2 release archives")
     def test_real_delta_archive(self):
-        a = RC2 / "rc2-writer-nonumpress.mzpeak"
+        a = cli_archive(self.tmp, "data/small.RAW", "--no-numpress")
         self.assertDeepPass(check_draft6.check_archive(a, self.spec, deep=True))
         m = self.mutate_real(a, "spectra_data.parquet", self.shift_one_point)
         self.assertTrue(check_draft6.check_archive(m, self.spec)["ok"], "control: the shallow gate accepts the shift")
@@ -787,9 +794,8 @@ class DeepSignal(unittest.TestCase):
                              lambda c: c["mz_chunk_end"].__setitem__(5, c["mz_chunk_end"][5] + 1e-3))
         self.assertDeepFails(check_draft6.check_archive(m, self.spec, deep=True), "deep_end")
 
-    @unittest.skipUnless((RC2 / "rc2-writer-default.mzpeak").is_file(), "no rc2 release archives")
     def test_real_numpress_archive(self):
-        a = RC2 / "rc2-writer-default.mzpeak"
+        a = cli_archive(self.tmp, "data/small.RAW")
         r = check_draft6.check_archive(a, self.spec, deep=True)
         if pynumpress is None:
             self.assertIncomplete(r, "numpress_decoder_unavailable")
@@ -805,9 +811,8 @@ class DeepSignal(unittest.TestCase):
                              lambda c: c["mz_chunk_end"].__setitem__(7, c["mz_chunk_end"][7] + 1e-3))
         self.assertDeepFails(check_draft6.check_archive(m, self.spec, deep=True), "deep_end")
 
-    @unittest.skipUnless((RC2 / "rc2-writer-point.mzpeak").is_file(), "no rc2 release archives")
     def test_real_point_archive_is_not_applicable(self):
-        r = check_draft6.check_archive(RC2 / "rc2-writer-point.mzpeak", self.spec, deep=True)
+        r = check_draft6.check_archive(cli_archive(self.tmp, "data/small.RAW", "--layout", "point"), self.spec, deep=True)
         self.assertTrue(r["ok"], r["errors"])
         self.assertEqual(r["deep_signal"]["status"], "not_applicable")
 

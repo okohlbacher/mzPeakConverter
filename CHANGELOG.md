@@ -23,6 +23,7 @@ The on-disk format version stays at `0.9.0`.
   workflow exercises chunk, point and imaging output. See the [test results](docs/DRAFT6-RESULTS.md).
 - Historical SCIEX square-root grids can be recovered when conversion provenance and
   both stored endpoints establish a missing scale. Rewrites record the repair.
+  Ordinary linear and square-root grid rewrites now also derive stored bounds from the encoded indices.
   Range queries account for rounded grid bounds, and singleton chunks use basic encoding.
 - mzML exports preserve product isolation and multistage precursor metadata, wavelength
   array lengths, auxiliary array contents, and indexed mzML offsets and checksums.
@@ -30,6 +31,8 @@ The on-disk format version stays at `0.9.0`.
 - mzML import and export preserve instrument scan-settings links and run parameters.
   Historical scan-settings records, software names and hardware classifications are
   normalized on rewrite. Unpromoted list-valued parameters retain their JSON values.
+  Spectrum precursors with unspecified activation methods use the generic dissociation term.
+  The mzML export retains multiple stated dissociation methods.
 - The offline checker evaluates mandatory file metadata mappings against pinned
   vocabularies. Its optional `--deep-signal` pass decodes chunk arrays and checks
   parallel lengths, entity totals and calibrated grid endpoints.

@@ -55,7 +55,8 @@ git clone https://github.com/HUPO-PSI/mzPeak-specification.git /tmp/mzpeak-draft
 git -C /tmp/mzpeak-draft6 checkout d62f97c11f49eb1841149f390c56d49324c3e5d4
 cargo test --release --locked
 python -m pip install pyarrow numpy jsonschema referencing pynumpress==0.1.5
-MZPEAK_SPEC=/tmp/mzpeak-draft6 python -m unittest discover -s tests -p test_check_draft6.py
+MZPEAK_SPEC=/tmp/mzpeak-draft6 MZPEAK_CONVERT=./target/release/mzpeak-convert \
+  python -m unittest discover -s tests -p 'test_*draft6*.py'
 target/release/mzpeak-convert tests/fixtures/tiny.pwiz.1.1.mzML -o tiny.mzpeak --force
 python tools/check_draft6.py --deep-signal --spec /tmp/mzpeak-draft6 --json tiny-check.json tiny.mzpeak
 python tests/zip_finalization.py target/release/mzpeak-convert
