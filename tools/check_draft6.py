@@ -160,6 +160,32 @@ class SignalOntology:
             elif not ((field == "unit" and term == root) or self.is_descendant(term, root)):
                 rep.error("cv_term_ancestry", member, f"{detail}: expected a descendant of {root}")
 
+    def check_software_names(self, software, rep):
+        """Draft 6 software_must counts terms by accession, including repeated terms."""
+        if not software:
+            return
+        if "MS:1000531" not in self.parents:
+            rep.error("cv_ontology_missing", "mzpeak_index.json",
+                      "software_must needs a PSI-MS snapshot containing MS:1000531")
+            return
+        for record in software:
+            if not isinstance(record, dict):
+                continue  # reported by JSON Schema
+            names = []
+            for param in record.get("parameters") or []:
+                if not isinstance(param, dict):
+                    continue
+                term = param.get("accession")
+                if not isinstance(term, str):
+                    continue
+                term = self.aliases.get(term, term)
+                if term in self.parents and term not in self.obsolete and self.is_descendant(term, "MS:1000531"):
+                    names.append(term)
+            rep.counts["software_names_checked"] += 1
+            if len(names) != 1:
+                rep.error("software_name_cardinality", "mzpeak_index.json",
+                          f"software {record.get('id')!r} requires one software descendant; found {names} in supplied ontology")
+
 
 class Report:
     def __init__(self, archive):
@@ -413,6 +439,8 @@ def _check(arc, spec, rep, ontology):
         return
     files = [f for f in idx.get("files", []) if isinstance(f, dict) and isinstance(f.get("name"), str)]
     meta = idx.get("metadata") if isinstance(idx.get("metadata"), dict) else {}
+    if ontology is not None:
+        ontology.check_software_names(meta.get("software_list"), rep)
 
     spaces = check_keys(idx, spec, rep)
     cv_ids = {str(v) for _, v in spaces.get("cv", [])}
@@ -714,11 +742,10 @@ def check_signal(pf, f, ctx, prefixes, rep):
 
     idx_path = f"{prefix}.{ent}_index"
     idx_entries = [e for e in entries if e["path"] == idx_path]
-    # The spec constrains the index *column*; it gives an example entry for it but no
-    # MUST that the array index list it, so absence is a warning (conformance.md even
-    # says the layout-family rule "omit[s] index columns").
+    # The role and PSI-MS type are defined on the descriptor (signal-data.md,
+    # Indexing). Excluding it from the layout-family check does not assign its role.
     if not idx_entries:
-        rep.warn("entity_index_entry_absent", name, f"no array-index entry for {idx_path}")
+        rep.error("entity_index_entry_absent", name, f"no array-index entry for {idx_path}")
     elif len(idx_entries) > 1:
         rep.error("entity_index_entry", name, f"{len(idx_entries)} entries for {idx_path}")
     for ie in idx_entries[:1]:

@@ -179,12 +179,11 @@ class CheckDraft6(unittest.TestCase):
         self.assertTrue(self.run_on(m)["ok"])
 
     def test_absent_index_entry_and_rank0_axis(self):
-        # converter style: no entry for the index column, main axis at sorting_rank 0
+        # Historical archives had no descriptor for the entity index.
         ai = {"prefix": "point", "entries": [dict(e, sorting_rank=0 if e["path"] == "point.mz" else None)
                                              for e in POINT_AI["entries"][1:]]}
         r = self.run_on(point_members(ai=ai))
-        self.assertTrue(r["ok"], r["errors"])
-        self.assertIn("entity_index_entry_absent", {w["code"] for w in r["warnings"]})
+        self.assertFails(r, "entity_index_entry_absent")
         self.assertFails(self.run_on(point_members(ai=ai, mz=(200.0, 100.0, 150.0))), "sorting_rank_order")
 
     # ---- negative controls
@@ -276,6 +275,13 @@ is_a: MS:1000513
 id: MS:1000518
 
 [Term]
+id: MS:1000531
+
+[Term]
+id: MS:1000799
+is_a: MS:1000531
+
+[Term]
 id: MS:1000521
 is_a: MS:1000518
 
@@ -347,6 +353,23 @@ is_a: UO:0000000
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+
+    def test_software_name_uses_exactly_one_descendant_accession(self):
+        obo = self.tmp / "software.obo"
+        obo.write_text("[Term]\nid: MS:1000531\n\n"
+                       "[Term]\nid: MS:1000799\nis_a: MS:1000531\n")
+        ontology = check_draft6.SignalOntology([obo])
+        named = {"accession": "MS:1000799", "name": "local label"}
+        extra = {"name": "Example acquisition tool"}
+        for params, expected in [([extra, named], True), ([extra], False),
+                                 ([named, named], False), ([{"accession": "MS:1000531"}], False)]:
+            with self.subTest(params=params):
+                p = self.tmp / "software.mzpeak"
+                idx = build(p, {})
+                idx["metadata"]["software_list"][0]["parameters"] = params
+                build(p, {}, index=idx)
+                result = check_draft6.check_archive(p, self.spec, ontology)
+                self.assertEqual("software_name_cardinality" not in self.codes(result), expected)
 
     def test_missing_page_index(self):
         self.assertFails(self.run_on(point_members(page_index=False)), "no_column_index")
