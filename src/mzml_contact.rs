@@ -23,6 +23,11 @@ use serde_json::{json, Value};
 pub const NAME: &str = "MS:1000586";
 pub const AFFILIATION: &str = "MS:1000590";
 const CARRIER: &str = "mzPeak contact parameter";
+const LEGACY_PARAMETERS: &str = "x-mzpeakconverter-legacy-contact-parameters";
+const DEDICATED: [(&str, &str, &str); 2] = [
+    ("contact_name", NAME, "contact name"),
+    ("contact_affiliation", AFFILIATION, "contact affiliation"),
+];
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Contact {
@@ -62,10 +67,8 @@ impl Contact {
 /// cannot be represented in one string. Legacy archives and new mzML imports use the same rule.
 pub(crate) fn normalize(contact: &mut Value, i: usize) -> Result<()> {
     let Some(contact) = contact.as_object_mut() else { anyhow::bail!("file_description.contacts[{i}] must be an object") };
-    for (field, accession, names) in [
-        ("contact_name", "MS:1000586", &["contact name"][..]),
-        ("contact_affiliation", "MS:1000590", &["contact affiliation", "contact organization"][..]),
-    ] {
+    let mut preserved = Vec::new();
+    for (field, accession, canonical_name) in DEDICATED {
         let mut dedicated = match contact.get(field) {
             None | Some(Value::Null) => None,
             Some(Value::String(text)) => Some(text.clone()),
@@ -81,11 +84,14 @@ pub(crate) fn normalize(contact: &mut Value, i: usize) -> Result<()> {
                 bail!("file_description.contacts[{i}] {accession} cannot be represented as {field}: expected a string value");
             };
             let attributes = param.as_object().expect("an accession is an object property");
-            if param.get("unit").is_some_and(|unit| !unit.is_null())
-                || param.get("name").is_some_and(|name| !name.is_null() && !name.as_str().is_some_and(|name| names.contains(&name)))
-                || attributes.keys().any(|key| !matches!(key.as_str(), "name" | "accession" | "unit" | "value"))
-            {
-                bail!("file_description.contacts[{i}] {accession} cannot be represented as {field}: nonstandard name, unit or extension");
+            if param.get("unit").is_some_and(|unit| !unit.is_null()) {
+                bail!("file_description.contacts[{i}] {accession} cannot be represented as {field}: has a defined unit");
+            }
+            let noncanonical_label = param.get("name").is_some_and(|name| {
+                !name.is_null() && name.as_str() != Some(canonical_name)
+            });
+            if noncanonical_label || attributes.keys().any(|key| !matches!(key.as_str(), "name" | "accession" | "unit" | "value")) {
+                preserved.push(param.clone());
             }
             if let Some(existing) = &dedicated {
                 if existing != value {
@@ -100,6 +106,15 @@ pub(crate) fn normalize(contact: &mut Value, i: usize) -> Result<()> {
             contact.insert(field.into(), Value::String(value));
         } else {
             contact.remove(field);
+        }
+    }
+    if !preserved.is_empty() {
+        let extension = contact.entry(LEGACY_PARAMETERS).or_insert_with(|| Value::Array(Vec::new()))
+            .as_array_mut().with_context(|| format!("file_description.contacts[{i}].{LEGACY_PARAMETERS} must be an array to preserve legacy parameters"))?;
+        for param in preserved {
+            if !extension.contains(&param) {
+                extension.push(param);
+            }
         }
     }
     Ok(())
@@ -196,10 +211,14 @@ pub fn from_index(file_description: Option<&Value>) -> Result<Vec<Contact>> {
             }
         }
         let mut dedicated = Vec::new();
-        for (key, accession, name) in [("contact_name", NAME, "contact name"), ("contact_affiliation", AFFILIATION, "contact affiliation")] {
+        for (key, accession, canonical_name) in DEDICATED {
             if let Some(value) = c.get(key).filter(|v| !v.is_null()) {
                 let text = value.as_str().with_context(|| format!("contact {key} must be a string"))?;
                 if !params.iter().any(|p| p.accession.as_deref() == Some(accession) && p.value.as_str() == Some(text)) {
+                    let name = c.get(LEGACY_PARAMETERS).and_then(Value::as_array).into_iter().flatten()
+                        .filter(|p| p["accession"].as_str() == Some(accession) && p["value"].as_str() == Some(text))
+                        .find_map(|p| p["name"].as_str())
+                        .unwrap_or(canonical_name);
                     dedicated.push(ProductParameter { name: name.into(), accession: Some(accession.into()), unit: None, value: value.clone() });
                 }
             }
@@ -296,6 +315,23 @@ mod tests {
         assert_eq!(read_from(xml.as_bytes()).unwrap()[0].index_json(0).unwrap(), stored);
         item["parameters"][0]["value"] = "Different".into();
         assert!(as_contact(&item).index_json(0).unwrap_err().to_string().contains("conflicting"));
+    }
+
+    #[test]
+    fn localized_source_cv_label_round_trips_with_its_scalar_qualifier() {
+        let source = r#"<mzML><fileDescription><contact>
+            <cvParam cvRef="MS" accession="MS:1000586" name="Nom du contact" value="E. Auteur"/>
+            <userParam name="Rôle" value="Correspondant"/>
+            </contact></fileDescription></mzML>"#;
+        let contact = read_from(source.as_bytes()).unwrap().remove(0);
+        let stored = contact.index_json(0).unwrap();
+        assert_eq!(stored["contact_name"], "E. Auteur");
+        assert_eq!(stored["parameters"].as_array().unwrap().len(), 1);
+        assert_eq!(stored[LEGACY_PARAMETERS][0]["name"], "Nom du contact");
+        let out = from_index(Some(&json!({"contacts":[stored]}))).unwrap()[0].xml(&[]);
+        assert!(out.contains(r#"accession="MS:1000586" name="Nom du contact" value="E. Auteur""#), "{out}");
+        assert!(out.contains(r#"<userParam name="Rôle" value="Correspondant"/>"#), "{out}");
+        assert_eq!(read_from(out.as_bytes()).unwrap()[0].index_json(0).unwrap(), stored);
     }
 
     /// A header without a contact, and one whose text ends before the file description does.

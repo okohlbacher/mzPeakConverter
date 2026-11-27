@@ -3310,7 +3310,8 @@ mod tests {
         let destination = tmp.join("rewritten.mzpeak");
         std::fs::create_dir_all(&source).unwrap();
 
-        let name = json!({"accession":"MS:1000586", "name":"contact name", "value":"Ä. Researcher", "unit":null});
+        let name = json!({"accession":"MS:1000586", "name":"Kontaktperson", "value":"Ä. Researcher", "unit":null,
+            "local_attributes":{"scope":["de", "archive"], "reviewed":true}});
         let organization = json!({"accession":"MS:1000590", "name":"contact organization", "value":"A & B"});
         let other = json!({"accession":null, "name":"role", "value":"PI", "application_extension":["as", "stated"]});
         let input = json!({
@@ -3318,7 +3319,8 @@ mod tests {
             "metadata": {"file_description": {
                 "contents": [], "source_files": [],
                 "contacts": [
-                    {"contact_affiliation":null, "parameters":[name, other, name, organization], "untouched":true},
+                    {"contact_affiliation":null, "parameters":[name, other, name, organization], "untouched":true,
+                        "x-mzpeakconverter-legacy-contact-parameters":[{"existing":{"retained":true}}]},
                     {"contact_name":"Other", "contact_affiliation":"A & B", "parameters":[organization]},
                     {"contact_name":null, "parameters":[]}
                 ]
@@ -3329,17 +3331,22 @@ mod tests {
         run(&source, &destination, &FilterOpts::default()).unwrap();
         let (_, rewritten) = RewriteInput::open(&destination).unwrap();
         assert_eq!(rewritten["metadata"]["file_description"]["contacts"], json!([
-            {"contact_name":"Ä. Researcher", "contact_affiliation":"A & B", "parameters":[other], "untouched":true},
-            {"contact_name":"Other", "contact_affiliation":"A & B", "parameters":[]},
+            {"contact_name":"Ä. Researcher", "contact_affiliation":"A & B", "parameters":[other], "untouched":true,
+                "x-mzpeakconverter-legacy-contact-parameters":[{"existing":{"retained":true}}, name, organization]},
+            {"contact_name":"Other", "contact_affiliation":"A & B", "parameters":[],
+                "x-mzpeakconverter-legacy-contact-parameters":[organization]},
             {"parameters":[]}
         ]));
+        let again = tmp.join("rewritten-again.mzpeak");
+        run(&destination, &again, &FilterOpts::default()).unwrap();
+        let (_, second) = RewriteInput::open(&again).unwrap();
+        assert_eq!(second["metadata"]["file_description"], rewritten["metadata"]["file_description"]);
         let published = std::fs::read(&destination).unwrap();
 
         for (field, member, replacement, diagnostic) in [
             ("contact_affiliation", "value", json!("Another institute"), "conflicting values for contact_affiliation"),
-            ("contact_name", "unit", json!("UO:0000010"), "nonstandard name, unit or extension"),
+            ("contact_name", "unit", json!("UO:0000010"), "has a defined unit"),
             ("contact_name", "value", json!(17), "expected a string value"),
-            ("contact_name", "extra", json!({"original":true}), "nonstandard name, unit or extension"),
         ] {
             let mut malformed = input.clone();
             let entry = if field == "contact_affiliation" {
