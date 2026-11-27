@@ -65,6 +65,14 @@ All 31 staged inputs matched the mirror SHA-256. They totaled 4,157,347,351 byte
 | TDF original and MS2-filtered archives | All 2,401,686 chunks in eight archives had m/z and mobility endpoints reconstructed independently from source calibration. No chunk failed. |
 | Additional Bruker MALDI TSF on Linux | All 276 positioned frames and 74,188 peaks were accounted for. The original acquisition SQLite, stored scan coordinates and exported mzML agreed on frame identity and XY. Peak counts, summed intensities and maxima matched the exported intensity arrays. A separate MS2 TSF acquisition exercised precursor metadata on macOS. |
 
+## Published archives
+
+The frozen CLI rewrote all 61 published archives. The migration gate passed every file with zero errors, warnings or unchecked chunk models. It verified 3,085,255 non-placeholder entity identities and MS levels and decoded 33,786,768 chunks. The separate reader test compared 3,084,358 spectra and 21,266,162,707 ordered primary coordinate–intensity pairs across originals and rewrites. All 61 pairs of archives produced identical signatures at binary64 coordinate and binary32 intensity precision. This comparison uses the production reader and directly tests preservation through migration.
+
+OpenMS supplied independent primary spectra for 59 original archives. At shared native IDs, 2,889,532 primary signatures matched strictly. A further 29,077 spectra had empty arrays represented explicitly by one reader and omitted by the other. The remaining two archives were checked against the original SCIEX Parquet grid, including all 165,741 spectra and 2,514,697,268 points. Across the two SCIEX rewrites, 11 coefficient lists and their 22 redundant endpoint cells changed. An independent cell comparison verified the other encoded data. The Waters PDA source separately confirmed eight additional optical spectra and all 1,528 wavelength–intensity pairs.
+
+The source-only chromatogram check covered 897 stored traces and 5,824,252 time points. It verified the SHA-512 of each of 244 copied source members before comparison, and checked all 1,802 arrays, including 66 arrays in auxiliary roles. Seven historical placeholder rows had no real native ID. The projection and the complete mzML export are separate tests.
+
 ## Test design
 
 The IBMI PXD manifest contains 31 accessions, with one acquisition per accession. Fourteen inputs are mzML, thirteen are Thermo RAW and four are zipped native Bruker TDF acquisitions. A damaged RAW in PXD067072 is a negative control. The runner records the input and binary SHA-256, commands, entity counts and validation results. Each readable input goes through conversion, mzML export, reimport and MS2 filtering. The five mzML acquisitions marked lossless have decoded primary signals compared across the full source and export, with chromatogram times expressed in the same unit. [PXD manifest](../tests/corpora/ibmi-draft6.tsv) · [End-to-end runner](../tests/pxd_e2e.py)
