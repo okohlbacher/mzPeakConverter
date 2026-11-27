@@ -3330,13 +3330,20 @@ mod tests {
         std::fs::write(&manifest, input.to_string()).unwrap();
         run(&source, &destination, &FilterOpts::default()).unwrap();
         let (_, rewritten) = RewriteInput::open(&destination).unwrap();
+        let affiliation_attributes = json!({"field":"contact_affiliation", "attributes":{"name":"contact organization"}});
         assert_eq!(rewritten["metadata"]["file_description"]["contacts"], json!([
             {"contact_name":"Ä. Researcher", "contact_affiliation":"A & B", "parameters":[other], "untouched":true,
-                "x-mzpeakconverter-legacy-contact-parameters":[{"existing":{"retained":true}}, name, organization]},
+                "x-mzpeakconverter-legacy-contact-parameters":[{"existing":{"retained":true}},
+                    {"field":"contact_name", "attributes":{"name":"Kontaktperson", "local_attributes":name["local_attributes"]}},
+                    affiliation_attributes]},
             {"contact_name":"Other", "contact_affiliation":"A & B", "parameters":[],
-                "x-mzpeakconverter-legacy-contact-parameters":[organization]},
+                "x-mzpeakconverter-legacy-contact-parameters":[affiliation_attributes]},
             {"parameters":[]}
         ]));
+        let contacts = rewritten["metadata"]["file_description"]["contacts"].to_string();
+        assert!(!contacts.contains("MS:1000586") && !contacts.contains("MS:1000590"));
+        assert_eq!(contacts.matches("Ä. Researcher").count(), 1);
+        assert_eq!(contacts.matches("A & B").count(), 2);
         let again = tmp.join("rewritten-again.mzpeak");
         run(&destination, &again, &FilterOpts::default()).unwrap();
         let (_, second) = RewriteInput::open(&again).unwrap();

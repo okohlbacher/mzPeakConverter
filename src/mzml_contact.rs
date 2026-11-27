@@ -87,11 +87,15 @@ pub(crate) fn normalize(contact: &mut Value, i: usize) -> Result<()> {
             if param.get("unit").is_some_and(|unit| !unit.is_null()) {
                 bail!("file_description.contacts[{i}] {accession} cannot be represented as {field}: has a defined unit");
             }
-            let noncanonical_label = param.get("name").is_some_and(|name| {
-                !name.is_null() && name.as_str() != Some(canonical_name)
-            });
-            if noncanonical_label || attributes.keys().any(|key| !matches!(key.as_str(), "name" | "accession" | "unit" | "value")) {
-                preserved.push(param.clone());
+            let extra: serde_json::Map<String, Value> = attributes.iter().filter(|(key, value)| {
+                match key.as_str() {
+                    "accession" | "value" | "unit" => false,
+                    "name" => !value.is_null() && value.as_str() != Some(canonical_name),
+                    _ => true,
+                }
+            }).map(|(key, value)| (key.clone(), value.clone())).collect();
+            if !extra.is_empty() {
+                preserved.push(json!({"field": field, "attributes": extra}));
             }
             if let Some(existing) = &dedicated {
                 if existing != value {
@@ -216,8 +220,8 @@ pub fn from_index(file_description: Option<&Value>) -> Result<Vec<Contact>> {
                 let text = value.as_str().with_context(|| format!("contact {key} must be a string"))?;
                 if !params.iter().any(|p| p.accession.as_deref() == Some(accession) && p.value.as_str() == Some(text)) {
                     let name = c.get(LEGACY_PARAMETERS).and_then(Value::as_array).into_iter().flatten()
-                        .filter(|p| p["accession"].as_str() == Some(accession) && p["value"].as_str() == Some(text))
-                        .find_map(|p| p["name"].as_str())
+                        .filter(|p| p["field"].as_str() == Some(key))
+                        .find_map(|p| p["attributes"]["name"].as_str())
                         .unwrap_or(canonical_name);
                     dedicated.push(ProductParameter { name: name.into(), accession: Some(accession.into()), unit: None, value: value.clone() });
                 }
@@ -327,7 +331,11 @@ mod tests {
         let stored = contact.index_json(0).unwrap();
         assert_eq!(stored["contact_name"], "E. Auteur");
         assert_eq!(stored["parameters"].as_array().unwrap().len(), 1);
-        assert_eq!(stored[LEGACY_PARAMETERS][0]["name"], "Nom du contact");
+        assert_eq!(stored[LEGACY_PARAMETERS], json!([{"field":"contact_name",
+            "attributes":{"name":"Nom du contact"}}]));
+        let serialized = stored.to_string();
+        assert!(!serialized.contains(NAME));
+        assert_eq!(serialized.matches("E. Auteur").count(), 1);
         let out = from_index(Some(&json!({"contacts":[stored]}))).unwrap()[0].xml(&[]);
         assert!(out.contains(r#"accession="MS:1000586" name="Nom du contact" value="E. Auteur""#), "{out}");
         assert!(out.contains(r#"<userParam name="Rôle" value="Correspondant"/>"#), "{out}");
