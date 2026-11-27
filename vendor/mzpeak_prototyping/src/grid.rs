@@ -266,6 +266,22 @@ pub fn legacy_square_root_producer(
         && parts.next().is_none()
 }
 
+// Some older grid writers stored the original acquisition bounds before quantization.
+// This is the reader's compatibility tolerance for an explicitly declared model.
+// Recovering an omitted coefficient uses a separate, much tighter two-bound test.
+const GRID_BOUND_RELATIVE_TOLERANCE: f64 = 1e-4;
+
+pub fn grid_bound_agrees(decoded: f64, stored: f64) -> bool {
+    decoded.is_finite() && stored.is_finite()
+        && (decoded - stored).abs() <= GRID_BOUND_RELATIVE_TOLERANCE * stored.abs().max(1.0)
+}
+
+/// Widen only Parquet preselection. The final predicate uses decoded coordinates
+/// and the exact requested interval. Invert the tolerance relative to a stored bound.
+pub(crate) fn grid_bound_query_margin(query_endpoint: f64) -> f64 {
+    query_endpoint.abs().max(1.0) * (GRID_BOUND_RELATIVE_TOLERANCE / (1.0 - GRID_BOUND_RELATIVE_TOLERANCE))
+}
+
 /// Return the historical writer's literal scale only if both independent stored
 /// bounds verify it. Never fit a free parameter to the endpoints.
 pub fn legacy_square_root_scale(parameters: &[f64], first: u32, last: u32, start: f64, end: f64) -> Option<f64> {

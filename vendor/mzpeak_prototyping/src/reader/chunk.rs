@@ -336,7 +336,16 @@ trait ChunkQuerySource {
         // A grid main axis (0.12.x timsTOF ims-chunked: `tof_chunk_*`) has TOF-bin bounds; an m/z
         // window means nothing against them. Select by spectrum only — the scan decoder reconstructs
         // m/z and applies the window to the decoded points.
-        let query_range = if super::point::chunk_grid_axis_entry(array_indices).is_some() { None } else { query_range };
+        let query_range = if super::point::chunk_grid_axis_entry(array_indices).is_some() {
+            None
+        } else if array_indices.iter().any(|entry| entry.transform == Some(BufferTransform::GridEncoding)) {
+            query_range.map(|r| SimpleInterval::new(
+                r.start - crate::grid::grid_bound_query_margin(r.start),
+                r.end + crate::grid::grid_bound_query_margin(r.end),
+            ))
+        } else {
+            query_range
+        };
         if let Some(query_range) = query_range.as_ref() {
             let chunk_range_idx = RangeIndex::new(
                 &query_indices.chunk_start_index(),

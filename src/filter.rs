@@ -1763,7 +1763,7 @@ impl SquareRootChunk {
 
     fn scales(&self, chunk: &StructArray, allow: bool) -> Result<Vec<Option<f64>>> {
         use arrow::array::{AsArray, UInt32Array};
-        use mzpeak_prototyping::grid::{GridModelLike, SquareRootLinearGrid, legacy_square_root_scale};
+        use mzpeak_prototyping::grid::{GridModelLike, SquareRootLinearGrid, grid_bound_agrees, legacy_square_root_scale};
 
         let grid = chunk.column_by_name(&self.grid).and_then(|x| x.as_struct_opt())
             .ok_or_else(|| anyhow!("missing declared primary grid {}", self.grid))?;
@@ -1777,7 +1777,6 @@ impl SquareRootChunk {
         let codec = curies(codec)?;
         let row_values = |col: &ArrayRef, row| col.as_list_opt::<i32>().filter(|a| a.is_valid(row)).map(|a| a.value(row))
             .or_else(|| col.as_list_opt::<i64>().filter(|a| a.is_valid(row)).map(|a| a.value(row)));
-        let agrees = |a: f64, b: f64| a.is_finite() && (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0);
         (0..chunk.len()).map(|row| {
             if grid.is_null(row) || kind.value(row) != Some(SquareRootLinearGrid::ACCESSION)
                 || codec.value(row) != Some(mzdata::curie!(MS:1003826)) {
@@ -1804,7 +1803,9 @@ impl SquareRootChunk {
                 _ => bail!("missing square-root grid bounds"),
             };
             let model = SquareRootLinearGrid::new(*intercept, *slope, scale);
-            if agrees(model.from_index(first), start) && agrees(model.from_index(last), end) {
+            if grid_bound_agrees(model.from_index(first), start)
+                && grid_bound_agrees(model.from_index(last), end)
+            {
                 return Ok(None);
             }
             if allow {
@@ -3101,15 +3102,15 @@ mod tests {
 
     #[test]
     fn historical_square_root_rewrite_only_repairs_provenanced_primary_bounds() {
-        use arrow::array::{AsArray, ListArray, StringArray};
+        use arrow::array::{AsArray, Float32Array, ListArray, StringArray};
         use arrow::datatypes::{Float64Type, UInt32Type};
 
         let field = |name: &str, array: ArrayRef| {
             (Arc::new(Field::new(name, array.data_type().clone(), true)), array)
         };
-        let grid = || {
+        let grid = |coefficients: &[f64]| {
             let params = ListArray::from_iter_primitive::<Float64Type, _, _>([
-                Some([Some(0.5), Some(0.01)]),
+                Some(coefficients.iter().copied().map(Some)),
             ]);
             let indices = ListArray::from_iter_primitive::<UInt32Type, _, _>([
                 Some([Some(0), Some(2), Some(2)]),
@@ -3120,15 +3121,22 @@ mod tests {
                 field("indices", Arc::new(indices)),
             ])
         };
-        let facet = |hi: f64| {
+        let facet = |lo: f64, hi: f64, coefficients: &[f64], f32_bounds: bool| {
+            let bound = |value| {
+                if f32_bounds {
+                    Arc::new(Float32Array::from(vec![value as f32])) as ArrayRef
+                } else {
+                    Arc::new(Float64Array::from(vec![value])) as ArrayRef
+                }
+            };
             let data = StructArray::from(vec![
                 field("spectrum_index", Arc::new(UInt64Array::from(vec![0]))),
-                field("lower", Arc::new(Float64Array::from(vec![500.0]))),
-                field("upper", Arc::new(Float64Array::from(vec![hi]))),
+                field("lower", bound(lo)),
+                field("upper", bound(hi)),
                 field("method", Arc::new(StringArray::from(vec!["MS:1003826"]))),
                 field("coordinates", Arc::new(ListArray::from_iter_primitive::<Float64Type, _, _>([None::<Vec<Option<f64>>>]))),
-                field("renamed_primary", Arc::new(grid())),
-                field("keep_secondary", Arc::new(grid())),
+                field("renamed_primary", Arc::new(grid(coefficients))),
+                field("keep_secondary", Arc::new(grid(&[0.5, 0.01]))),
             ]);
             let entries: Vec<_> = [
                 ("chunk.lower", "chunk_start", "MS:1000514"),
@@ -3170,10 +3178,27 @@ mod tests {
         let inspect = |data: &[u8], allowed| FooterRepair::inspect_reader(
             ParquetRecordBatchReaderBuilder::try_new(bytes_of(data)).unwrap(), &entry, allowed);
         let correctly_scaled_end = (0.5_f64 + 4.0 * 0.01).powi(2) / 0.0005;
-        let source = facet(correctly_scaled_end);
+        let legacy = [0.5, 0.01];
+        let explicit = [0.5, 0.01, 0.0005];
+        let source = facet(500.0, correctly_scaled_end, &legacy, false);
         assert!(inspect(&source, false).is_err());
-        let inconsistent = facet(correctly_scaled_end + 1.0);
+        let inconsistent = facet(500.0, correctly_scaled_end + 1.0, &legacy, false);
         assert!(inspect(&inconsistent, true).is_err());
+        // A complete model can use stored bounds rounded to Float32 or
+        // shifted by a normal fitting residual. Neither warrants changing it.
+        for (f32_bounds, residual) in [(true, 0.0), (true, 1e-6), (false, 1e-6)] {
+            let nominal = facet(500.0 * (1.0 + residual), correctly_scaled_end * (1.0 - residual), &explicit, f32_bounds);
+            let state = inspect(&nominal, false).unwrap();
+            assert!(state.square_root_scale.is_none());
+            let rewritten = state.copy_or_repair(&nominal).unwrap();
+            let read = |data: &[u8]| ParquetRecordBatchReaderBuilder::try_new(bytes_of(data))
+                .unwrap().build().unwrap().next().unwrap().unwrap();
+            assert_eq!(read(&nominal).columns(), read(&rewritten).columns());
+        }
+        let loose_legacy_bounds = facet(500.0 * (1.0 + 1e-6), correctly_scaled_end, &legacy, false);
+        assert!(inspect(&loose_legacy_bounds, true).is_err());
+        let gross_disagreement = facet(500.0, correctly_scaled_end * 2.0, &explicit, false);
+        assert!(inspect(&gross_disagreement, false).is_err());
 
         let tmp = std::env::temp_dir().join(format!("mzpc-legacy-grid-{}", std::process::id()));
         let input = tmp.join("unpacked.mzpeak");

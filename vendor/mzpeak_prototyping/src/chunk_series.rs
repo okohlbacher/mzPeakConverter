@@ -956,11 +956,8 @@ impl BufferTransformDecoder {
         let first = indices.value(0);
         let last = indices.values().iter().try_fold(0u32, |sum, delta| sum.checked_add(*delta))
             .ok_or_else(|| invalid("main-axis grid delta indices overflow u32".into()))?;
-        let matches_bound = |prediction: f64, bound: f64| {
-            prediction.is_finite() && bound.is_finite()
-                && (prediction - bound).abs() <= 1e-4 * bound.abs().max(1.0)
-        };
-        if !matches_bound(grid.from_index(first), start) || !matches_bound(grid.from_index(last), end) {
+        if !crate::grid::grid_bound_agrees(grid.from_index(first), start)
+            || !crate::grid::grid_bound_agrees(grid.from_index(last), end) {
             let scale = if legacy_square_root && grid_type == crate::grid::SquareRootLinearGrid::ACCESSION {
                 crate::grid::legacy_square_root_scale(parameters.values(), first, last, start, end)
             } else {

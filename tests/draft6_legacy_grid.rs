@@ -28,8 +28,8 @@ use sha2::{Digest, Sha512};
 
 const FACET: &str = "spectra_data.parquet";
 
-fn remove_scale(bytes: Vec<u8>) -> Vec<u8> {
-    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes)).unwrap();
+fn change_grid(bytes: &[u8], omit_scale: bool) -> Vec<u8> {
+    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(bytes)).unwrap();
     let props = WriterProperties::builder()
         .set_statistics_enabled(EnabledStatistics::Page)
         .set_key_value_metadata(
@@ -55,7 +55,8 @@ fn remove_scale(bytes: Vec<u8>) -> Vec<u8> {
             if let Some(p) = p {
                 let v = p.as_primitive::<Float64Type>();
                 assert_eq!(v.value(2), 0.0005);
-                out.values().append_slice(&[v.value(0), v.value(1)]);
+                let count = if omit_scale { 2 } else { 3 };
+                out.values().append_slice(&v.values()[..count]);
                 out.append(true);
             } else {
                 out.append(false);
@@ -77,7 +78,15 @@ fn remove_scale(bytes: Vec<u8>) -> Vec<u8> {
             StructArray::new(source.fields().clone(), columns, source.nulls().cloned())
         };
         let grid = replace(grid, "parameters", Arc::new(out.finish()));
-        let chunk = replace(chunk, "mz_grid", Arc::new(grid));
+        let mut chunk = replace(chunk, "mz_grid", Arc::new(grid));
+        if !omit_scale {
+            // A foreign writer bounded the chunk using original coordinates, then fitted the grid.
+            for (field, factor) in [("mz_chunk_start", 1.000001), ("mz_chunk_end", 0.999999)] {
+                let bounds = chunk.column_by_name(field).unwrap().as_primitive::<Float64Type>();
+                let stored: arrow::array::Float64Array = bounds.unary(|value| (value * factor) as f32 as f64);
+                chunk = replace(&chunk, field, Arc::new(stored));
+            }
+        }
         let batch = RecordBatch::try_new(batch.schema(), vec![Arc::new(chunk)]).unwrap();
         writer.write(&batch).unwrap();
     }
@@ -167,15 +176,31 @@ fn historical_square_root_grid_is_recovered_in_full_and_range_reads() {
         let mut zip = zip::ZipArchive::new(Cursor::new(&original)).unwrap();
         let mut bytes = Vec::new();
         zip.by_name(FACET).unwrap().read_to_end(&mut bytes).unwrap();
-        remove_scale(bytes)
+        bytes
     };
 
     let dir = std::env::temp_dir().join(format!("mzpc-legacy-grid-runtime-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let recovered = dir.join("recovered.mzpeak");
     let unsupported = dir.join("unsupported.mzpeak");
-    rewrite(&original, &changed, true, &recovered);
-    rewrite(&original, &changed, false, &unsupported);
+    let missing = change_grid(&changed, true);
+    rewrite(&original, &missing, true, &recovered);
+    rewrite(&original, &missing, false, &unsupported);
+    let rounded = dir.join("foreign-rounded-bounds.mzpeak");
+    rewrite(&original, &change_grid(&changed, false), false, &rounded);
+    let mut foreign = MzPeakReader::new(rounded).unwrap();
+    assert_eq!(foreign.get_spectrum_arrays(0).unwrap().unwrap().mzs().unwrap().as_ref(), values);
+    // Both decoded endpoints fall just outside the stored bounds. Page selection must retain them.
+    for endpoint in [values[0], values[2]] {
+        let (batches, _) = foreign.extract_signal(
+            0.0..1.0e9, Some(SimpleInterval::new(endpoint - 1e-10, endpoint + 1e-10)), None, None,
+        ).unwrap();
+        let found: Vec<f64> = batches.flat_map(|batch| {
+            batch.unwrap().column(0).as_struct().column_by_name("mz").unwrap()
+                .as_primitive::<Float64Type>().values().to_vec()
+        }).collect();
+        assert_eq!(found, [endpoint]);
+    }
     let mut reader = MzPeakReader::new(recovered).unwrap();
     assert_eq!(
         reader
