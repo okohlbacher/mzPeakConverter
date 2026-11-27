@@ -2415,7 +2415,7 @@ dependencies = [
 
 [[package]]
 name = "mzpeak-convert"
-version = "0.19.0-rc.7"
+version = "0.19.0-rc.8"
 dependencies = [
  "anyhow",
  "arrow",
