@@ -68,6 +68,7 @@ jobs:
           curl -fsSL --retry 3 https://raw.githubusercontent.com/imzML/imzML/2c28b05ca297430303627d8c7d192cac1a2b1374/imagingMS.obo -o imagingMS.obo
           echo 'dc44e4de316d35f1ad62d018b921647c08ba9c36b5aae8cb970d733cd174a221  psi-ms.obo' | sha256sum -c -
           echo 'a9d9fe43416f1fc8e07dc9c1cf968443f317cc0bc2f0a9c28f53505853898815  uo.obo' | sha256sum -c -
+          echo '17ffe976d212ee434e31e77a4b21b5b40788105bcacab336115c0a2ace42827d  imagingMS.obo' | sha256sum -c -
           python tools/check_draft6.py --spec mzpeak-draft6 --obo psi-ms.obo --obo uo.obo --obo cv/mzpeak.obo --obo imagingMS.obo out.mzpeak point.mzpeak imaging.mzpeak
       # Real end-to-end test of the Bruker timsdata SDK path (--bruker-sdk) — Linux only (no macOS SDK).
       # Runs ONLY when the runner exposes libtimsdata.so + a sample .d via repo variables (github-hosted

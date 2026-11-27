@@ -30,6 +30,7 @@ use crate::mzml_refs::value;
 
 const LITERAL_PARAMETER: &str = "mzPeak product parameter";
 const PRODUCT_METADATA: &str = "mzPeak product metadata";
+const UNRESOLVED_PRECURSOR: &str = "mzPeak product precursor spectrum ID";
 
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 struct ProductMetadata {
@@ -49,7 +50,14 @@ pub struct Window {
 }
 
 impl Window {
-    pub fn from_archive(product: SpectrumProduct, precursor_id: Option<String>) -> Self {
+    pub fn from_archive(mut product: SpectrumProduct, mut precursor_id: Option<String>) -> Self {
+        if precursor_id.is_none() {
+            if let Some(i) = product.parameters.iter().position(|p| {
+                p.name == UNRESOLVED_PRECURSOR && p.accession.is_none() && p.unit.is_none() && p.value.is_string()
+            }) {
+                precursor_id = product.parameters.remove(i).value.as_str().map(str::to_owned);
+            }
+        }
         Self {
             present: product.window_present,
             target: product.target,
@@ -60,10 +68,25 @@ impl Window {
         }
     }
 
-    pub fn append_to(self, writer: &mut mzpeak_prototyping::writer::SpectrumBuilder) {
+    pub fn append_to(
+        mut self,
+        writer: &mut mzpeak_prototyping::writer::SpectrumBuilder,
+        parent_indices: &std::collections::HashMap<String, u64>,
+    ) {
+        let parent = self.metadata.precursor_id.as_ref().and_then(|id| parent_indices.get(id)).copied();
+        if parent.is_none() {
+            if let Some(id) = self.metadata.precursor_id.take() {
+                self.metadata.parameters.push(ProductParameter {
+                    name: UNRESOLVED_PRECURSOR.into(),
+                    accession: None,
+                    unit: None,
+                    value: id.into(),
+                });
+            }
+        }
         let row = SpectrumProduct {
             source_index: 0,
-            precursor_index: None,
+            precursor_index: parent,
             product_index: None,
             window_present: self.present,
             target: self.target,
@@ -72,7 +95,7 @@ impl Window {
             parameters: self.metadata.parameters,
             window_parameters: self.parameters,
         };
-        writer.append_product(&row, self.metadata.precursor_id.as_deref());
+        writer.append_product(&row);
     }
 }
 
@@ -92,6 +115,17 @@ impl Captured {
 
     pub fn count(&self) -> usize {
         self.by_position.values().map(|(_, w)| w.len()).sum()
+    }
+
+    /// Resolve explicit product links only to spectra selected for this import.
+    pub fn parent_indices(
+        &self, index: &mzdata::io::OffsetIndex, cap: Option<usize>,
+    ) -> std::collections::HashMap<String, u64> {
+        self.by_position.values().flat_map(|(_, windows)| windows).filter_map(|w| {
+            let id = w.metadata.precursor_id.as_ref()?;
+            let pos = index.index_of(id).filter(|&i| cap.is_none_or(|cap| i < cap))?;
+            Some((id.clone(), pos as u64))
+        }).collect()
     }
 
     /// The products of the spectrum at `position`, which must be the one with `id`: a source
@@ -308,10 +342,21 @@ fn read_parameter(e: &BytesStart, controlled: bool) -> ProductParameter {
         }
         (_, Some(v)) => v.into(),
     };
+    let name = crate::mzml_refs::value(e, b"name").unwrap_or_default();
+    let unit = crate::mzml_refs::value(e, b"unitAccession");
+    // The general mzML compatibility pass may already have stashed a foreign CV binding.
+    if !controlled && unit.is_none() {
+        if let Some(binding) = name.strip_prefix("mzPeak literal CV ") {
+            if let Ok(mut p) = serde_json::from_str::<ProductParameter>(binding) {
+                p.value = value;
+                return p;
+            }
+        }
+    }
     ProductParameter {
-        name: crate::mzml_refs::value(e, b"name").unwrap_or_default(),
+        name,
         accession: controlled.then(|| crate::mzml_refs::value(e, b"accession")).flatten(),
-        unit: crate::mzml_refs::value(e, b"unitAccession"),
+        unit,
         value,
     }
 }
@@ -352,15 +397,6 @@ fn child(
                             window.parameters.push(literal);
                             return Ok(());
                         }
-                    }
-                }
-                // The general mzML compatibility pass encodes foreign vocabulary bindings
-                // before handing the XML to mzdata. Product parameters keep those fields.
-                if let Some(binding) = p.name.strip_prefix("mzPeak literal CV ") {
-                    if let Ok(mut literal) = serde_json::from_str::<ProductParameter>(binding) {
-                        literal.value = p.value;
-                        capture_parameter(window, literal);
-                        return Ok(());
                     }
                 }
             }

@@ -147,3 +147,154 @@ fn bruker_mobility_interval_is_in_precursor_isolation_parameters() {
         assert_eq!(param.value.to_f64().unwrap(), expected);
     }
 }
+
+#[test]
+fn standard_only_mobility_terms_survive_cli_archive_export_and_import() {
+    use std::{fs, process::Command};
+    let tmp = std::env::temp_dir().join(format!("mzpc-window-roundtrip-{}", std::process::id()));
+    fs::create_dir_all(&tmp).unwrap();
+    let input = tmp.join("source.mzML");
+    let archive = tmp.join("source.mzpeak");
+    let exported = tmp.join("exported.mzML");
+    let rewritten = tmp.join("rewritten.mzpeak");
+    let fixture = fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny.pwiz.1.1.mzML"),
+    )
+    .unwrap();
+    let start = fixture.find("<mzML").unwrap();
+    let stop = fixture.rfind("</mzML>").unwrap() + "</mzML>".len();
+    let fixture = &fixture[start..stop];
+    let terms = [
+        (
+            "MS:1004014",
+            "ion mobility isolation window target",
+            "0.407125",
+        ),
+        (
+            "MS:1004015",
+            "ion mobility isolation window lower offset",
+            "0.013",
+        ),
+        (
+            "MS:1004016",
+            "ion mobility isolation window upper offset",
+            "0.0235",
+        ),
+    ];
+    let mut xml = String::from("<isolationWindow>");
+    for (accession, name, value) in terms {
+        xml.push_str(&format!(
+            r#"<cvParam cvRef="MS" accession="{accession}" name="{name}" value="{value}" unitCvRef="UO" unitAccession="UO:0000010" unitName="second"/>"#,
+        ));
+    }
+    assert!(fixture.contains("<isolationWindow>"));
+    fs::write(&input, fixture.replacen("<isolationWindow>", &xml, 1)).unwrap();
+
+    let convert = |from: &std::path::Path, to: &std::path::Path, options: &[&str]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_mzpeak-convert"))
+            .arg(from)
+            .args(options)
+            .arg("--force")
+            .arg("-o")
+            .arg(to)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    let check = |path: &std::path::Path| {
+        let mut reader = MzPeakReader::new(path).unwrap();
+        let batches = reader
+            .open_parquet("spectra_metadata_precursors.parquet")
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut found = Vec::new();
+        for batch in batches {
+            let batch = batch.unwrap();
+            let windows = batch
+                .column_by_name("isolation_window")
+                .unwrap()
+                .as_struct();
+            for row in windows
+                .column_by_name("parameters")
+                .unwrap()
+                .as_list::<i64>()
+                .iter()
+                .flatten()
+            {
+                let params = row.as_struct();
+                let accessions = params
+                    .column_by_name("accession")
+                    .unwrap()
+                    .as_string::<i32>();
+                let units = params.column_by_name("unit").unwrap().as_string::<i32>();
+                let values = params.column_by_name("value").unwrap().as_struct();
+                let values = values
+                    .column_by_name("float")
+                    .unwrap()
+                    .as_primitive::<Float64Type>();
+                for (i, accession) in accessions.iter().enumerate() {
+                    if let Some(accession) = accession.filter(|s| s.starts_with("MS:100401")) {
+                        found.push((
+                            accession.to_owned(),
+                            units.value(i).to_owned(),
+                            values.value(i),
+                        ));
+                    }
+                }
+            }
+            let activation = batch.column_by_name("activation").unwrap().as_struct();
+            let params = activation
+                .column_by_name("parameters")
+                .unwrap()
+                .as_list::<i64>();
+            for row in params.iter().flatten() {
+                let names = row
+                    .as_struct()
+                    .column_by_name("name")
+                    .unwrap()
+                    .as_string::<i64>();
+                assert!(
+                    !names
+                        .iter()
+                        .flatten()
+                        .any(|s| s.starts_with("mzPeak precursor isolation window "))
+                );
+            }
+        }
+        let expected: Vec<_> = terms
+            .iter()
+            .map(|(acc, _, value)| {
+                (
+                    acc.to_string(),
+                    "UO:0000010".to_owned(),
+                    value.parse::<f64>().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(found, expected);
+        for spectrum in reader.iter() {
+            for precursor in spectrum.precursor_iter() {
+                for ion in &precursor.ions {
+                    assert!(!ion.params.as_deref().into_iter().flatten().any(|p| {
+                        matches!(p.curie(), Some(MZP_IM_WINDOW_LOWER | MZP_IM_WINDOW_UPPER))
+                    }));
+                }
+            }
+        }
+    };
+    convert(&input, &archive, &[]);
+    check(&archive);
+    convert(&archive, &exported, &["--to", "mzML"]);
+    let text = fs::read_to_string(&exported).unwrap();
+    for (term, _, _) in terms {
+        assert!(text.contains(term), "export lost {term}");
+    }
+    convert(&exported, &rewritten, &[]);
+    check(&rewritten);
+    fs::remove_dir_all(tmp).unwrap();
+}

@@ -2919,11 +2919,10 @@ impl SpectrumBuilder {
 
     /// Append the Q3 selections of the last spectrum. The caller supplies the precursor only
     /// when the source explicitly stated it.
-    pub fn append_product(&mut self, product: &crate::reader::SpectrumProduct, precursor_id: Option<&str>) {
+    pub fn append_product(&mut self, product: &crate::reader::SpectrumProduct) {
         let Some(source) = self.spectrum_index_counter.checked_sub(1) else { return };
-        let precursor = precursor_id.and_then(|id| self.id_to_index.get(id)).copied();
         self.product.source_index.append_value(source);
-        self.product.precursor_index.append_option(precursor);
+        self.product.precursor_index.append_option(product.precursor_index);
         self.product.product_index.append_value(self.product_index_counter);
         let window = &mut self.product.isolation_window;
         window.target.append_option(product.target.map(|v| v as f32));

@@ -3257,7 +3257,7 @@ fn filter_mzpeak_to_mzml(input: &Path, output: &Path, opts: &filter::FilterOpts)
             input.display(), stored_products.uninterpreted.join(", "));
     }
     let mut products_by_spectrum: std::collections::BTreeMap<u64, Vec<mzml_products::Window>> = Default::default();
-    let parents: HashSet<_> = stored_products.rows.iter().filter_map(|r| r.precursor_index).collect();
+    let parents: std::collections::HashSet<_> = stored_products.rows.iter().filter_map(|r| r.precursor_index).collect();
     let parent_ids: std::collections::HashMap<_, _> = if parents.is_empty() {
         Default::default()
     } else {
@@ -6024,6 +6024,7 @@ fn convert_file(
     let cap = max_spectra();
     // The spectra's SRM/MRM products, which mzdata reads and drops ([`mzml_products`]).
     let mut products = if scan_lane { mzml_products::read(read_path)? } else { Default::default() };
+    let product_parents = products.parent_indices(reader.get_index(), cap);
     let mut ms1 = Ms1Chroms::default();
     // The fidelity block's source side: points and, for mzML and imzML (whose arrays arrive at
     // their declared binary types), the numeric types.
@@ -6162,7 +6163,7 @@ fn convert_file(
         writer.write_spectrum(&entry)?;
         if let Some(p) = own_products {
             for product in p {
-                product.append_to(writer.spectrum_entry_buffer_mut());
+                product.append_to(writer.spectrum_entry_buffer_mut(), &product_parents);
             }
         }
         n += 1;
