@@ -371,6 +371,27 @@ is_a: UO:0000000
                 result = check_draft6.check_archive(p, self.spec, ontology)
                 self.assertEqual("software_name_cardinality" not in self.codes(result), expected)
 
+    def test_component_rule_checks_every_matching_scope(self):
+        obo = self.tmp / "components.obo"
+        obo.write_text("[Term]\nid: MS:1000443\n\n"
+                       "[Term]\nid: MS:1000484\nis_a: MS:1000443\n")
+        ontology = check_draft6.SignalOntology([obo])
+        rule = next(r for r in self.spec.schemas["semantic_rules"]["cv_mapping_rule_list"]
+                    if r["id"] == "analyzer_must")
+        components = [{"component_type": "analyzer", "parameters": [{"accession": "MS:1000484"}]},
+                      {"component_type": "detector", "parameters": []},
+                      {"component_type": "analyzer", "parameters": []}]
+        index = {"metadata": {"instrument_configuration_list": [{"components": components}]}}
+        rep = check_draft6.Report("example")
+        ontology.check_file_rules(index, [rule], rep)
+        self.assertEqual(rep.counts["file_rule:analyzer_must"], 2)
+        self.assertEqual(len(rep.errors), 1)
+        self.assertIn("components[2]", rep.errors[0]["message"])
+        components[2]["parameters"].append({"accession": "MS:1000443"})
+        rep = check_draft6.Report("example")
+        ontology.check_file_rules(index, [rule], rep)
+        self.assertEqual(rep.errors, [])
+
     def test_missing_page_index(self):
         self.assertFails(self.run_on(point_members(page_index=False)), "no_column_index")
 

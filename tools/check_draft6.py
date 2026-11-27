@@ -45,10 +45,10 @@ Checked
             (peaks) — point layout, and chunk layout via an untransformed
             chunk_secondary list column.
 
-Optional --obo checks ancestry of array-index data_type, array_type and unit
+Optional --obo checks mandatory file-level CV mappings and ancestry of array-index data_type, array_type and unit
 terms using local ontology snapshots. Without --obo, no ontology is loaded.
 
-Not checked: CV-mapping rules (semantic_rules.json, table_rules.json),
+Not checked: table CV-mapping rules and optional file CV-mapping rules,
 chunk value decoding (delta/numpress/grid) and parallel
 lengths inside chunks, auxiliary arrays, provenance signatures, encryption,
 imaging pixel rules beyond the IMS declaration, CURIEs inside Parquet values.
@@ -160,31 +160,62 @@ class SignalOntology:
             elif not ((field == "unit" and term == root) or self.is_descendant(term, root)):
                 rep.error("cv_term_ancestry", member, f"{detail}: expected a descendant of {root}")
 
-    def check_software_names(self, software, rep):
-        """Draft 6 software_must counts terms by accession, including repeated terms."""
-        if not software:
-            return
-        if "MS:1000531" not in self.parents:
-            rep.error("cv_ontology_missing", "mzpeak_index.json",
-                      "software_must needs a PSI-MS snapshot containing MS:1000531")
-            return
-        for record in software:
-            if not isinstance(record, dict):
-                continue  # reported by JSON Schema
-            names = []
-            for param in record.get("parameters") or []:
-                if not isinstance(param, dict):
-                    continue
-                term = param.get("accession")
-                if not isinstance(term, str):
-                    continue
-                term = self.aliases.get(term, term)
-                if term in self.parents and term not in self.obsolete and self.is_descendant(term, "MS:1000531"):
-                    names.append(term)
-            rep.counts["software_names_checked"] += 1
-            if len(names) != 1:
-                rep.error("software_name_cardinality", "mzpeak_index.json",
-                          f"software {record.get('id')!r} requires one software descendant; found {names} in supplied ontology")
+    def check_file_rules(self, index, rules, rep):
+        """Apply each mandatory pinned file mapping independently to its actual JSON records."""
+        for rule in rules:
+            if rule["requirement_level"] != "MUST":
+                continue
+            scope = rule["scope_path"]
+            param_path = rule["cv_element_path"].removeprefix(scope).strip("/").split("/")
+            for item, path in _mapping_values(index, scope.strip("/").split("/")):
+                accessions = [self.aliases.get(v, v) for v, _ in _mapping_values(item, param_path)
+                              if isinstance(v, str)]
+                result = []
+                rule_id = rule["id"]
+                rep.counts[f"file_rule:{rule_id}"] += 1
+                for term in rule["cv_terms"]:
+                    root = term["term_accession"]
+                    if root not in self.parents:
+                        rep.error("cv_ontology_missing", "mzpeak_index.json",
+                                  f"{rule_id} requires {root} from its declared ontology")
+                        break
+                    count = sum(
+                        v in self.parents and v not in self.obsolete and
+                        ((term["use_term"] and v == root) or
+                         (term["allow_children"] and self.is_descendant(v, root)))
+                        for v in accessions
+                    )
+                    result.append(count >= 1 and (term["is_repeatable"] or count == 1))
+                else:
+                    logic = rule["cv_terms_combination_logic"]
+                    satisfied = {"AND": all(result), "OR": any(result), "XOR": sum(result) == 1}[logic]
+                    if rule_id == "contact_must":
+                        rep.warn("contact_mapping_conflict", "mzpeak_index.json",
+                                 f"{path}: dedicated-field and contact parameter requirements conflict; "
+                                 f"literal contact_must satisfied={satisfied}")
+                    elif not satisfied:
+                        code = "software_name_cardinality" if rule_id == "software_must" else "file_cv_rule"
+                        rep.error(code, "mzpeak_index.json", f"{path}: {rule_id} fails for {accessions}")
+
+
+def _mapping_values(record, parts, path=""):
+    """Resolve the draft mapping syntax, including components[component_type=analyzer]."""
+    if not parts:
+        yield record, path
+        return
+    field, bracket, selector = parts[0].partition("[")
+    if not isinstance(record, dict) or field not in record or record[field] is None:
+        return
+    value = record[field]
+    if not bracket:
+        yield from _mapping_values(value, parts[1:], f"{path}/{field}")
+        return
+    if not isinstance(value, list):
+        return  # JSON Schema reports this type error.
+    key, _, wanted = selector.removesuffix("]").partition("=")
+    for i, item in enumerate(value):
+        if not key or (isinstance(item, dict) and item.get(key) == wanted):
+            yield from _mapping_values(item, parts[1:], f"{path}/{field}[{i}]")
 
 
 class Report:
@@ -440,7 +471,7 @@ def _check(arc, spec, rep, ontology):
     files = [f for f in idx.get("files", []) if isinstance(f, dict) and isinstance(f.get("name"), str)]
     meta = idx.get("metadata") if isinstance(idx.get("metadata"), dict) else {}
     if ontology is not None:
-        ontology.check_software_names(meta.get("software_list"), rep)
+        ontology.check_file_rules(idx, spec.schemas["semantic_rules"]["cv_mapping_rule_list"], rep)
 
     spaces = check_keys(idx, spec, rep)
     cv_ids = {str(v) for _, v in spaces.get("cv", [])}
