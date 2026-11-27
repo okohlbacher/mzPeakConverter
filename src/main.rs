@@ -16926,8 +16926,7 @@ mod tests {
             if expected {
                 let fd = &header[header.find("<fileDescription>").unwrap()..header.find("</fileDescription>").unwrap()];
                 let at = fd.find("<contact>").unwrap();
-                let label = if mzml.file_name().unwrap() == "direct.mzML" { "contact organization" } else { "contact affiliation" };
-                assert!(fd.contains(&format!(r#"<cvParam cvRef="MS" accession="MS:1000590" name="{label}" value="{AFFILIATION}"/>"#)), "{fd}");
+                assert!(fd.contains(&format!(r#"<cvParam cvRef="MS" accession="MS:1000590" name="contact organization" value="{AFFILIATION}"/>"#)), "{fd}");
                 for acc in ["MS:1000586", "MS:1000590", "MS:1000587", "MS:1000588", "MS:1000589"] {
                     assert_eq!(fd[at..].matches(&format!("accession=\"{acc}\"")).count(), 1, "{acc}: {fd}");
                 }
