@@ -2,6 +2,10 @@
 
 mzPeakConverter 0.19.0-rc.4 targets mzPeak 0.9 Draft 6. The review started with converter `c4db6fc` and used specification `d62f97c11f49eb1841149f390c56d49324c3e5d4`. The on-disk version is `0.9.0`. [Implementation plan](DRAFT6-CONFORMANCE.md) · [Pinned conformance requirements](https://github.com/HUPO-PSI/mzPeak-specification/blob/d62f97c11f49eb1841149f390c56d49324c3e5d4/docs/conformance.md)
 
+## Converter paths reviewed
+
+The CLI chooses the input reader, storage layout and output writer. mzML import also inspects the XML header for references and values that the common in-memory model cannot represent. The vendored mzPeak writer builds Arrow batches, writes Parquet facets and registers them in the ZIP index. An mzPeak-to-mzPeak rewrite takes a separate path that can copy existing members or decode and replace selected columns. An mzPeak-to-mzML export uses the reader's entity and signal indexes and rebuilds indexed XML offsets after metadata restoration. Those paths have different opportunities for data loss. The suite exercises each through the CLI and inspects the on-disk representations independently. [CLI](../src/main.rs) · [mzML source metadata](../src/mzml_refs.rs) · [mzPeak writer](../vendor/mzpeak_prototyping/src/writer.rs) · [Archive rewrite](../src/filter.rs) · [mzPeak reader](../vendor/mzpeak_prototyping/src/reader.rs) · [Indexed mzML](../src/mzml_index.rs)
+
 ## What changed and how it was challenged
 
 | Area | Bug or interoperability risk | Verification |
@@ -31,7 +35,7 @@ The released mzPeakValidator 0.9.25 rejects the entity-index role required by th
 
 The published `sample_may` mapping calls BTO:0000000 “brenda source tissue ontology”. The pinned BTO release names that accession “tissues, cell types and enzyme sources”. The independent CV audit reports this mismatch against the rule itself. It also reports two converter extension terms that retain the Bruker per-ion mobility band alongside the standard isolation-window attributes. Those terms fall outside the draft's list of optional selected-ion terms. [Sample mapping](https://github.com/HUPO-PSI/mzPeak-specification/blob/d62f97c11f49eb1841149f390c56d49324c3e5d4/schema/semantic_rules.json#L82-L95) · [Bruker mobility regression](../tests/draft6_mobility_window.rs)
 
-The tested C++ array-index parser calls `as_string()` on the unit even for an ordinal. Omitting this optional property also fails because the implementation accesses it with `at()`. The .NET reader accepts the tested four signal layouts but rejects a separate file containing standard scan-settings targets as objects. Its legacy target format is accepted as input by the converter. [C++ reader source](https://github.com/OpenMS/mzpeak/blob/abba6126976cd260cb46fe41b6d4c082420a19d2/src/data/array_index.cpp#L232-L240) · [Scan-settings schema](https://github.com/HUPO-PSI/mzPeak-specification/blob/d62f97c11f49eb1841149f390c56d49324c3e5d4/schema/scan_settings_list.json)
+The tested C++ array-index parser calls `as_string()` on the unit even for an ordinal. Omitting this optional property also fails because the implementation accesses it with `at()`. The .NET reader accepts the four tested converter output modes but rejects a separate file containing standard scan-settings targets as objects. Its legacy target format is accepted as input by the converter. [C++ reader source](https://github.com/OpenMS/mzpeak/blob/abba6126976cd260cb46fe41b6d4c082420a19d2/src/data/array_index.cpp#L232-L240) · [Scan-settings schema](https://github.com/HUPO-PSI/mzPeak-specification/blob/d62f97c11f49eb1841149f390c56d49324c3e5d4/schema/scan_settings_list.json)
 
 ## Test design
 
