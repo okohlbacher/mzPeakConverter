@@ -129,26 +129,15 @@ impl<
     D: DeconvolutedCentroidLike + BuildArrayMapFrom + BuildFromArrayMap,
 > ChromatogramSource for MzPeakReaderTypeOfSource<T, C, D>
 {
+    // VENDORED PATCH (mzPeakConverter audit #4): only stored chromatograms are served here. The
+    // TIC/BPC the spectrum table implies are `encoded_tic` / `encoded_bpc`, never invented entities
+    // of an archive whose chromatogram facet is empty or absent.
     fn get_chromatogram_by_id(&mut self, id: &str) -> Option<Chromatogram> {
-        if let Some(chrom) = self.get_chromatogram_by_id(id) {
-            return Some(chrom);
-        }
-        match id {
-            "TIC" => self.encoded_tic().ok(),
-            "BPC" => self.encoded_bpc().ok(),
-            _ => None,
-        }
+        self.get_chromatogram_by_id(id)
     }
 
     fn get_chromatogram_by_index(&mut self, index: usize) -> Option<Chromatogram> {
-        if let Some(chrom) = self.get_chromatogram(index) {
-            return Some(chrom);
-        }
-        match index {
-            0 => self.encoded_tic().ok(),
-            1 => self.encoded_bpc().ok(),
-            _ => None,
-        }
+        self.get_chromatogram(index)
     }
 
     fn count_chromatograms(&self) -> usize {
@@ -161,7 +150,7 @@ impl<
                     .map(|rg| rg.num_rows())
                     .sum::<i64>() as usize
             })
-            .unwrap_or(2)
+            .unwrap_or(0)
     }
 }
 
@@ -558,25 +547,16 @@ impl<
         }
 
         let reader = PointDataReader(builder, BufferContext::Spectrum);
-        if let Some(mut out) = reader.read_points_of(
+        let mut out = reader.read_points_of(
             index,
             self.query_indices.spectrum.data_index.as_point().unwrap(),
             &self.metadata.spectra.array_indices,
             delta_model.as_ref(),
-        )? {
-            for v in self.load_auxiliary_arrays_for_spectrum(index)? {
-                out.add(v);
-            }
-            Ok(Some(out))
-        } else if let Ok(arrays) = self.load_auxiliary_arrays_for_spectrum(index) {
-            let mut out = BinaryArrayMap::new();
-            for arr in arrays {
-                out.add(arr);
-            }
-            Ok(Some(out))
-        } else {
-            Ok(None)
+        )?.unwrap_or_default();
+        for auxiliary in self.load_auxiliary_arrays_for_spectrum(index)? {
+            out.add(auxiliary);
         }
+        Ok(Some(out))
     }
 
     pub fn get_spectrum_index_range_for_time_range(
@@ -642,7 +622,8 @@ impl<
             .with_projection(proj)
             .build()?;
 
-        for batch in reader.flatten() {
+        for batch in reader {
+            let batch = batch.map_err(io::Error::other)?;
             time_indexer.decode_batch(batch)?;
         }
 
@@ -1665,7 +1646,8 @@ impl<
             .build()?;
         let n = self.len();
         decoder.resize(n);
-        for batch in reader.flatten() {
+        for batch in reader {
+            let batch = batch.map_err(io::Error::other)?;
             decoder.decode_batch(&batch);
         }
 
@@ -1710,7 +1692,8 @@ impl<
             .0
             .with_row_filter(RowFilter::new(vec![Box::new(predicate)]))
             .build()?;
-        for batch in reader.flatten() {
+        for batch in reader {
+            let batch = batch.map_err(io::Error::other)?;
             decoder.decode_batch_chromatogram(batch);
         }
 
@@ -1721,7 +1704,8 @@ impl<
                 .0
                 .with_row_filter(RowFilter::new(vec![Box::new(predicate)]))
                 .build()?;
-            for batch in reader.flatten() {
+            for batch in reader {
+                let batch = batch.map_err(io::Error::other)?;
                 decoder.decode_batch_precursor(batch);
             }
         }
@@ -1734,8 +1718,16 @@ impl<
                 .0
                 .with_row_filter(RowFilter::new(vec![Box::new(predicate)]))
                 .build()?;
-            for batch in reader.flatten() {
+            for batch in reader {
+                let batch = batch.map_err(io::Error::other)?;
                 decoder.decode_batch_selected_ion(batch);
+            }
+        }
+
+        // VENDORED PATCH (mzPeakConverter, Draft 6): the SRM/MRM products, when the archive has them.
+        if let Some(builder) = optional_facet(self.handle.chromatograms_metadata_products()) {
+            for batch in builder?.build()? {
+                decoder.decode_batch_product(batch.map_err(io::Error::other)?);
             }
         }
 
@@ -1792,8 +1784,12 @@ impl<
                 }
             }
 
-            let arrays = if read_profiles
-            {
+            let has_auxiliary = self
+                .metadata
+                .spectrum_auxiliary_array_counts()
+                .get(index)
+                .is_some_and(|count| *count > 0);
+            let arrays = if read_profiles || (!read_peaks && has_auxiliary) {
                 self.get_spectrum_arrays(index as u64)
                     .inspect_err(|e| log::error!("Failed to read spectrum data for {index}: {e}"))
                     .ok()??
@@ -1801,14 +1797,25 @@ impl<
                 BinaryArrayMap::new()
             };
 
-            let peaks = if read_peaks
-            {
+            let has_ascii_peaks = self.metadata.peak_array_indices().is_some_and(|index| {
+                index.iter().any(|entry| entry.data_type == DataType::LargeBinary)
+            });
+            let peaks = if read_peaks && !read_profiles && (has_auxiliary || has_ascii_peaks) {
+                // Typed peak representations omit auxiliary arrays and ASCII annotations.
+                let arrays = self
+                    .get_spectrum_peak_arrays_with_params(index as u64, Some(description.params()))
+                    .inspect_err(|e| log::error!("Failed to read spectrum peak arrays for {index}: {e}"))
+                    .ok()??;
+                if has_auxiliary || arrays.iter().any(|(_, array)| array.dtype == mzdata::spectrum::BinaryDataArrayType::ASCII) {
+                    PeakDataLevel::RawData(arrays)
+                } else {
+                    PeakDataLevel::try_from(&arrays).ok()?
+                }
+            } else if read_peaks {
                 // The description is already in hand: hand its params to the peaks path so a
                 // per-spectrum TOF grid does not re-read the metadata row.
                 self.get_spectrum_peaks_with_params(index as u64, Some(description.params()))
-                    .inspect_err(|e| {
-                        log::error!("Failed to read spectrum peak data for {index}: {e}")
-                    })
+                    .inspect_err(|e| log::error!("Failed to read spectrum peak data for {index}: {e}"))
                     .ok()??
             } else {
                 PeakDataLevel::Missing
@@ -1979,7 +1986,8 @@ impl<
 
         let mut decoder = TimeEncodedSeriesDecoder::new(0, 1);
 
-        for batch in reader.flatten() {
+        for batch in reader {
+            let batch = batch.map_err(io::Error::other)?;
             decoder.decode_batch(batch);
         }
 
@@ -2038,7 +2046,8 @@ impl<
 
         let mut decoder = TimeEncodedSeriesDecoder::new(0, 1);
 
-        for batch in reader.flatten() {
+        for batch in reader {
+            let batch = batch.map_err(io::Error::other)?;
             decoder.decode_batch(batch);
         }
 
@@ -2087,24 +2096,31 @@ fn optional_facet<T>(facet: io::Result<T>) -> Option<io::Result<T>> {
     }
 }
 
-fn load_auxiliary_arrays_from(reader: ParquetRecordBatchReader) -> Vec<DataArray> {
+fn load_auxiliary_arrays_from(reader: ParquetRecordBatchReader) -> io::Result<Vec<DataArray>> {
     let mut results = Vec::new();
-    for bat in reader.flatten() {
-        let root = bat;
-        if let Some(data) = root.column(1).as_list_opt::<i64>() {
-            let data = data.values().as_struct();
-            let arrays = AuxiliaryArrayVisitor::default().visit(data);
-            results.extend(arrays);
-        } else if let Some(data) = root.column(1).as_list_opt::<i32>() {
-            let data = data.values().as_struct();
-            let arrays = AuxiliaryArrayVisitor::default().visit(data);
-            results.extend(arrays);
+    for batch in reader {
+        let batch = batch.map_err(io::Error::other)?;
+        let Some(column) = batch.column_by_name("auxiliary_arrays") else {
+            continue;
+        };
+        let lists = if let Some(list) = column.as_list_opt::<i32>() {
+            itertools::Either::Left(list.iter())
+        } else if let Some(list) = column.as_list_opt::<i64>() {
+            itertools::Either::Right(list.iter())
         } else {
-            panic!();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("auxiliary_arrays must be a list, found {}", column.data_type()),
+            ));
+        };
+        for value in lists.flatten() {
+            let arrays = value.as_struct_opt().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "auxiliary_arrays must contain structs")
+            })?;
+            results.extend(AuxiliaryArrayVisitor::default().visit(arrays));
         }
     }
-
-    results
+    Ok(results)
 }
 
 fn load_auxiliary_arrays_for_from<T: ChunkReader + 'static>(
@@ -2112,13 +2128,17 @@ fn load_auxiliary_arrays_for_from<T: ChunkReader + 'static>(
     mut builder: ParquetRecordBatchReaderBuilder<T>,
     index: u64,
 ) -> io::Result<Vec<DataArray>> {
-    let predicate_mask =
-        ProjectionMask::columns(builder.parquet_schema(), ["index", "auxiliary_arrays"]);
-
-    let proj = predicate_mask.clone();
+    let schema = builder.parquet_schema();
+    let predicate_mask = ProjectionMask::columns(schema, ["index"]);
+    let proj = ProjectionMask::columns(schema, ["index", "auxiliary_arrays"]);
 
     let predicate = ArrowPredicateFn::new(predicate_mask, move |batch| {
-        let spectrum_index: &UInt64Array = batch.column(0).as_primitive();
+        let spectrum_index = batch
+            .column_by_name("index")
+            .and_then(|column| column.as_any().downcast_ref::<UInt64Array>())
+            .ok_or_else(|| arrow::error::ArrowError::InvalidArgumentError(
+                "metadata auxiliary-array lookup requires a UInt64 index column".into(),
+            ))?;
         Ok(spectrum_index
             .iter()
             .map(|v| v.map(|i| i == index))
@@ -2131,10 +2151,7 @@ fn load_auxiliary_arrays_for_from<T: ChunkReader + 'static>(
     if let Some(rows) = rows {
         builder = builder.with_row_selection(rows);
     }
-    let reader = builder.build()?;
-
-    let results = load_auxiliary_arrays_from(reader);
-    Ok(results)
+    load_auxiliary_arrays_from(builder.build()?)
 }
 
 /// An abstract frontend for a particular [`BufferContext`] or analogous [`EntityType`](crate::archive::EntityType)
@@ -2286,7 +2303,8 @@ pub trait MzPeakSpectrumFacet: Sized {
             .with_row_filter(RowFilter::new(vec![Box::new(predicate)]))
             .with_batch_size(10_000)
             .build()?;
-        for batch in reader.flatten() {
+        for batch in reader {
+            let batch = batch.map_err(io::Error::other)?;
             decoder.decode_batch_spectrum(batch);
         }
 
@@ -2300,7 +2318,8 @@ pub trait MzPeakSpectrumFacet: Sized {
                 .with_row_filter(RowFilter::new(vec![Box::new(predicate)]))
                 .with_batch_size(10_000)
                 .build()?;
-            for batch in reader.flatten() {
+            for batch in reader {
+                let batch = batch.map_err(io::Error::other)?;
                 decoder.decode_batch_scan(batch);
             }
         }
@@ -2315,7 +2334,8 @@ pub trait MzPeakSpectrumFacet: Sized {
                 .with_row_filter(RowFilter::new(vec![Box::new(predicate)]))
                 .with_batch_size(10_000)
                 .build()?;
-            for batch in reader.flatten() {
+            for batch in reader {
+                let batch = batch.map_err(io::Error::other)?;
                 decoder.decode_batch_precursor(batch);
             }
         }
@@ -2330,7 +2350,8 @@ pub trait MzPeakSpectrumFacet: Sized {
                 .with_row_filter(RowFilter::new(vec![Box::new(predicate)]))
                 .with_batch_size(10_000)
                 .build()?;
-            for batch in reader.flatten() {
+            for batch in reader {
+                let batch = batch.map_err(io::Error::other)?;
                 decoder.decode_batch_selected_ion(batch);
             }
         }

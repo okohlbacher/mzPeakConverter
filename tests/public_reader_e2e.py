@@ -1,0 +1,148 @@
+"""Compare two independent mzPeak readers on a directory of public archives.
+
+The mirror's OpenMS tools.json supplies the executable and runtime environment.
+Existing OpenMS exports may be reused if their per-case log records success.
+An archive's result contains strict comparisons and separate measurements for
+empty-array representation and for nonzero primary signal. The latter two do
+not change the strict measurement.
+"""
+import argparse
+import base64
+from concurrent.futures import ProcessPoolExecutor
+from functools import partial
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import zlib
+
+from lxml import etree
+import numpy as np
+
+NS = "{http://psi.hupo.org/ms/mzml}"
+TYPES = {"MS:1000521": "<f4", "MS:1000523": "<f8", "MS:1000519": "<i4", "MS:1000522": "<i8"}
+PRIMARY = {"MS:1000514", "MS:1000515", "MS:1000595", "MS:1000617"}
+
+
+def signature(values):
+    return (len(values), hashlib.blake2b(values, digest_size=16).digest())
+
+
+def entities(path):
+    result = {}
+    for _, node in etree.iterparse(str(path), tag=(NS + "spectrum", NS + "chromatogram"), huge_tree=True):
+        key = (node.tag.split("}")[-1], node.get("id"))
+        if key in result:
+            raise ValueError(f"duplicate entity {key}")
+        arrays = {}
+        for array in node.iter(NS + "binaryDataArray"):
+            terms = {c.get("accession"): c.get("unitAccession") for c in array.iter(NS + "cvParam")}
+            known = PRIMARY & terms.keys()
+            if not known:
+                continue
+            kind, = known
+            dtype, = TYPES.keys() & terms.keys()
+            raw = base64.b64decode(array.findtext(NS + "binary") or "")
+            if "MS:1000574" in terms and raw:
+                raw = zlib.decompress(raw)
+            x = np.frombuffer(raw, dtype=TYPES[dtype]).astype("<f8", copy=False)
+            if kind == "MS:1000595":
+                x = x / {"UO:0000010": 60, "UO:0000028": 60000, "UO:0000031": 1, None: 1}[terms[kind]]
+            # MS peak intensities exposed by OpenMS use single precision.
+            if kind == "MS:1000515":
+                x = x.astype("<f4")
+            if kind in arrays:
+                raise ValueError(f"duplicate primary array in {key}: {kind}")
+            arrays[kind] = x
+        intensity = arrays.get("MS:1000515")
+        nonzero = intensity != 0 if intensity is not None else None
+        fingerprints = {}
+        for kind, x in arrays.items():
+            whole = signature(x)
+            positive = signature(x[nonzero]) if nonzero is not None and len(x) == len(nonzero) else whole
+            fingerprints[kind] = (whole, positive)
+        result[key] = int(node.get("defaultArrayLength")), fingerprints
+        node.clear()
+        while node.getprevious() is not None:
+            del node.getparent()[0]
+    return result
+
+
+def compare(a, b):
+    shared = a.keys() & b.keys()
+    result = dict(common=len(shared), independent=len(a), candidate=len(b),
+                  only_independent=len(a.keys() - b.keys()), only_candidate=len(b.keys() - a.keys()),
+                  example_only_independent=sorted(a.keys() - b.keys())[:3],
+                  example_only_candidate=sorted(b.keys() - a.keys())[:3],
+                  independent_points=sum(n for n, _ in a.values()), candidate_points=sum(n for n, _ in b.values()),
+                  identical_primary=0, identical_allowing_absent_empty_arrays=0,
+                  identical_nonzero_primary=0, differences={})
+    for key in sorted(shared):
+        n, x = a[key]
+        m, y = b[key]
+        same = n == m and x.keys() == y.keys() and all(v[0] == y[k][0] for k, v in x.items())
+        empty = n == m == 0 and all(v[0][0] == 0 for v in [*x.values(), *y.values()])
+        result["identical_primary"] += same
+        result["identical_allowing_absent_empty_arrays"] += same or empty
+        result["identical_nonzero_primary"] += empty or (x.keys() == y.keys() and all(v[1] == y[k][1] for k, v in x.items()))
+        if not (same or empty):
+            changed = sorted(k for k in x.keys() | y.keys() if k not in x or k not in y or x[k][0] != y[k][0])
+            label = f"{key[0]} {' '.join(changed)}"
+            group = result["differences"].setdefault(label, {"count": 0, "examples": []})
+            group["count"] += 1
+            if len(group["examples"]) < 3:
+                group["examples"].append([key[1], n, m])
+    return result
+
+
+def check(path, *, args, sha, tool):
+    rel = path.relative_to(args.corpus)
+    dest = args.work / rel.with_suffix("")
+    dest.mkdir(parents=True, exist_ok=True)
+    report = dest / "public-result.json"
+    if report.exists():
+        old = json.loads(report.read_text())
+        if old.get("binary_sha256") == sha and "comparison" in old:
+            return old
+    result = {"file": str(rel), "bytes": path.stat().st_size, "binary_sha256": sha}
+    try:
+        reference = dest / "independent.mzML"
+        legacy = dest / "result.json"
+        reusable = legacy.exists() and json.loads(legacy.read_text()).get("openms") == 0
+        executable = tool["path"]
+        if not (reference.exists() and (reusable or (dest / "openms.ok").exists())):
+            with (dest / "openms.log").open("w") as log:
+                subprocess.run([executable, "-in", path, "-out", reference, "-threads", "2"],
+                               env={**os.environ, **tool.get("env", {})}, stdout=log, stderr=subprocess.STDOUT, check=True)
+            (dest / "openms.ok").touch()
+        output = dest / "release.mzML"
+        with (dest / "release-export.log").open("w") as log:
+            subprocess.run([args.binary, path, "-o", output, "--force"], stdout=log, stderr=subprocess.STDOUT, check=True)
+        result["comparison"] = compare(entities(reference), entities(output))
+    except Exception as exc:
+        result["error"] = repr(exc)
+    report.write_text(json.dumps(result, indent=2) + "\n")
+    print(rel, result.get("error", "compared"), flush=True)
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for option in ("work", "corpus", "binary", "tools"):
+        parser.add_argument("--" + option, type=Path, required=True)
+    parser.add_argument("--jobs", type=int, default=4)
+    args = parser.parse_args()
+    with args.binary.open("rb") as source:
+        sha = hashlib.file_digest(source, "sha256").hexdigest()
+    tool = json.loads(args.tools.read_text())["openms-fileconverter"]
+    cases = sorted(args.corpus.rglob("*.mzpeak"), key=lambda p: p.stat().st_size)
+    if not cases:
+        raise SystemExit("no mzPeak archives in corpus")
+    with ProcessPoolExecutor(args.jobs) as pool:
+        results = list(pool.map(partial(check, args=args, sha=sha, tool=tool), cases, chunksize=1))
+    return int(any("error" in r for r in results))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1160,7 +1160,10 @@ pub struct SerializedArrayIndexEntry {
 /// Convert an Arrow [`DataType`] to a [`BinaryDataArrayType`]
 pub(crate) const fn arrow_to_array_type(data_type: &DataType) -> Option<BinaryDataArrayType> {
     match data_type {
-        DataType::LargeBinary => Some(BinaryDataArrayType::ASCII),
+        DataType::LargeBinary | DataType::Binary | DataType::Utf8 | DataType::LargeUtf8 => {
+            Some(BinaryDataArrayType::ASCII)
+        }
+        DataType::UInt8 => Some(BinaryDataArrayType::Unknown),
         DataType::Int32 => Some(BinaryDataArrayType::Int32),
         DataType::Int64 => Some(BinaryDataArrayType::Int64),
         DataType::UInt32 => Some(BinaryDataArrayType::Int32),
@@ -1210,7 +1213,12 @@ impl From<SerializedArrayIndexEntry> for ArrayIndexEntry {
             .rsplit_once(".")
             .map(|s| s.1.to_string())
             .unwrap_or_else(|| value.path.to_string());
-        let array_type = array_type_from_accession(value.array_type).unwrap_or(ArrayType::Unknown);
+        let array_type = match array_type_from_accession(value.array_type) {
+            Some(ArrayType::NonStandardDataArray { .. }) | None => {
+                ArrayType::nonstandard(&value.array_name)
+            }
+            Some(array_type) => array_type,
+        };
         let data_type = array_to_arrow_type(
             binary_datatype_from_accession(value.data_type).unwrap_or_default(),
         );
@@ -1379,7 +1387,8 @@ impl ArrayIndexEntry {
 
     /// Get the field name for this array index entry relative to its enclosing group from [`Self::path`]
     pub fn field_name(&self) -> &str {
-        self.path.rsplit(".").last().unwrap()
+        // The LEAF (`chunk.mz_chunk_values` -> `mz_chunk_values`); `.last()` of an rsplit was the root.
+        self.path.rsplit('.').next().unwrap()
     }
 
     /// Whether this describes an ion mobility array
@@ -1408,10 +1417,12 @@ impl ArrayIndex {
     }
 
     pub fn get(&self, key: &ArrayType) -> Option<&ArrayIndexEntry> {
-        self.entries
-            .iter()
-            .filter(|v| matches!(v.buffer_format, BufferFormat::Chunk | BufferFormat::Point | BufferFormat::Index))
-            .find(|v| v.array_type == *key)
+        // A signal column first: an `index`-role column of the same type (the parallel
+        // `<entity>_time`, a time array) is not the axis even when the index lists it first.
+        let of_type = || self.entries.iter().filter(|v| v.array_type == *key);
+        of_type()
+            .find(|v| matches!(v.buffer_format, BufferFormat::Chunk | BufferFormat::Point))
+            .or_else(|| of_type().find(|v| v.buffer_format == BufferFormat::Index))
     }
 
     pub fn get_all(&self, key: &ArrayType) -> impl Iterator<Item = &ArrayIndexEntry> {

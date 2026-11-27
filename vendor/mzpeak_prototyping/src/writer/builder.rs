@@ -389,13 +389,22 @@ impl MzPeakWriterBuilder {
         writer: W,
         mask_zero_intensity_runs: bool,
     ) -> MzPeakWriterType<W> {
+        self.try_build(writer, mask_zero_intensity_runs).expect("opening mzPeak archive writer")
+    }
+
+    /// Build a packed writer and return errors opening its output or temporary files.
+    pub fn try_build<W: Write + Send + Seek>(
+        self,
+        writer: W,
+        mask_zero_intensity_runs: bool,
+    ) -> Result<MzPeakWriterType<W>, parquet::errors::ParquetError> {
         let spectrum_fields = SpectrumFieldVisitors {
             spectrum_activation_fields: self.spectrum_activation_fields,
             spectrum_fields: self.spectrum_fields,
             spectrum_scan_fields: self.spectrum_scan_fields,
             spectrum_selected_ion_fields: self.spectrum_selected_ion_fields,
         };
-        MzPeakWriterType::new(
+        MzPeakWriterType::try_new(
             writer,
             self.spectrum_arrays,
             self.chromatogram_arrays,

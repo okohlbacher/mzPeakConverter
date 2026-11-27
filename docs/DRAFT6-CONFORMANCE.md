@@ -26,3 +26,72 @@ contact. With `--keep-contact`, the converter writes stated names and
 affiliations in the dedicated fields, carries the remaining parameters,
 and uses the dedicated fields to restore mzML contact CV terms on export.
 A validator applying `contact_must` to these archives may reject the contact.
+
+## Processing references
+
+The archive index carries the run defaults and full processing pipelines. A
+chromatogram array column with a single applicable pipeline across its traces
+names it in the Parquet array index. The entity row records its own processing
+reference. When an array's pipeline varies across rows and disagrees with the
+entity pipeline, the converter stores the exact per-array references in the
+entity's `mzML array processing overrides` parameter. This extension requires a
+reader that understands it. The standard Draft 6 fallback applies to other
+readers.
+
+A filtered archive's index carries the new processing pipelines. Some source
+facets also contain optional snapshots of run-level metadata in their footers.
+Those snapshots are carried through a rewrite as source metadata. The archive
+index holds the current run-level metadata.
+
+
+## Reproducing the checks
+
+The Rust tests exercise the converter through its normal CLI. The Python gate
+loads the JSON schemas from a local checkout and verifies actual ZIP and Parquet
+contents using PyArrow. The gate documents which semantic checks it implements.
+
+```sh
+git clone https://github.com/HUPO-PSI/mzPeak-specification.git /tmp/mzpeak-draft6
+git -C /tmp/mzpeak-draft6 checkout d62f97c11f49eb1841149f390c56d49324c3e5d4
+cargo test --release --locked
+python -m pip install pyarrow numpy jsonschema referencing
+MZPEAK_SPEC=/tmp/mzpeak-draft6 python -m unittest discover -s tests -p test_check_draft6.py
+target/release/mzpeak-convert tests/fixtures/tiny.pwiz.1.1.mzML -o tiny.mzpeak --force
+python tools/check_draft6.py --spec /tmp/mzpeak-draft6 --json tiny-check.json tiny.mzpeak
+python tests/zip_finalization.py target/release/mzpeak-convert
+```
+
+## Independent reader and validator compatibility
+
+The mzPeakValidator 0.9.25 bundled profile predates Draft 6. On the tiny point/chunk
+fixture it rejected `buffer_format: index` and the entity-key accession `MS:1003870`.
+Both are required by the pinned draft. Retain the legacy validator result when
+comparing reports across software versions.
+
+The PXD mirror's OpenMS FileConverter (revision `70cebcd144`) reads the previous
+converter's tiny archive. It rejects the Draft 6 example's unitless entity-index
+entry. In a controlled test the same member payloads were readable after changing
+that entry to a count unit. The generated archives follow the example's explicit
+JSON null for the unit of an ordinal. [Signal array index example](https://github.com/HUPO-PSI/mzPeak-specification/blob/d62f97c11f49eb1841149f390c56d49324c3e5d4/docs/layouts/signal-data.md#array-index)
+
+## PXD and public corpus runs
+
+The IBMI manifest records the exact file in each mirrored accession, byte size,
+storage mode, round-trip selection and expected diagnostic for the damaged RAW.
+The runner records SHA-256 of each source and executable, CLI commands, entity
+counts and three separate gate reports per readable case. Native acquisitions
+also have comparisons against independently decoded instrument data.
+
+```sh
+python tests/pxd_e2e.py --stage --work "$SCRATCH_DIR" \
+  --manifest tests/corpora/ibmi-draft6.tsv --binary "$BINARY" \
+  --gate tools/check_draft6.py --spec "$SPEC" --jobs 5
+python tests/public_reader_e2e.py --work "$PUBLIC_RESULTS" --corpus "$PUBLIC_ARCHIVES" \
+  --tools /ceph/ibmi/abi/opt/pxd-mirror/site/tools.json --binary "$BINARY" --jobs 4
+```
+
+The public reader test reads the archives in `tests/corpora/public-draft6-urls.txt`
+with OpenMS and the converter. It compares decoded arrays per native ID and
+records missing entities, lengths, and differences in m/z, intensity, time and
+wavelength. It reports explicit empty arrays separately from omitted empty
+arrays. Intensity comparison uses the precision exposed by OpenMS.

@@ -329,7 +329,7 @@ pub fn normalize_grid(list: &mut [ScanSettings]) -> Result<(Vec<serde_json::Valu
     let mut audit = Vec::new();
     let mut transformations = Vec::new();
     for (index, settings) in list.iter_mut().enumerate() {
-        let duplicate = index != grid && states(settings, &COUNTS);
+        let duplicate = index != grid && (states(settings, &COUNTS) || states(settings, &GRID_LENGTHS));
         if duplicate && signature(settings) != canonical {
             bail!("imaging scan settings {:?} declare a different pixel grid; the Imaging profile supports one grid per archive", settings.id);
         }

@@ -148,6 +148,9 @@ pub struct ZipArchiveWriter<W: Write + Send + Seek> {
     archive_writer: Option<ZipWriter<W>>,
     index: FileIndex,
     wrote_index: bool,
+    /// CV prefixes the members use, noted by whoever wrote them (audit #3); the index JSON's own
+    /// are added at [`Self::write_index`], where `cv_list` is completed or the archive refused.
+    cv_usage: crate::cv_scope::CvUsage,
 }
 
 impl<W: Write + Send + Seek> Drop for ZipArchiveWriter<W> {
@@ -179,6 +182,7 @@ impl<W: Write + Send + Seek> ZipArchiveWriter<W> {
             archive_writer: Some(archive_writer),
             index: Default::default(),
             wrote_index: false,
+            cv_usage: Default::default(),
         }
     }
 
@@ -286,8 +290,32 @@ archive, nor was one given via the file index entry"#,
         Ok(digest)
     }
 
+    /// Record the CV prefixes a member written into this archive uses ([`crate::cv_scope`]).
+    pub fn note_cv_usage(&mut self, usage: crate::cv_scope::CvUsage) {
+        self.cv_usage.extend(usage);
+    }
+
+    /// The gate of audit #3: `cv_list` (in `metadata`) completed for every prefix the members and
+    /// the index itself use, or an error naming each prefix it cannot declare.
+    fn reconcile_cv_list(usage: &crate::cv_scope::CvUsage, index: &serde_json::Value, metadata: &mut HashMap<String, serde_json::Value>) -> io::Result<()> {
+        let mut usage = usage.clone();
+        usage.json(&index["files"], "mzpeak_index.json `files`");
+        for (key, value) in metadata.iter().filter(|(key, _)| key.as_str() != "cv_list") {
+            usage.json(value, &format!("mzpeak_index.json metadata `{key}`"));
+        }
+        if usage.is_empty() {
+            return Ok(());
+        }
+        let mut cvs = metadata.get("cv_list").and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
+        crate::cv_scope::reconcile(&mut cvs, &usage).map_err(io::Error::other)?;
+        metadata.insert("cv_list".into(), cvs.into());
+        Ok(())
+    }
+
     fn write_index(&mut self) -> ZipResult<()> {
         if !self.wrote_index {
+            let files = serde_json::to_value(&self.index).map_err(io::Error::from)?;
+            Self::reconcile_cv_list(&self.cv_usage, &files, &mut self.index.metadata)?;
             self.zip_mut()
                 .start_file(FileIndex::index_file_name(), file_options())?;
             serde_json::to_writer_pretty(self.archive_writer.as_mut().unwrap(), &self.index)
@@ -312,13 +340,26 @@ archive, nor was one given via the file index entry"#,
             if let Some(raw) = original.get(entry.name.as_str()) {
                 let mut raw = (*raw).clone();
                 raw["checksum"] = serde_json::to_value(&entry.checksum)?;
+                if !matches!(entry.entity_type, EntityType::Other(_)) {
+                    raw["entity_type"] = serde_json::to_value(&entry.entity_type)?;
+                }
+                if !matches!(entry.data_kind, DataKind::Other(_)) {
+                    raw["data_kind"] = serde_json::to_value(&entry.data_kind)?;
+                }
+                if let Some(properties) = raw.as_object_mut() {
+                    if let Some(mapping) = properties.remove("metadata_mapping") {
+                        properties.entry("column_mapping").or_insert(mapping);
+                    }
+                }
                 Ok(raw)
             } else {
                 serde_json::to_value(entry)
             }
         }).collect::<Result<Vec<_>, _>>().map_err(io::Error::from)?;
         source["files"] = files.into();
-        source["metadata"] = serde_json::to_value(&self.index.metadata).map_err(io::Error::from)?;
+        let mut metadata = self.index.metadata.clone();
+        Self::reconcile_cv_list(&self.cv_usage, &source, &mut metadata)?;
+        source["metadata"] = serde_json::to_value(&metadata).map_err(io::Error::from)?;
         self.zip_mut().start_file(FileIndex::index_file_name(), file_options())?;
         serde_json::to_writer_pretty(self.zip_mut(), &source).map_err(io::Error::from)?;
         self.wrote_index = true;
@@ -1273,6 +1314,21 @@ impl<T: ArchiveSource + 'static> ArchiveReader<T> {
             Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "Chromatogram metadata entry not found",
+            ))
+        }
+    }
+
+    /// VENDORED PATCH (mzPeakConverter, Draft 6): the SRM/MRM products facet, when written.
+    pub fn chromatograms_metadata_products(
+        &self,
+    ) -> io::Result<ParquetRecordBatchReaderBuilder<T::File>> {
+        if let Some(meta) = self.members.chromatogram_product_metadata.as_ref() {
+            self.archive
+                .read_index(meta.entry_index, Some(meta.metadata.clone().unwrap()))
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Chromatogram products entry not found",
             ))
         }
     }

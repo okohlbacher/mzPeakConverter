@@ -1870,32 +1870,41 @@ pub fn normalize_wire_metadata(metadata: &mut serde_json::Map<String, serde_json
         if let Some(id) = run.remove("default_instrument_id") {
             run.entry("default_instrument_configuration_id").or_insert(id);
         }
-
     }
 
-    let software_ids: std::collections::HashSet<String> = metadata.get("software_list").and_then(Value::as_array)
-        .into_iter().flatten().filter_map(|item| item["id"].as_str()).map(str::to_owned).collect();
-    // Required software references must resolve. Keep unknown acquisition and processing software
-    // explicit, without attributing either to a tool that was not stated.
-    let mut unstated = String::from("software_not_stated");
-    if software_ids.contains(&unstated) {
-        let existing = metadata["software_list"].as_array().unwrap().iter().find(|s| {
-            s["id"] == unstated && s["version"] == "" && s["parameters"].as_array().is_some_and(|params| {
-                params.iter().any(|p| p["name"] == "software identity not stated")
+    let installed = metadata.get("software_list").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let software_ids: std::collections::HashSet<String> = installed.iter()
+        .filter_map(|item| item["id"].as_str()).map(str::to_owned).collect();
+    // Required references must resolve. Use a generic software category for each role and
+    // label the identity as unstated, without substituting the converter or a named product.
+    let placeholder = |base: &str, accession: &str, category: &str| {
+        let existing = installed.iter().find(|item| {
+            item["version"] == "" && item["parameters"].as_array().is_some_and(|parameters| {
+                parameters.iter().any(|p| p["accession"] == accession)
+                    && parameters.iter().any(|p| p["name"] == "software identity not stated")
             })
+        }).and_then(|item| item["id"].as_str());
+        let id = existing.map(str::to_owned).unwrap_or_else(|| {
+            std::iter::once(base.to_owned()).chain((2..).map(|n| format!("{base}_{n}")))
+                .find(|id| !software_ids.contains(id)).unwrap()
         });
-        if existing.is_none() {
-            unstated = (2..).map(|n| format!("software_not_stated_{n}")).find(|id| !software_ids.contains(id)).unwrap();
+        json!({
+            "id": id, "version": "", "parameters": [
+                { "accession": accession, "name": category },
+                { "name": "software identity not stated" }
+            ]
+        })
+    };
+    let acquisition = placeholder("acquisition_software_not_stated", "MS:1001455", "acquisition software");
+    let processing = placeholder("software_not_stated", "MS:1001457", "data processing software");
+    let repair_ref = |item: &mut Value, placeholder: &Value| {
+        let Some(item) = item.as_object_mut() else { return false };
+        if item.get("software_reference").and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty() && software_ids.contains(id)) {
+            return false;
         }
-    }
-    let mut needs_placeholder = false;
-    let mut repair_ref = |item: &mut Value| {
-        if let Some(item) = item.as_object_mut() {
-            if !item.get("software_reference").and_then(Value::as_str).is_some_and(|id| !id.is_empty() && software_ids.contains(id)) {
-                item.insert("software_reference".into(), json!(unstated));
-                needs_placeholder = true;
-            }
-        }
+        item.insert("software_reference".into(), placeholder["id"].clone());
+        true
     };
     let normalize_order = |items: &mut [Value]| {
         items.sort_by_key(|item| item["order"].as_i64().unwrap_or_default());
@@ -1905,65 +1914,40 @@ pub fn normalize_wire_metadata(metadata: &mut serde_json::Map<String, serde_json
             }
         }
     };
+    let mut needs_acquisition = false;
+    let mut needs_processing = false;
     for config in metadata.get_mut("instrument_configuration_list").and_then(Value::as_array_mut).into_iter().flatten() {
-        repair_ref(config);
+        needs_acquisition |= repair_ref(config, &acquisition);
         if let Some(components) = config.get_mut("components").and_then(Value::as_array_mut) {
             normalize_order(components);
         }
     }
-    for processing in metadata.get_mut("data_processing_method_list").and_then(Value::as_array_mut).into_iter().flatten() {
-        if let Some(methods) = processing.get_mut("methods").and_then(Value::as_array_mut) {
+    for pipeline in metadata.get_mut("data_processing_method_list").and_then(Value::as_array_mut).into_iter().flatten() {
+        if let Some(methods) = pipeline.get_mut("methods").and_then(Value::as_array_mut) {
             normalize_order(methods);
-            methods.iter_mut().for_each(&mut repair_ref);
-        }
-    }
-    if needs_placeholder && !software_ids.contains(&unstated) {
-        if let Some(software) = metadata.entry("software_list").or_insert_with(|| json!([])).as_array_mut() {
-            software.push(json!({
-                "id": unstated, "version": "", "parameters": [
-                    { "accession": "MS:1000799", "name": "custom unreleased software tool" },
-                    { "name": "software identity not stated" }
-                ]
-            }));
-        }
-    }
-
-    fn collect_prefixes(value: &Value, prefixes: &mut std::collections::BTreeSet<String>) {
-        match value {
-            Value::Object(object) => for (key, child) in object {
-                if matches!(key.as_str(), "accession" | "unit") {
-                    if let Some((prefix, _)) = child.as_str().and_then(|s| s.split_once(':')) {
-                        prefixes.insert(prefix.into());
-                    }
-                }
-                collect_prefixes(child, prefixes);
-            },
-            Value::Array(array) => array.iter().for_each(|item| collect_prefixes(item, prefixes)),
-            _ => {}
-        }
-    }
-
-    let mut prefixes = std::collections::BTreeSet::new();
-    for value in metadata.values() {
-        collect_prefixes(value, &mut prefixes);
-    }
-    if !prefixes.is_empty() {
-        if let Some(cvs) = metadata.entry("cv_list").or_insert_with(|| json!([])).as_array_mut() {
-            use mzdata::params::ControlledVocabulary as CV;
-            let known = [CV::MS, CV::UO, CV::IMS, CV::EFO, CV::OBI, CV::HANCESTRO, CV::BFO, CV::NCIT, CV::BTO, CV::PRIDE];
-            for prefix in prefixes {
-                if cvs.iter().any(|cv| cv["id"] == prefix) {
-                    continue;
-                }
-                let entry = if prefix == MZP_CV_PREFIX {
-                    Some(mzp_cv_entry())
-                } else {
-                    known.iter().find(|cv| cv.prefix() == prefix).map(|cv| (*cv).into())
-                };
-                if let Some(entry) = entry {
-                    cvs.push(json!(entry));
-                }
+            for method in methods {
+                needs_processing |= repair_ref(method, &processing);
             }
+        }
+    }
+    for (needed, placeholder) in [(needs_acquisition, acquisition), (needs_processing, processing)] {
+        if needed && !software_ids.contains(placeholder["id"].as_str().unwrap()) {
+            if let Some(software) = metadata.entry("software_list").or_insert_with(|| json!([])).as_array_mut() {
+                software.push(placeholder);
+            }
+        }
+    }
+
+    // The prefixes of the run metadata itself, completed with pinned releases. A prefix with no
+    // declaration and no pinned release is left for the archive's gate to refuse
+    // (`ZipArchiveWriter::write_index`), which also sees the Parquet members: not dropped here.
+    let mut usage = crate::cv_scope::CvUsage::default();
+    for (key, value) in metadata.iter().filter(|(key, _)| key.as_str() != "cv_list") {
+        usage.json(value, &format!("metadata `{key}`"));
+    }
+    if !usage.is_empty() {
+        if let Some(cvs) = metadata.entry("cv_list").or_insert_with(|| json!([])).as_array_mut() {
+            let _ = crate::cv_scope::reconcile(cvs, &usage);
         }
     }
 }

@@ -9,8 +9,8 @@
 //! where it names nothing: the scans of a pyimzML export (GBM `Test_P15_r2`) name
 //! `instrumentConfiguration0` while its list holds `IC1`, and were stored as configuration 1 of a list
 //! that holds only 0. [`DanglingRefs`] finds those as the metadata and the scans are copied and drops
-//! each one: a software reference becomes empty (the spec's instrument configuration requires the
-//! string), a run default absent — [`crate::fixup_run_metadata`] then names the list's first entry, as
+//! each one: a software reference becomes empty in mzdata; the archive wire writer fills each
+//! required reference with an explicitly unstated acquisition or processing software record. A run default becomes absent — [`crate::fixup_run_metadata`] then names the list's first entry, as
 //! for a source that states none, since the spec's run requires all three — and a scan's
 //! configuration null (the vendored writer's [`NO_INSTRUMENT_CONFIGURATION`]). The archive declares
 //! [`DROPPED`] in `transformations`, and the run warns once, counting each kind and naming the ids as
@@ -77,7 +77,7 @@ pub const DROPPED: &str = "mzml:dangling-reference-dropped";
 
 /// The `software` id an mzML export declares, without version or term, for a `processingMethod`
 /// whose software the source does not state: mzML requires the method's `softwareRef` to name an
-/// entry, where an archive's `software_reference` may be empty.
+/// entry. The archive writer uses a corresponding role-specific placeholder on disk.
 pub const UNSTATED_SOFTWARE: &str = "software_not_stated";
 
 /// The name of the spectrum parameter that carries an mzML `<spectrum sourceFileRef="…">`: the
@@ -187,7 +187,7 @@ impl Header {
         for sample in target.samples_mut() {
             if let Some(terms) = self.sample_terms.get(&sample.id) {
                 for (name, term) in terms {
-                    if let Some(param) = sample.params.iter_mut().find(|p| p.accession.is_none() && p.name == *name) {
+                    if let Some(param) = sample.params.iter_mut().find(|p| p.controlled_vocabulary.is_none() && p.name == *name && p.accession.is_none_or(|acc| acc == term.accession)) {
                         param.accession = Some(term.accession);
                         param.controlled_vocabulary = Some(term.controlled_vocabulary);
                     }
@@ -594,6 +594,17 @@ impl DanglingRefs {
         let files: HashSet<String> = target.file_description().source_files.iter().map(|sf| sf.id.clone()).collect();
         this.files = files.clone();
         this.processing = processing.clone();
+        if let Some(settings) = target.scan_settings_mut() {
+            for setting in settings {
+                setting.source_file_refs.retain(|id| {
+                    let valid = files.contains(id);
+                    if !valid {
+                        this.note("scanSettings sourceFileRef", id.clone());
+                    }
+                    valid
+                });
+            }
+        }
         if let Some(run) = target.run_description_mut() {
             if let Some(id) = run.default_instrument_id.filter(|id| !this.configurations.contains(id)) {
                 run.default_instrument_id = None;
@@ -660,8 +671,7 @@ impl DanglingRefs {
     }
 
     /// Clear the `dataProcessingRef` of each array of a spectrum or chromatogram that names no
-    /// entry of the processing list, for a lane that writes the arrays as the source holds them (an
-    /// mzML output; an archive stores no such reference for a signal array). mzdata gives an array
+    /// entry of the processing list before an archive import or mzML export. mzdata gives an array
     /// that states none its spectrum's, else its list's default: so the list default that was
     /// dropped already ([`Self::check_metadata`]) comes back on every array and is cleared without
     /// being counted again, and any other id that names nothing is counted as a `dataProcessingRef`

@@ -205,11 +205,16 @@ class ZipArchive:
     """Packed archive; members are zero-copy slices of one mmap."""
 
     def __init__(self, path, rep):
+        self.buf = None
         self.fh = open(path, "rb")
         self.mm = mmap.mmap(self.fh.fileno(), 0, access=mmap.ACCESS_READ) if os.path.getsize(path) else b""
         self.buf = pa.py_buffer(self.mm)
         self.members = {}
-        zf = zipfile.ZipFile(self.fh)
+        try:
+            zf = zipfile.ZipFile(self.fh)
+        except Exception:
+            self.close()
+            raise
         seen = Counter()
         for info in zf.infolist():
             if info.is_dir():
@@ -307,6 +312,8 @@ def check_archive(path, spec):
         return rep.as_dict()
     try:
         _check(arc, spec, rep)
+    except Exception as e:  # noqa: BLE001 - a gate must report, not crash, on hostile input
+        rep.error("checker_exception", None, f"{type(e).__name__}: {e}")
     finally:
         arc.close()
     return rep.as_dict()
@@ -618,20 +625,24 @@ def check_signal(pf, f, ctx, prefixes, rep):
 
     idx_path = f"{prefix}.{ent}_index"
     idx_entries = [e for e in entries if e["path"] == idx_path]
-    if len(idx_entries) != 1:
-        rep.error("entity_index_entry", name, f"expected one entry for {idx_path}, found {len(idx_entries)} (signal-data.md)")
-        return
-    ie = idx_entries[0]
-    if ie["buffer_format"] != "index" or ie["array_type"] != "MS:1003870" or ie["data_type"] != "MS:1000522":
-        rep.error("entity_index_entry", name, "index entry needs buffer_format index, MS:1003870, MS:1000522")
-    if ie.get("sorting_rank") not in (None, 0):
-        rep.error("sorting_rank", name, f"{idx_path} sorting_rank {ie.get('sorting_rank')} (rank 0 is the index)")
+    # The spec constrains the index *column*; it gives an example entry for it but no
+    # MUST that the array index list it, so absence is a warning (conformance.md even
+    # says the layout-family rule "omit[s] index columns").
+    if not idx_entries:
+        rep.warn("entity_index_entry_absent", name, f"no array-index entry for {idx_path}")
+    elif len(idx_entries) > 1:
+        rep.error("entity_index_entry", name, f"{len(idx_entries)} entries for {idx_path}")
+    for ie in idx_entries[:1]:
+        if ie["buffer_format"] != "index" or ie["array_type"] != "MS:1003870" or ie["data_type"] != "MS:1000522":
+            rep.error("entity_index_entry", name, "index entry needs buffer_format index, MS:1003870, MS:1000522 (signal-data.md)")
     if not children or children[0] != f"{ent}_index":
         rep.error("entity_index_first", name, f"first column under {prefix} is {children[:1]} (layouts: MUST be {ent}_index)")
-    if f"{ent}_index" in children and not (_is_uint(root.field(f"{ent}_index").type) and root.field(f"{ent}_index").type.bit_width == 64):
-        rep.error("entity_index_type", name, f"{idx_path} is {root.field(f'{ent}_index').type}, must be uint64")
+        return
+    t_idx = root.field(f"{ent}_index").type
+    if not (_is_uint(t_idx) and t_idx.bit_width == 64):
+        rep.error("entity_index_type", name, f"{idx_path} is {t_idx}, must be unsigned 64-bit (signal-data.md)")
     for e in entries:
-        if e is ie or e["buffer_format"] != "index":
+        if e["path"] == idx_path or e["buffer_format"] != "index":
             continue
         if e["array_type"] == "MS:1000595":  # parallel time index
             leaf = e["path"].split(".", 1)[1]
@@ -640,8 +651,6 @@ def check_signal(pf, f, ctx, prefixes, rep):
                 rep.error("time_unit", name, f"{e['path']} unit {e.get('unit')} must be UO:0000031")
             if t is not None and not pa.types.is_float64(t):
                 rep.error("time_index_type", name, f"{e['path']} is {t}, must be float64")
-        if e.get("sorting_rank") == 0:
-            rep.error("sorting_rank", name, f"{e['path']} claims rank 0 (reserved for the index)")
 
     others = [e for e in entries if e["buffer_format"] != "index"]
     if prefix == "point":
@@ -662,7 +671,10 @@ def check_signal(pf, f, ctx, prefixes, rep):
     if shape_bad:
         return  # don't scan data whose declared shape is already wrong
 
-    ranks = sorted((e for e in others if isinstance(e.get("sorting_rank"), int) and e["sorting_rank"] >= 1),
+    # The entity index is always the outermost key. Ranked non-index arrays are then
+    # compared lexicographically in rank order; writers differ on whether the main axis
+    # is rank 0 or 1 (signal-data.md text vs. examples), and the order is what matters.
+    ranks = sorted((e for e in others if isinstance(e.get("sorting_rank"), int)),
                    key=lambda e: e["sorting_rank"])
     by_bf = {e["buffer_format"]: e for e in others}
     count_col = None  # point layout: one row per point
@@ -813,7 +825,8 @@ def main(argv=None):
     spec = Spec(a.spec)
     out = {"spec": str(Path(a.spec).resolve()), "spec_refs_checked": spec.n_refs,
            "spec_ref_errors": spec.ref_errors, "archives": []}
-    for p in a.archives:
+    # a spec whose $refs don't resolve can't validate anything: report and stop
+    for p in ([] if spec.ref_errors else a.archives):
         out["archives"].append(check_archive(p, spec))
     out["ok"] = not spec.ref_errors and all(r["ok"] for r in out["archives"])
     for r in out["archives"]:

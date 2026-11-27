@@ -1,6 +1,7 @@
 pub mod chunk_series;
 pub mod grid;
 pub mod constants;
+pub mod cv_scope;
 pub mod param;
 pub mod peak_series;
 pub mod spectrum;

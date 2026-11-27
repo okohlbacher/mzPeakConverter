@@ -2,7 +2,7 @@
 
 The TSV contains id, format (mzml/thermo/tdf), original path, bytes, mode
 (default/point/lossless) and roundtrip (0/1). Stage each input as the sole
-file or vendor directory under WORK/inputs/ID. Paths in the mirror are read-only.
+file or vendor directory under WORK/inputs/ID, or pass --stage. Paths in the mirror are read-only.
 Results identify the input, executable, exact commands and checked measurements.
 """
 import argparse
@@ -10,8 +10,8 @@ import base64
 import csv
 import hashlib
 import json
-import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import traceback
@@ -59,8 +59,19 @@ def mzml_rows(path, signals):
                 array_id, = primary
                 if array_id in arrays:
                     raise ValueError(f"two primary arrays {array_id} in {key}")
-                fingerprint = hashlib.sha256(values.astype("<f8", copy=False).tobytes()).hexdigest()
-                arrays[array_id] = (len(values), fingerprint)
+                values = values.astype("<f8", copy=False)
+                unit = next(c.get("unitAccession") for c in array.iter(MZML + "cvParam")
+                            if c.get("accession") == array_id)
+                # Draft 6 stores chromatogram time in minutes. Compare the same
+                # physical coordinate before hashing IEEE values. No ppm tolerance.
+                if array_id == "MS:1000595":
+                    divisors = {"UO:0000010": 60, "UO:0000028": 60000, "UO:0000031": 1}
+                    if unit not in divisors:
+                        raise ValueError(f"unrecognized chromatogram time unit {unit} in {key}")
+                    values = values / divisors[unit]
+                    unit = "UO:0000031"
+                fingerprint = hashlib.sha256(values.tobytes()).hexdigest()
+                arrays[array_id] = (len(values), unit, fingerprint)
         rows[key] = (int(el.attrib["defaultArrayLength"]), arrays)
         el.clear()
     return rows
@@ -86,6 +97,31 @@ def metadata(path):
     return records
 
 
+def stage(work, row):
+    source = Path(row["path"])
+    if source.stat().st_size != int(row["bytes"]):
+        raise ValueError(f"mirror size changed for {source}")
+    target = work / "inputs" / row["id"]
+    target.mkdir(parents=True, exist_ok=True)
+    if row["format"] != "tdf":
+        shutil.copyfile(source, target / source.name)
+        return
+    directory = target / "staged.d"
+    directory.mkdir(exist_ok=True)
+    with zipfile.ZipFile(source) as archive:
+        names = {"analysis.tdf", "analysis.tdf_bin"}
+        members = [info for info in archive.infolist()
+                   if Path(info.filename).name.lower() in names
+                   and "__MACOSX" not in Path(info.filename).parts]
+        if len(members) != 2 or {Path(i.filename).name.lower() for i in members} != names:
+            raise ValueError(f"expected one native TDF pair in {source}")
+        if len({Path(i.filename).parent for i in members}) != 1:
+            raise ValueError(f"TDF members occupy different directories in {source}")
+        for info in members:
+            with archive.open(info) as src, (directory / Path(info.filename).name.lower()).open("wb") as dst:
+                shutil.copyfileobj(src, dst, 4 << 20)
+
+
 def run_case(ctx, row):
     out = ctx.work / "outputs" / row["id"]
     out.mkdir(parents=True, exist_ok=True)
@@ -103,6 +139,8 @@ def run_case(ctx, row):
         run(name, sys.executable, ctx.gate, "--spec", ctx.spec, "--json", out / (name + ".json"), path)
 
     try:
+        if ctx.stage:
+            stage(ctx.work, row)
         staged, = (ctx.work / "inputs" / row["id"]).iterdir()
         archive = out / "run.mzpeak"
         options = {"default": [], "point": ["--layout", "point"], "lossless": ["--lossless"]}[row["mode"]]
@@ -170,6 +208,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("work", "manifest", "binary", "gate", "spec"):
         parser.add_argument("--" + name, required=True, type=Path)
+    parser.add_argument("--stage", action="store_true", help="copy the pinned mirror inputs to scratch")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--id", action="append")
     ctx = parser.parse_args()

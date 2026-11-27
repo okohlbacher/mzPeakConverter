@@ -444,7 +444,7 @@ fn manifest_resolves_unpacked_members_and_preserves_extensions() {
     let mzml = dir.join("filtered.mzML");
     ok(&mzpc(&unpacked, &mzml, &["--rt", "0.003-0.0055"]));
     assert_eq!(spectrum_ids(&mzml).len(), 4);
-    manifest["files"] = serde_json::json!([]);
+    manifest = serde_json::json!({"files": [], "metadata": {"version": "0.9.0"}});
     std::fs::write(index_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
     ok(&mzpc(&unpacked, &output, &["--ms-level", "1"]));
     ok(&mzpc(&unpacked, &mzml, &["--ms-level", "1"]));

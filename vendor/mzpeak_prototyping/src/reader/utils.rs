@@ -10,6 +10,45 @@ use mzpeaks::coordinate::{SimpleInterval, Span1D};
 
 use super::index::SpanDynNumeric;
 
+/// Build mzdata's byte buffer for an MS:1001479 array from Arrow string slots.
+pub(super) fn append_ascii(
+    output: &mut mzdata::spectrum::DataArray,
+    input: &arrow::array::ArrayRef,
+) -> bool {
+    use mzdata::spectrum::BinaryDataArrayType;
+
+    if output.dtype != BinaryDataArrayType::ASCII {
+        return false;
+    }
+
+    let original_len = output.data.len();
+    let mut append = |value: Option<&[u8]>| {
+        let bytes = value.unwrap_or_default();
+        let bytes = bytes.strip_suffix(&[0]).unwrap_or(bytes);
+        if !bytes.is_ascii() || bytes.contains(&0) {
+            return false;
+        }
+        output.data.extend_from_slice(bytes);
+        output.data.push(0);
+        true
+    };
+    let supported = if let Some(values) = input.as_string_opt::<i32>() {
+        values.iter().map(|s| s.map(str::as_bytes)).all(&mut append)
+    } else if let Some(values) = input.as_string_opt::<i64>() {
+        values.iter().map(|s| s.map(str::as_bytes)).all(&mut append)
+    } else if let Some(values) = input.as_binary_opt::<i32>() {
+        values.iter().all(&mut append)
+    } else if let Some(values) = input.as_binary_opt::<i64>() {
+        values.iter().all(&mut append)
+    } else {
+        false
+    };
+    if !supported {
+        output.data.truncate(original_len);
+    }
+    supported
+}
+
 pub type BatchIterator<'a> = Box<dyn Iterator<Item = Result<RecordBatch, ArrowError>> + 'a>;
 
 #[derive(Default, Debug)]

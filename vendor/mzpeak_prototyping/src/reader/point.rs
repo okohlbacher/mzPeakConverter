@@ -440,6 +440,19 @@ pub(crate) trait PointDataArrayReader {
 
             let Some(store) = bin_map.get_mut(f.name()) else { continue };
 
+            if store.dtype == BinaryDataArrayType::Unknown {
+                log::warn!("Skipping optional array {} of an unsupported data type", f.name());
+                bin_map.remove(f.name());
+                continue;
+            }
+            if store.dtype == BinaryDataArrayType::ASCII {
+                if !super::utils::append_ascii(store, arr) {
+                    log::warn!("Skipping optional array {}: values are not representable as ASCII", f.name());
+                    bin_map.remove(f.name());
+                }
+                continue;
+            }
+
             let has_nulls = arr.null_count() > 0;
             let is_mz_array = matches!(store.name, ArrayType::MZArray);
 
@@ -494,8 +507,6 @@ pub(crate) trait PointDataArrayReader {
                     let buf: &UInt8Array = arr.as_primitive();
                     extend_array!(buf);
                 }
-                DataType::LargeUtf8 => {}
-                DataType::Utf8 => {}
                 _ => {}
             }
         }
@@ -1292,6 +1303,108 @@ impl<'a, I: Iterator<Item = Result<RecordBatch, ArrowError>> + RecordBatchReader
     }
 }
 
+/// Decode complete, contiguous entries. A Parquet batch can cut a null-delimited
+/// run in half, and its stored bounds cannot locate a reconstructed point.
+fn query_null_marked_points<'a>(
+    reader: ParquetRecordBatchReader,
+    metadata: &'a ReaderMetadata,
+    index_column: usize,
+    coordinate_column: usize,
+    intensity_column: Option<usize>,
+    windows: [(Option<usize>, Option<SimpleInterval<f64>>); 2],
+) -> impl Iterator<Item = Result<RecordBatch, ArrowError>> + Send + 'a {
+    let mut entries = reader
+        .flat_map(move |result| {
+            match result.and_then(|batch| IndexSplittingIter::new(batch, index_column)) {
+                Ok(parts) => itertools::Either::Left(parts),
+                Err(error) => itertools::Either::Right(std::iter::once(Err(error))),
+            }
+        })
+        .peekable();
+    let entity_index = move |batch: &RecordBatch| {
+        batch
+            .column(0)
+            .as_struct()
+            .column(index_column)
+            .as_primitive::<UInt64Type>()
+            .value(0)
+    };
+    let mut decode = BatchIterpolater::new(metadata, index_column, coordinate_column);
+    std::iter::from_fn(move || {
+        let batch = match entries.next()? {
+            Ok(batch) => batch,
+            Err(error) => return Some(Err(error)),
+        };
+        let entity = entity_index(&batch);
+        let schema = batch.schema();
+        let mut parts = vec![batch];
+        while entries.peek().is_some_and(|next| {
+            next.as_ref()
+                .is_ok_and(|batch| entity_index(batch) == entity)
+        }) {
+            parts.push(entries.next().unwrap().unwrap());
+        }
+        let result = (|| {
+            let batch = if parts.len() == 1 {
+                parts.pop().unwrap()
+            } else {
+                arrow::compute::concat_batches(&schema, &parts)?
+            };
+            let mut batch = if decode.check_batch_has_nulls(&batch) {
+                decode.process_batch(batch)?
+            } else {
+                batch
+            };
+            if let Some(i) = intensity_column {
+                let root = batch.column(0).as_struct();
+                let intensity = root.column(i);
+                if intensity.null_count() > 0 {
+                    macro_rules! replace_nulls {
+                        ($dtype:ty) => {{
+                            let values = intensity
+                                .as_primitive::<$dtype>()
+                                .iter()
+                                .map(Option::unwrap_or_default);
+                            Arc::new(arrow::array::PrimitiveArray::<$dtype>::from_iter_values(
+                                values,
+                            )) as ArrayRef
+                        }};
+                    }
+                    let intensity = match intensity.data_type() {
+                        DataType::Float32 => replace_nulls!(Float32Type),
+                        DataType::Float64 => replace_nulls!(Float64Type),
+                        DataType::Int32 => replace_nulls!(arrow::datatypes::Int32Type),
+                        DataType::Int64 => replace_nulls!(arrow::datatypes::Int64Type),
+                        _ => intensity.clone(),
+                    };
+                    let mut columns = root.columns().to_vec();
+                    columns[i] = intensity;
+                    batch = RecordBatch::try_new(
+                        batch.schema(),
+                        vec![Arc::new(StructArray::new(
+                            root.fields().clone(),
+                            columns,
+                            root.nulls().cloned(),
+                        ))],
+                    )?;
+                }
+            }
+            for (column, window) in &windows {
+                if let (Some(column), Some(window)) = (column, window) {
+                    let coordinates = batch.column(0).as_struct().column(*column);
+                    batch = arrow::compute::filter_record_batch(
+                        &batch,
+                        &window.contains_dy(coordinates),
+                    )?;
+                }
+            }
+            Ok(batch)
+        })();
+        Some(result)
+    })
+    .filter(|batch| batch.as_ref().map_or(true, |b| b.num_rows() > 0))
+}
+
 mod sync_impl {
     use super::*;
 
@@ -1379,41 +1492,20 @@ mod sync_impl {
             query: Option<PageQuery>,
         ) -> io::Result<Box<dyn Iterator<Item = Result<RecordBatch, ArrowError>> + 'a + Send>>
         {
+            let context = self.1;
+            let coordinate = array_indices.get(&context.default_sorted_array());
+            let null_marked = coordinate.is_some_and(|entry| {
+                entry.transform == Some(crate::buffer_descriptors::BufferTransform::NullInterpolate)
+            });
             if let Some((rows, row_group_indices, proj, predicate)) = self.prepare_query(
                 index_range.into(),
-                coordinate_range,
-                ion_mobility_range,
+                if null_marked { None } else { coordinate_range },
+                if null_marked { None } else { ion_mobility_range },
                 query_index,
                 array_indices,
                 query,
                 true,
             ) {
-                let schema = self.0.schema();
-                let (_, subset) = schema.column_with_name(&array_indices.prefix).unwrap();
-                let subset = match subset.data_type() {
-                    DataType::Struct(subset) => subset,
-                    _ => panic!("Invalid point type"),
-                };
-
-                let context = self.1;
-
-                let mut index_column_idx = None;
-                let mut coordinate_column_idx = None;
-
-                if matches!(context, BufferContext::Spectrum) {
-                    let subset = arrow::datatypes::Schema::new(subset.clone());
-                    index_column_idx = subset
-                        .column_with_name(context.index_name())
-                        .map(|(i, _)| i);
-                    if let Some(coordinate_array_idx) =
-                        array_indices.get(&context.default_sorted_array())
-                    {
-                        coordinate_column_idx = subset
-                            .column_with_name(&coordinate_array_idx.path.split(".").last().unwrap())
-                            .map(|(i, _)| i);
-                    }
-                }
-
                 let it: ParquetRecordBatchReader = self
                     .0
                     .with_row_groups(row_group_indices)
@@ -1432,6 +1524,29 @@ mod sync_impl {
                         context,
                         coordinate_range,
                         metadata.spectra.grid_coefficients.as_ref(),
+                    )));
+                }
+
+                let schema = it.schema();
+                let Some((_, root)) = schema.column_with_name(&array_indices.prefix) else {
+                    return Ok(Box::new(it));
+                };
+                let DataType::Struct(fields) = root.data_type() else {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "point layout root is not a struct"));
+                };
+                let index_column_idx = fields.find(context.index_name()).map(|(i, _)| i);
+                let column_index = |path: &str| fields.find(path.rsplit('.').next().unwrap_or(path)).map(|(i, _)| i);
+                let coordinate_column_idx = coordinate.and_then(|entry| column_index(&entry.path));
+                if let (Some(index), Some(axis)) = (index_column_idx, coordinate_column_idx)
+                    && null_marked
+                {
+                    let intensity = array_indices.get(&ArrayType::IntensityArray)
+                        .and_then(|entry| column_index(&entry.path));
+                    let mobility = array_indices.iter().find(|entry| entry.is_ion_mobility())
+                        .and_then(|entry| column_index(&entry.path));
+                    let windows = [(Some(axis), coordinate_range), (mobility, ion_mobility_range)];
+                    return Ok(Box::new(query_null_marked_points(
+                        it, metadata, index, axis, intensity, windows,
                     )));
                 }
 

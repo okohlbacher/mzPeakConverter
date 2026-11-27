@@ -404,24 +404,42 @@ const COUNTS_UNIT: &str = "unitCvRef=\"MS\" unitAccession=\"MS:1000131\" unitNam
 const TIC_TYPE: &str = "<cvParam cvRef=\"MS\" accession=\"MS:1000235\" name=\"total ion current chromatogram\" value=\"\"/>\n          <binaryDataArrayList";
 const SIC_TYPE: &str = "<cvParam cvRef=\"MS\" accession=\"MS:1000627\" name=\"selected ion current chromatogram\" value=\"\"/>";
 
-/// Per chromatogram: id, how many of its points have a value in the facet's `intensity` column,
-/// and its number of auxiliary arrays.
+/// Per chromatogram, the id, its populated intensity points, and its auxiliary array count.
 fn chromatogram_values(archive: &Path) -> Vec<(String, usize, i64)> {
+    chromatogram_intensity_units(archive).into_iter()
+        .map(|(id, units, aux)| (id, units.values().sum(), aux)).collect()
+}
+
+/// Count signal points by the intensity unit declared in the array index.
+fn chromatogram_intensity_units(archive: &Path) -> Vec<(String, std::collections::BTreeMap<Option<String>, usize>, i64)> {
     let int64 = |c: &ArrayRef| -> Vec<i64> {
         let c = arrow::compute::cast(c, &arrow::datatypes::DataType::Int64).unwrap();
         c.as_primitive::<arrow::datatypes::Int64Type>().iter().map(|v| v.unwrap_or(0)).collect()
     };
-    let mut rows: Vec<(String, usize, i64)> = Vec::new();
+    let mut rows = Vec::new();
     for b in batches(archive, "chromatograms_metadata.parquet") {
         let (ids, aux) = (b.column_by_name("id").unwrap(), int64(b.column_by_name("number_of_auxiliary_arrays").unwrap()));
-        rows.extend((0..b.num_rows()).map(|i| (text(ids, i).unwrap_or_default(), 0, aux[i])));
+        rows.extend((0..b.num_rows()).map(|i| (text(ids, i).unwrap_or_default(), std::collections::BTreeMap::new(), aux[i])));
     }
-    for b in batches(archive, "chromatograms_data.parquet") {
+    let signal = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(member(archive, "chromatograms_data.parquet"))).unwrap();
+    let array_index = signal.metadata().file_metadata().key_value_metadata().unwrap().iter()
+        .find(|kv| kv.key == "chromatogram_array_index").unwrap().value.as_deref().unwrap();
+    let array_index: serde_json::Value = serde_json::from_str(array_index).unwrap();
+    let intensity: Vec<_> = array_index["entries"].as_array().unwrap().iter()
+        .filter(|entry| entry["array_type"] == "MS:1000515")
+        .map(|entry| (entry["path"].as_str().unwrap().strip_prefix("point.").unwrap(),
+            entry["unit"].as_str().map(str::to_owned))).collect();
+    for b in signal.build().unwrap() {
+        let b = b.unwrap();
         let point = b.column_by_name("point").unwrap().as_struct();
         let index = int64(point.column_by_name("chromatogram_index").unwrap());
-        let Some(intensity) = point.column_by_name("intensity") else { continue };
-        for (k, &i) in index.iter().enumerate() {
-            rows[i as usize].1 += usize::from(!intensity.is_null(k));
+        for (name, unit) in &intensity {
+            let column = point.column_by_name(name).unwrap();
+            for (k, &i) in index.iter().enumerate() {
+                if column.is_valid(k) {
+                    *rows[i as usize].1.entry(unit.clone()).or_insert(0) += 1;
+                }
+            }
         }
     }
     rows
@@ -443,18 +461,21 @@ fn exported_chromatogram_units(mzml: &Path) -> (usize, usize, Vec<String>) {
 /// PSI-MS allows an `intensity array` in counts per second (MS:1000814) or percent of base peak.
 /// Moved out of the `intensity` column like a device trace, such a TIC had no intensity left — in
 /// the archive (15 points, none with a value) or in either export — and none was synthesized in
-/// its place. An intensity stays the intensity, in every unit an ion current states; the unit is
-/// the chromatogram's `intensity array unit` parameter, and the archive declares it.
+/// its place. Each known intensity unit has a signal column. The synthesized BPC uses the
+/// separate detector-counts column and all three traces export to mzML.
 #[test]
 fn an_ion_current_in_another_intensity_unit_stays_the_intensity() {
     let dir = scratch("ion-current-units");
     const CPS: &str = "unitCvRef=\"MS\" unitAccession=\"MS:1000814\" unitName=\"counts per second\"";
     let cps = chromatogram_variant(&dir, "cps.mzML", &[(TIC_COUNTS, &TIC_COUNTS.replace(COUNTS_UNIT, CPS)), (SIC_COUNTS, &SIC_COUNTS.replace(COUNTS_UNIT, CPS))]);
     let (archive, _) = convert(&cps, &dir, "cps.mzpeak");
-    assert_eq!(chromatogram_values(&archive), [("BPC".to_string(), 3, 0), ("tic".to_string(), 15, 0), ("sic".to_string(), 10, 0)]);
+    let signal = |id: &str, unit: &str, points| (id.to_owned(), [(Some(unit.to_owned()), points)].into_iter().collect(), 0);
+    assert_eq!(chromatogram_intensity_units(&archive), [
+        signal("BPC", "MS:1000131", 3), signal("tic", "MS:1000814", 15), signal("sic", "MS:1000814", 10)
+    ]);
     let unit = |archive: &Path| -> Vec<Option<String>> { parameter(archive, "chromatograms_metadata.parquet", "intensity array unit").into_iter().map(|(_, v)| v).collect() };
-    assert_eq!(unit(&archive), [None, Some("MS:1000814".to_string()), Some("MS:1000814".to_string())]);
-    assert!(declared(&metadata(&archive), "mzml:chromatogram-intensity-unit-as-parameter"));
+    assert_eq!(unit(&archive), [None, None, None]);
+    assert!(!declared(&metadata(&archive), "mzml:chromatogram-intensity-unit-as-parameter"));
     let stated = vec!["MS:1000814".to_string(); 2];
     assert_eq!(exported_chromatogram_units(&convert(&archive, &dir, "cps.archive.mzML").0), (3, 0, stated.clone()), "archive export");
     let (direct, log) = convert(&cps, &dir, "cps.direct.mzML");
@@ -466,8 +487,8 @@ fn an_ion_current_in_another_intensity_unit_stays_the_intensity() {
     const PASCAL: &str = "unitCvRef=\"UO\" unitAccession=\"UO:0000110\" unitName=\"pascal\"";
     let odd = variant(TINY, &dir, "odd.mzML", &[(SIC_COUNTS, &SIC_COUNTS.replace(COUNTS_UNIT, PASCAL))]);
     let (archive, _) = convert(&odd, &dir, "odd.mzpeak");
-    assert_eq!(chromatogram_values(&archive)[2], ("sic".to_string(), 10, 0));
-    assert_eq!(unit(&archive), [None, None, Some("UO:0000110".to_string())]);
+    assert_eq!(chromatogram_intensity_units(&archive)[2], signal("sic", "UO:0000110", 10));
+    assert_eq!(unit(&archive), [None, None, None]);
 
     // Counts are counts: no parameter, nothing declared.
     let (archive, _) = convert(Path::new(TINY), &dir, "counts.mzpeak");
@@ -533,13 +554,13 @@ fn a_source_of_device_traces_alone_leaves_the_intensity_column_in_place() {
 
 /// The synthetic imzML states no scan start time: mzdata stores 0 for each, and a TIC and a
 /// base-peak chromatogram summed over its spectra had every point at time 0. None is synthesized;
-/// the facet holds the one placeholder row (empty id, no type, no points) the readers need. With a
+/// the facet is present and empty (through 0.18.x it held one id-less placeholder row). With a
 /// time on one spectrum of nine the chromatograms are back and the marker says how many state one.
 #[test]
 fn a_run_that_states_no_scan_time_gets_no_synthesized_chromatogram() {
     let dir = scratch("timeless");
     let (archive, _) = convert(Path::new(IMZML), &dir, "out.mzpeak");
-    assert_eq!(strings(&archive, "chromatograms_metadata.parquet", "id"), [Some(String::new())], "the placeholder alone");
+    assert_eq!(strings(&archive, "chromatograms_metadata.parquet", "id"), Vec::<Option<String>>::new(), "no row, no placeholder");
     assert_eq!(batches(&archive, "chromatograms_data.parquet").iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
     assert_eq!(metadata(&archive)["imaging"]["provenance"]["time"], "not stated by the source; index is the source list order");
 

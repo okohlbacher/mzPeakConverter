@@ -91,11 +91,11 @@ fn dangling_references_are_dropped_declared_and_warned_once() {
     assert_eq!(scan_configurations(&archive), [Some(0), None]);
     let ics = m["instrument_configuration_list"].as_array().unwrap();
     assert_eq!(ics.len(), 1, "{ics:?}");
-    assert_eq!(ics[0]["software_reference"], "software_not_stated", "IC1's softwareRef `acquisition` names nothing");
+    assert_eq!(ics[0]["software_reference"], "acquisition_software_not_stated", "IC1's softwareRef `acquisition` names nothing");
 
     // The self-closing `exporter` is back in the list, so `export`'s method still names it.
     let software = strings(&m["software_list"], "id");
-    assert_eq!(software, ["pwiz", "exporter", "mzpeak-convert", "software_not_stated"], "{:#}", m["software_list"]);
+    assert_eq!(software, ["pwiz", "exporter", "mzpeak-convert", "acquisition_software_not_stated", "software_not_stated"], "{:#}", m["software_list"]);
     assert_eq!(m["software_list"][1]["version"], "0.12");
     let dps = m["data_processing_method_list"].as_array().unwrap();
     let method_software: Vec<(&str, &str)> = dps

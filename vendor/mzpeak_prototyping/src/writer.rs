@@ -851,6 +851,8 @@ pub struct MzPeakWriterType<
     controlled_vocabularies: Vec<ControlledVocabularyEntry>,
     _t: PhantomData<(C, D)>,
     digest_summaries: Vec<DigestSummary>,
+    /// CV prefixes of the footer JSON written so far (audit #3, see [`crate::cv_scope`]).
+    cv_usage: crate::cv_scope::CvUsage,
 }
 
 impl<
@@ -860,6 +862,11 @@ impl<
 > AbstractMzPeakWriter for MzPeakWriterType<W, C, D>
 {
     fn append_key_value_metadata(&mut self, key: String, value: Option<String>) {
+        if let Some(json) = value.as_deref().filter(|v| key != "cv_list" && v.starts_with(['{', '['])) {
+            if let Ok(json) = serde_json::from_str::<serde_json::Value>(json) {
+                self.cv_usage.json(&json, &format!("footer `{key}`"));
+            }
+        }
         self.archive_writer
             .as_mut()
             .unwrap()
@@ -1023,6 +1030,38 @@ impl<
         spectrum_fields: SpectrumFieldVisitors,
         encryption_properties: HashMap<String, Arc<FileEncryptionProperties>>,
     ) -> Self {
+        Self::try_new(
+            writer,
+            spectrum_buffers_builder,
+            chromatogram_buffers_builder,
+            buffer_size,
+            mask_zero_intensity_runs,
+            shuffle_mz,
+            use_chunked_encoding,
+            use_chromatogram_chunked_encoding,
+            compression,
+            spectrum_peak_buffers_builder,
+            write_batch_config,
+            spectrum_fields,
+            encryption_properties,
+        ).expect("opening mzPeak archive writer")
+    }
+
+    pub fn try_new(
+        writer: W,
+        spectrum_buffers_builder: ArrayBuffersBuilder,
+        chromatogram_buffers_builder: ArrayBuffersBuilder,
+        buffer_size: usize,
+        mask_zero_intensity_runs: bool,
+        shuffle_mz: bool,
+        use_chunked_encoding: Option<ChunkingStrategy>,
+        use_chromatogram_chunked_encoding: Option<ChunkingStrategy>,
+        compression: Compression,
+        spectrum_peak_buffers_builder: ArrayBuffersBuilder,
+        write_batch_config: WriteBatchConfig,
+        spectrum_fields: SpectrumFieldVisitors,
+        encryption_properties: HashMap<String, Arc<FileEncryptionProperties>>,
+    ) -> Result<Self, parquet::errors::ParquetError> {
         let mut spectrum_metadata_buffer = SpectrumBuilder::default();
         spectrum_metadata_buffer.add_visitors_from(spectrum_fields);
 
@@ -1063,7 +1102,7 @@ impl<
             };
 
         let mut writer = ZipArchiveWriter::new(writer);
-        writer.start_spectrum_data().unwrap();
+        writer.start_spectrum_data().map_err(io::Error::from)?;
 
         let spectrum_data_encryption_props = encryption_properties
             .get(&FileEntry::from(MzPeakArchiveType::SpectrumDataArrays).name)
@@ -1080,7 +1119,7 @@ impl<
         );
 
         let peak_buffer_file =
-            tempfile::tempfile().expect("Failed to create temporary file to write peaks to");
+            tempfile::tempfile()?;
         let separate_peak_writer = Self::make_peaks_writer(
             peak_buffer_file,
             spectrum_buffers.prefix(),
@@ -1092,12 +1131,7 @@ impl<
             buffer_size,
             &encryption_properties,
         )
-        // A failed open used to be logged and SWALLOWED: the writer then fell back to a default
-        // (m/z f64, intensity f32) point peak writer, which cannot describe a chunked or grid facet.
-        // On diaPASEF that killed the parallel encoder mid-run ("peak-encode collector died"); on a
-        // DDA `.d` it exited 0 with all-null m/z and the real data dumped into a 163 MB
-        // `auxiliary_arrays` blob. There is no correct archive on this path, so refuse to write one.
-        .unwrap_or_else(|e| panic!("Failed to open peak writer: {e}"));
+        ?;
         let separate_peak_writer = Some(separate_peak_writer);
         let spectrum_data_row_groups = RowGroupCutter::new(
             data_props.max_row_group_row_count(),
@@ -1110,8 +1144,7 @@ impl<
                     SHA512HashingStream::new(writer),
                     spectrum_buffers.schema().clone(),
                     ArrowWriterOptions::new().with_properties(unbounded_rows(data_props)),
-                )
-                .unwrap(),
+                )?,
             ),
             spectrum_peaks_writer: separate_peak_writer,
             use_chunked_encoding,
@@ -1136,9 +1169,10 @@ impl<
                 ControlledVocabulary::UO.into(),
             ],
             digest_summaries: Vec::new(),
+            cv_usage: Default::default(),
         };
         this.add_spectrum_array_metadata();
-        this
+        Ok(this)
     }
 
     implement_mz_metadata!();
@@ -1327,6 +1361,9 @@ impl<
     ) -> Result<ZipArchiveWriter<W>, parquet::errors::ParquetError> {
         if self.archive_writer.is_some() {
             self.flush_data_arrays()?;
+            // Before the first metadata table is written, so every footer copy of `cv_list` is the
+            // index's.
+            self.reconcile_cv_scope().map_err(parquet::errors::ParquetError::General)?;
             // Per-facet counts (mzPeakConverter issue #1): `spectrum_count` on a DATA facet is one
             // past the largest spectrum index with a row in THIS file (0 when it has none), and
             // `spectrum_data_point_count` the points in THIS file — never the run total (which stays
@@ -1366,7 +1403,7 @@ impl<
 
             // ----------------------------------------------
             {
-                writer.start_spectrum_metadata().unwrap();
+                writer.start_spectrum_metadata().map_err(io::Error::from)?;
                 let metadata_fields = self.spectrum_metadata_buffer.spectrum().schema();
                 let encryption_props = writer
                     .current_entry()
@@ -1396,8 +1433,7 @@ impl<
 
             {
                 writer
-                    .start_for_entry(FileEntry::from(MzPeakArchiveType::SpectrumMetadataScans))
-                    .unwrap();
+                    .start_for_entry(FileEntry::from(MzPeakArchiveType::SpectrumMetadataScans)).map_err(io::Error::from)?;
                 writer.current_entry_mut().unwrap().column_mapping =
                     self.spectrum_metadata_buffer.scan_metadata_columns().into();
 
@@ -1427,8 +1463,7 @@ impl<
                 writer
                     .start_for_entry(FileEntry::from(
                         MzPeakArchiveType::SpectrumMetadataPrecursors,
-                    ))
-                    .unwrap();
+                    )).map_err(io::Error::from)?;
                 writer.current_entry_mut().unwrap().column_mapping = self
                     .spectrum_metadata_buffer
                     .precursor_metadata_columns()
@@ -1459,8 +1494,7 @@ impl<
                 writer
                     .start_for_entry(FileEntry::from(
                         MzPeakArchiveType::SpectrumMetadataSelectedIons,
-                    ))
-                    .unwrap();
+                    )).map_err(io::Error::from)?;
                 writer.current_entry_mut().unwrap().column_mapping = self
                     .spectrum_metadata_buffer
                     .selected_ion_metadata_columns()
@@ -1650,10 +1684,13 @@ impl<
                 }
             }
 
-            if !self.chromatogram_metadata_buffer.is_empty() {
+            // VENDORED PATCH (mzPeakConverter audit #4): the chromatogram facets are written even when
+            // no chromatogram was: a run without one gets them present and empty (zero rows), never a
+            // placeholder row, and the index metadata below is finalized either way.
+            {
                 // ----------------------------------------------
 
-                writer.start_chromatogram_metadata().unwrap();
+                writer.start_chromatogram_metadata().map_err(io::Error::from)?;
                 let metadata_fields = self.chromatogram_metadata_buffer.chromatogram().schema();
                 writer.current_entry_mut().unwrap().column_mapping = self
                     .chromatogram_metadata_buffer
@@ -1692,7 +1729,7 @@ impl<
                     .into();
                 let encryption_props = self.encryption_properties.get(&entry.name).cloned();
 
-                writer.start_for_entry(entry).unwrap();
+                writer.start_for_entry(entry).map_err(io::Error::from)?;
 
                 let metadata_fields = self.chromatogram_metadata_buffer.precursor().schema();
                 self.archive_writer = Some(Self::wrap_writer(
@@ -1718,7 +1755,7 @@ impl<
                     .into();
                 let encryption_props = self.encryption_properties.get(&entry.name).cloned();
 
-                writer.start_for_entry(entry).unwrap();
+                writer.start_for_entry(entry).map_err(io::Error::from)?;
 
                 let metadata_fields = self.chromatogram_metadata_buffer.selected_ion().schema();
                 self.archive_writer = Some(Self::wrap_writer(
@@ -1735,9 +1772,31 @@ impl<
                 (checksum, writer) = self.take_writer()?.unwrap();
                 self.digest_summaries.push(checksum);
 
+                // VENDORED PATCH (mzPeakConverter, Draft 6): the SRM/MRM products (Q3 windows),
+                // written only when a chromatogram has one — the spec: "usually empty or absent".
+                if self.chromatogram_metadata_buffer.product().len() > 0 {
+                    let mut entry = FileEntry::from(MzPeakArchiveType::ChromatogramMetadataProducts);
+                    entry.column_mapping = self
+                        .chromatogram_metadata_buffer
+                        .product_metadata_columns()
+                        .into();
+                    let encryption_props = self.encryption_properties.get(&entry.name).cloned();
+                    writer.start_for_entry(entry).map_err(io::Error::from)?;
+                    let metadata_fields = self.chromatogram_metadata_buffer.product().schema();
+                    self.archive_writer = Some(Self::wrap_writer(
+                        writer,
+                        metadata_fields,
+                        encryption_props,
+                    )?);
+                    let s = self.chromatogram_metadata_buffer.finish_product();
+                    self.write_struct_arrays(s)?;
+                    (checksum, writer) = self.take_writer()?.unwrap();
+                    self.digest_summaries.push(checksum);
+                }
+
                 // ----------------------------------------------
 
-                writer.start_chromatogram_data().unwrap();
+                writer.start_chromatogram_data().map_err(io::Error::from)?;
                 let encryption_props = writer
                     .current_entry()
                     .and_then(|v| self.encryption_properties.get(&v.name).cloned());
@@ -1770,20 +1829,69 @@ impl<
                     Some(self.chromatogram_data_buffers.point_count().to_string()),
                 );
                 self.append_metadata();
-                if let Err(e) = self.copy_metadata_to_index() {
-                    log::error!("Failed to copy metadata to file index: {e}");
-                }
+                self.copy_metadata_to_index().map_err(std::io::Error::from)?;
                 (checksum, writer) = self.take_writer()?.unwrap();
                 writer.flush()?;
                 self.digest_summaries.push(checksum);
             }
 
+            writer.note_cv_usage(std::mem::take(&mut self.cv_usage));
             Ok(writer)
         } else {
             Err(parquet::errors::ParquetError::EOF(
                 "Already closed file".into(),
             ))
         }
+    }
+
+    /// DELIBERATE DEVIATION (mzPeakConverter, Draft 6 audit #3): complete `cv_list` for every CV
+    /// prefix the archive's tables, array indices and run metadata use, or refuse
+    /// ([`crate::cv_scope::reconcile`]). The tables are read in memory, before they are written:
+    /// a non-draining copy of each metadata builder, scanned for its CURIE leaves only.
+    fn reconcile_cv_scope(&mut self) -> Result<(), String> {
+        use crate::cv_scope::term_marker_leaves;
+        let mut usage = std::mem::take(&mut self.cv_usage);
+        let marked = |columns: Vec<crate::param::MetadataColumn>| {
+            term_marker_leaves(&serde_json::to_value(columns).unwrap_or_default())
+        };
+        let name = |t: MzPeakArchiveType| t.tag_file_suffix().to_string();
+        let s = &self.spectrum_metadata_buffer;
+        let c = &self.chromatogram_metadata_buffer;
+        let w = &self.wavelength_spectrum_metadata_buffer;
+        let mut record = |kind, table: arrow::array::ArrayRef, columns| {
+            usage.array(table.as_ref(), "", &name(kind), &marked(columns), false);
+        };
+        record(MzPeakArchiveType::SpectrumMetadata, s.spectrum().finish_cloned(), s.spectrum_metadata_columns());
+        record(MzPeakArchiveType::SpectrumMetadataScans, s.scan().finish_cloned(), s.scan_metadata_columns());
+        record(MzPeakArchiveType::SpectrumMetadataPrecursors, s.precursor().finish_cloned(), s.precursor_metadata_columns());
+        record(MzPeakArchiveType::SpectrumMetadataSelectedIons, s.selected_ion().finish_cloned(), s.selected_ion_metadata_columns());
+        record(MzPeakArchiveType::ChromatogramMetadata, c.chromatogram().finish_cloned(), c.chromatogram_metadata_columns());
+        record(MzPeakArchiveType::ChromatogramMetadataPrecursors, c.precursor().finish_cloned(), c.precursor_metadata_columns());
+        record(MzPeakArchiveType::ChromatogramMetadataSelectedIons, c.selected_ion().finish_cloned(), c.selected_ion_metadata_columns());
+        record(MzPeakArchiveType::ChromatogramMetadataProducts, c.product().finish_cloned(), c.product_metadata_columns());
+        record(MzPeakArchiveType::WavelengthSpectrumMetadata, w.spectrum().finish_cloned(), w.spectrum_metadata_columns());
+        record(MzPeakArchiveType::WavelengthSpectrumMetadataScans, w.scan().finish_cloned(), w.scan_metadata_columns());
+        let indices = [
+            ("spectra_data array index", Some(self.spectrum_data_buffers.as_array_index().to_json())),
+            ("spectra_peaks array index", self.spectrum_peaks_writer.as_ref().map(|p| p.buffers().as_array_index().to_json())),
+            ("chromatograms_data array index", Some(self.chromatogram_data_buffers.as_array_index().to_json())),
+            ("wavelength_spectra_data array index", self.wavelength_spectrum_data_buffers.as_ref().map(|b| b.as_array_index().to_json())),
+        ];
+        for (at, json) in indices {
+            if let Some(json) = json.and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok()) {
+                usage.json(&json, at);
+            }
+        }
+        for (key, value) in base::wire_run_metadata(&self.mz_metadata, &self.controlled_vocabularies) {
+            if key != crate::constants::CV_LIST_KEY {
+                usage.json(&value, &format!("metadata `{key}`"));
+            }
+        }
+        let mut cvs: Vec<serde_json::Value> = self.controlled_vocabularies.iter().map(|cv| serde_json::json!(cv)).collect();
+        crate::cv_scope::reconcile(&mut cvs, &usage)?;
+        self.controlled_vocabularies = serde_json::from_value(cvs.into()).map_err(|e| e.to_string())?;
+        self.cv_usage = usage;
+        Ok(())
     }
 
     /// Finish writing Parquet files and metadata to the ZIP archive, flush the buffer,
@@ -1820,6 +1928,7 @@ impl<
 > Drop for MzPeakWriterType<W, C, D>
 {
     fn drop(&mut self) {
+        if std::thread::panicking() { return; }
         if let Err(e) = self.finish() {
             log::trace!("While dropping MzPeakWriterType: {e}")
         }

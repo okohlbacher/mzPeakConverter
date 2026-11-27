@@ -57,9 +57,12 @@ jobs:
       - name: Check emitted archives against the pinned Draft 6
         if: runner.os == 'Linux'
         run: |
-          python -m pip install 'pyarrow==26.0.1' 'jsonschema>=4.22,<5' 'referencing>=0.35,<1'
+          python -m pip install 'pyarrow==26.0.1' 'numpy>=1.26,<3' 'jsonschema>=4.22,<5' 'referencing>=0.35,<1'
           ./target/release/mzpeak-convert tests/fixtures/tiny.pwiz.1.1.mzML --lossless -o point.mzpeak
           ./target/release/mzpeak-convert tests/fixtures/imaging/Synthetic_DeclaredGrid.imzML -o imaging.mzpeak
+          MZPEAK_SPEC=mzpeak-draft6 python -m unittest discover -s tests -p test_check_draft6.py
+          MZPEAK_CONVERT=./target/release/mzpeak-convert python -m unittest discover -s tests -p test_draft6_reader_layouts.py
+          python tests/zip_finalization.py ./target/release/mzpeak-convert
           python tools/check_draft6.py --spec mzpeak-draft6 out.mzpeak point.mzpeak imaging.mzpeak
       # Real end-to-end test of the Bruker timsdata SDK path (--bruker-sdk) — Linux only (no macOS SDK).
       # Runs ONLY when the runner exposes libtimsdata.so + a sample .d via repo variables (github-hosted

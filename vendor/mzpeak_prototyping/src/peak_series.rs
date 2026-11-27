@@ -135,9 +135,22 @@ pub fn array_map_to_schema_arrays_and_excess(
                 .clone()
                 .with_priority(Some(crate::buffer_descriptors::BufferPriority::Primary))
                 .to_string();
-            let matched = schema
-                .iter()
-                .find(|c| c.name() == fieldref.name() || *c.name() == primary_name);
+            // VENDORED PATCH (mzPeakConverter, Draft 6): a chromatogram array goes into a column of
+            // its own unit only — the exact name, else a column of the same array type and unit (a
+            // precision twin) — and to `auxiliary_arrays`, in its unit, when there is none. Matched
+            // by its primary name, an intensity in counts per second was written into the detector-
+            // counts `intensity` column and read back as counts.
+            let matched = if matches!(context, BufferContext::Chromatogram) {
+                let meta = |f: &arrow::datatypes::FieldRef, key: &str| f.metadata().get(key).cloned();
+                let same_kind = |c: &&arrow::datatypes::FieldRef| {
+                    ["array_accession", "unit", "buffer_format"].iter().all(|k| meta(c, k) == meta(&fieldref, k))
+                };
+                schema.iter().find(|c| c.name() == fieldref.name()).or_else(|| schema.iter().find(same_kind))
+            } else {
+                schema
+                    .iter()
+                    .find(|c| c.name() == fieldref.name() || *c.name() == primary_name)
+            };
             match matched {
                 Some(field) => {
                     // Adopt the schema field (carries the primary name + any custom metadata such as

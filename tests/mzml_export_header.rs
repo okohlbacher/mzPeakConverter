@@ -268,7 +268,7 @@ fn a_direct_mzml_export_drops_the_references_that_name_nothing() {
     assert!(!log.contains("dropped references"), "the archive holds no reference that dangles: {log}");
     let a = read(&exported, "dangling_refs → mzPeak → mzML");
     assert_eq!(a.scan_configurations, m.scan_configurations);
-    assert_eq!(a.configurations[0].software_ref.as_deref(), Some("software_not_stated"));
+    assert_eq!(a.configurations[0].software_ref.as_deref(), Some("acquisition_software_not_stated"));
     assert_eq!(a.run["defaultSourceFileRef"], "sf1");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -447,7 +447,7 @@ fn draft6_processing_scopes_resolve_from_chromatogram_arrays_to_their_pipeline()
     assert!(meta["run"].get("default_instrument_id").is_none());
     assert_eq!(meta["run"]["default_instrument_configuration_id"], 0);
 
-    let mut reader = MzPeakReader::open(&archive).unwrap();
+    let mut reader = MzPeakReader::new(&archive).unwrap();
     let tic = reader.get_chromatogram(0).unwrap();
     assert!(tic.params().iter().any(|p| p.name == mzpeak_prototyping::param::ENTITY_PROCESSING_PARAM && p.value == "CompassXtract_x0020_processing"));
     for kind in [ArrayType::TimeArray, ArrayType::IntensityArray] {

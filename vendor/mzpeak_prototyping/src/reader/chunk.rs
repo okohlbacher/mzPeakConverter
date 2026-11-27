@@ -286,10 +286,19 @@ trait ChunkQuerySource {
         if let Some(fields) = fields {
             let proj =
                 ProjectionMask::columns(&self.parquet_schema(), fields.iter().map(|s| s.as_str()));
+            // The projection yields the two bounds in FILE order, not request order, and the spec
+            // fixes no order between them: take each by its resolved name.
+            let leaf = |p: &str| p.rsplit('.').next().unwrap_or(p).to_string();
+            let (start_leaf, end_leaf) = (leaf(&fields[0]), leaf(&fields[1]));
             let predicate = ArrowPredicateFn::new(proj, move |batch| {
                 let root = batch.column(0).as_struct();
-                let start_array = root.column(0);
-                let end_array = root.column(1);
+                let (Some(start_array), Some(end_array)) =
+                    (root.column_by_name(&start_leaf), root.column_by_name(&end_leaf))
+                else {
+                    return Err(ArrowError::SchemaError(format!(
+                        "chunk bounds {start_leaf}/{end_leaf} not in the facet"
+                    )));
+                };
                 let it2 = query_range.overlaps_dy(start_array, end_array);
                 Ok(it2)
             });
@@ -514,6 +523,27 @@ fn coerce_bounds_array(arr: &ArrayRef) -> Vec<Option<f64>> {
     }
 }
 
+/// The role of a chunk column: its array-index `buffer_format` when the facet's index lists it
+/// (conformance: "resolve signal columns via the array index, not by column name"), else — legacy
+/// archives whose index omits the column — the conventional name. A column the index lists is never
+/// re-roled by its name, so a `chunk_secondary` called `opt_gate_chunk_start` stays a secondary.
+fn chunk_column_role(name: Option<&BufferName>, column: &str) -> Option<BufferFormat> {
+    if let Some(name) = name {
+        return Some(name.buffer_format);
+    }
+    let legacy = match column {
+        "chunk_encoding" => BufferFormat::ChunkEncoding,
+        s if s.ends_with("chunk_start") => BufferFormat::ChunkBoundsStart,
+        s if s.ends_with("chunk_end") => BufferFormat::ChunkBoundsEnd,
+        _ => return None,
+    };
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        log::warn!("chunk column {column} has no array-index entry; its role is taken from its name")
+    });
+    Some(legacy)
+}
+
 fn chunk_signal(format: BufferFormat) -> bool {
     matches!(format, BufferFormat::Chunk | BufferFormat::ChunkSecondary | BufferFormat::Point)
 }
@@ -622,7 +652,11 @@ impl<'a> ChunkDecoder<'a> {
         let n = main_axis.data_len()?;
         self.bin_map.add(main_axis);
 
-        for (name, chunks) in self.buffers {
+        'array: for (name, chunks) in self.buffers {
+            if name.dtype == mzdata::spectrum::BinaryDataArrayType::Unknown {
+                log::warn!("Skipping optional array {name} of an unsupported data type");
+                continue;
+            }
             let mut store = DataArray::from_name_type_size(
                 &name.array_type,
                 name.dtype,
@@ -637,9 +671,13 @@ impl<'a> ChunkDecoder<'a> {
 
             for arr in chunks {
                 if let Some(arr) = arr.as_list_opt::<i64>() {
-                    Self::unpack_secondary_arrays(arr, &name, &mut store, &decoder);
+                    if !Self::unpack_secondary_arrays(arr, &name, &mut store, &decoder) {
+                        continue 'array;
+                    }
                 } else if let Some(arr) = arr.as_list_opt::<i32>() {
-                    Self::unpack_secondary_arrays(arr, &name, &mut store, &decoder);
+                    if !Self::unpack_secondary_arrays(arr, &name, &mut store, &decoder) {
+                        continue 'array;
+                    }
                 }  else if let Some(arr) = arr.as_struct_opt() {
                     if let Some(decoder) = &decoder {
                         if decoder.method() == BufferTransform::GridEncoding {
@@ -702,9 +740,9 @@ impl<'a> ChunkDecoder<'a> {
         name: &BufferName,
         store: &mut DataArray,
         decoder: &Option<BufferTransformDecoder>,
-    ) {
+    ) -> bool {
         if arr.is_empty() {
-            return;
+            return true;
         }
         macro_rules! extend_array {
             ($buf:ident, $tp:ty) => {
@@ -730,6 +768,14 @@ impl<'a> ChunkDecoder<'a> {
                     .unwrap_or(arr)
             })
             .peekable();
+
+        if store.dtype == mzdata::spectrum::BinaryDataArrayType::ASCII {
+            let supported = arr_iter.all(|arr| super::utils::append_ascii(store, &arr));
+            if !supported {
+                log::warn!("Skipping optional array {name}: values are not representable as ASCII");
+            }
+            return supported;
+        }
 
         // Use the first array post-decode here to infer the "real" data type
         if let Some(first) = arr_iter.peek() {
@@ -759,15 +805,13 @@ impl<'a> ChunkDecoder<'a> {
                         extend_array!(arr, UInt8Array);
                     }
                 }
-                DataType::LargeUtf8 => {
-                    todo!("String arrays not supported yet")
-                }
-                DataType::Utf8 => {}
-                dt => {
-                    panic!("Unsupported array type: {dt:?}");
+                dtype => {
+                    log::warn!("Skipping optional array {name} with unsupported type {dtype}");
+                    return false;
                 }
             }
         }
+        true
     }
 
     fn make_axis_sequence(&mut self) -> Vec<Vec<(Arc<BufferName>, Option<Arc<dyn Array>>)>> {
@@ -809,63 +853,45 @@ impl<'a> ChunkDecoder<'a> {
         let mut chunk_ends = Vec::new();
         for (f, arr) in root.fields().iter().zip(root.columns()).skip(1) {
             let name = self.buffer_name_cache.get(f.name());
-            match f.name().as_str() {
-                "chunk_encoding" if name.is_none() => {
-                    chunk_encodings = AnyCURIEArray::try_from(arr).unwrap().to_vec();
-                }
-                s if name.is_none() && s.ends_with("chunk_start") => {
+            match (chunk_column_role(name.as_deref(), f.name()), name) {
+                (Some(BufferFormat::ChunkBoundsStart), _) => {
                     chunk_starts = coerce_bounds_array(arr);
                 }
-                s if name.is_none() && s.ends_with("chunk_end") => {
+                (Some(BufferFormat::ChunkBoundsEnd), _) => {
                     chunk_ends = coerce_bounds_array(arr);
                 }
-                _ => {
-                    if let Some(name) = name {
-                        match name.buffer_format {
-                            BufferFormat::Index => {}
-                            BufferFormat::Chunk => {
-                                log::trace!(
-                                    "Storing {name} with {:?} and {} entries",
-                                    arr.data_type(),
-                                    arr.len()
-                                );
-                                self.main_axis_buffers.push((name, arr.clone()));
-                            }
-                            BufferFormat::ChunkSecondary | BufferFormat::Point => {
-                                log::trace!(
-                                    "Storing (secondary) {name} with {:?} and {} entries",
-                                    arr.data_type(),
-                                    arr.len()
-                                );
-                                self.buffers.entry(name).or_default().push(arr.clone());
-                            }
-                            BufferFormat::ChunkBoundsStart => {
-                                chunk_starts = coerce_bounds_array(arr);
-                            }
-                            BufferFormat::ChunkBoundsEnd => {
-                                chunk_ends = coerce_bounds_array(arr);
-                            }
-                            BufferFormat::ChunkEncoding => {
-                                chunk_encodings = AnyCURIEArray::try_from(arr).unwrap().to_vec()
-                            }
-                            BufferFormat::ChunkTransform => {
-                                if self
-                                    .buffer_name_cache
-                                    .get_transform(f.name(), &name)
-                                    .is_some_and(|qname| {
-                                        matches!(qname.buffer_format, BufferFormat::Chunk)
-                                    })
-                                {
-                                    self.main_axis_buffers.push((name, arr.clone()));
-                                } else {
-                                    self.buffers.entry(name).or_default().push(arr.clone());
-                                }
-                            }
-                        }
+                (Some(BufferFormat::ChunkEncoding), _) => {
+                    chunk_encodings = AnyCURIEArray::try_from(arr).unwrap().to_vec();
+                }
+                (Some(BufferFormat::Index), _) => {}
+                (Some(BufferFormat::Chunk), Some(name)) => {
+                    log::trace!(
+                        "Storing {name} with {:?} and {} entries",
+                        arr.data_type(),
+                        arr.len()
+                    );
+                    self.main_axis_buffers.push((name, arr.clone()));
+                }
+                (Some(BufferFormat::ChunkSecondary | BufferFormat::Point), Some(name)) => {
+                    log::trace!(
+                        "Storing (secondary) {name} with {:?} and {} entries",
+                        arr.data_type(),
+                        arr.len()
+                    );
+                    self.buffers.entry(name).or_default().push(arr.clone());
+                }
+                (Some(BufferFormat::ChunkTransform), Some(name)) => {
+                    if self
+                        .buffer_name_cache
+                        .get_transform(f.name(), &name)
+                        .is_some_and(|qname| matches!(qname.buffer_format, BufferFormat::Chunk))
+                    {
+                        self.main_axis_buffers.push((name, arr.clone()));
                     } else {
-                        log::warn!("{f:?} failed to map to a chunk buffer");
+                        self.buffers.entry(name).or_default().push(arr.clone());
                     }
                 }
+                _ => log::warn!("{f:?} failed to map to a chunk buffer"),
             }
         }
 
@@ -1065,56 +1091,39 @@ impl<'a> ChunkScanDecoder<'a> {
 
         for (f, arr) in root.fields().iter().zip(root.columns()).skip(1) {
             let name = self.buffer_name_cache.get(f.name());
-
-            match f.name().as_str() {
-                "chunk_encoding" if name.is_none() => {
-                    chunk_encodings = AnyCURIEArray::try_from(arr).unwrap().to_vec();
-                }
-                s if name.is_none() && s.ends_with("chunk_start") => {
+            match (chunk_column_role(name.as_deref(), f.name()), name) {
+                (Some(BufferFormat::ChunkBoundsStart), _) => {
                     chunk_starts = Some(coerce_bounds_array(arr));
                 }
-                s if name.is_none() && s.ends_with("chunk_end") => {
+                (Some(BufferFormat::ChunkBoundsEnd), _) => {
                     chunk_ends = Some(coerce_bounds_array(arr));
                 }
-                _ => {
-                    if let Some(name) = name {
-                        match name.buffer_format {
-                            BufferFormat::Index => {}
-                            BufferFormat::Chunk => {
-                                log::trace!(
-                                    "Storing {name} with {:?} and {} entries",
-                                    arr.data_type(),
-                                    arr.len(),
-                                );
-                                self.main_axis_buffers.push((name, arr.clone()));
-                            }
-                            BufferFormat::ChunkSecondary | BufferFormat::Point => {
-                                self.buffers.entry(name).or_default().push(arr.clone());
-                            }
-                            BufferFormat::ChunkBoundsStart => {
-                                chunk_starts = Some(coerce_bounds_array(arr));
-                            }
-                            BufferFormat::ChunkBoundsEnd => {
-                                chunk_ends = Some(coerce_bounds_array(arr));
-                            }
-                            BufferFormat::ChunkEncoding => {
-                                chunk_encodings = AnyCURIEArray::try_from(arr).unwrap().to_vec()
-                            }
-                            BufferFormat::ChunkTransform => {
-                                if self
-                                    .buffer_name_cache
-                                    .is_chunk_transform_for_main_chunk(f.name(), &name)
-                                {
-                                    self.main_axis_buffers.push((name, arr.clone()));
-                                } else {
-                                    self.buffers.entry(name).or_default().push(arr.clone());
-                                }
-                            }
-                        }
+                (Some(BufferFormat::ChunkEncoding), _) => {
+                    chunk_encodings = AnyCURIEArray::try_from(arr).unwrap().to_vec();
+                }
+                (Some(BufferFormat::Index), _) => {}
+                (Some(BufferFormat::Chunk), Some(name)) => {
+                    log::trace!(
+                        "Storing {name} with {:?} and {} entries",
+                        arr.data_type(),
+                        arr.len(),
+                    );
+                    self.main_axis_buffers.push((name, arr.clone()));
+                }
+                (Some(BufferFormat::ChunkSecondary | BufferFormat::Point), Some(name)) => {
+                    self.buffers.entry(name).or_default().push(arr.clone());
+                }
+                (Some(BufferFormat::ChunkTransform), Some(name)) => {
+                    if self
+                        .buffer_name_cache
+                        .is_chunk_transform_for_main_chunk(f.name(), &name)
+                    {
+                        self.main_axis_buffers.push((name, arr.clone()));
                     } else {
-                        log::warn!("{f:?} failed to map to a chunk buffer");
+                        self.buffers.entry(name).or_default().push(arr.clone());
                     }
                 }
+                _ => log::warn!("{f:?} failed to map to a chunk buffer"),
             }
         }
 
@@ -1306,6 +1315,9 @@ impl<'a> ChunkScanDecoder<'a> {
         arrays.push(axis);
 
         for (name, chunks) in self.buffers.drain() {
+            // Draft 6: list and large_list are equivalent; a third-party small-offset chunk list is
+            // widened here so the i64 views below hold for both (they panicked on `list`).
+            let chunks: Vec<ArrayRef> = chunks.iter().map(widen_list).collect::<Result<_, _>>()?;
             let decoder: Option<BufferTransformDecoder> = name.transform.try_into().ok();
             let chunks = match decoder {
                 Some(decoder) => {
@@ -1554,7 +1566,7 @@ mod async_impl {
 
     use crate::reader::chunk::ChunkQuerySource;
 
-    pub struct AsyncSpectrumChunkReader<T: AsyncFileReader + 'static + Unpin + Send> {
+    pub struct AsyncChunkReader<T: AsyncFileReader + 'static + Unpin + Send> {
         builder: ParquetRecordBatchStreamBuilder<T>,
         buffer_context: BufferContext,
     }
@@ -1600,7 +1612,7 @@ mod async_impl {
             Ok(it.boxed())
         }
 
-        pub async fn read_chunks_for_entity(
+        pub async fn read_chunks_for(
             self,
             query: u64,
             query_indices: &impl BasicChunkQueryIndex,
@@ -1640,7 +1652,7 @@ mod async_impl {
         pub(crate) async fn load_cache_block(
             self,
             index_range: SimpleInterval<u64>,
-            metadata: &ReaderMetadata,
+            array_indices: Arc<ArrayIndex>,
             query_indices: &impl BasicChunkQueryIndex,
         ) -> io::Result<ChunkDataCacheBlock> {
             let (rows, predicate) = self.prepare_cache_block_query(index_range, query_indices);
@@ -1664,7 +1676,7 @@ mod async_impl {
             Ok(ChunkDataCacheBlock::new(
                 batch,
                 index_range,
-                metadata.spectra.array_indices.clone(),
+                array_indices,
                 None,
                 None,
                 context,
@@ -1672,19 +1684,19 @@ mod async_impl {
         }
     }
 
-    impl<T: AsyncFileReader + 'static + Unpin + Send> ChunkQuerySource for AsyncSpectrumChunkReader<T> {
+    impl<T: AsyncFileReader + 'static + Unpin + Send> ChunkQuerySource for AsyncChunkReader<T> {
         fn metadata(&self) -> &parquet::file::metadata::ParquetMetaData {
             self.builder.metadata()
         }
 
         fn buffer_context(&self) -> BufferContext {
-            BufferContext::Spectrum
+            self.buffer_context
         }
     }
 }
 
 #[cfg(feature = "async")]
-pub use async_impl::AsyncSpectrumChunkReader;
+pub use async_impl::AsyncChunkReader;
 
 pub(crate) fn make_ion_mobility_filter<'a>(
     it: Box<dyn Iterator<Item = Result<RecordBatch, ArrowError>> + 'a>,
@@ -1706,3 +1718,11 @@ pub(crate) fn make_ion_mobility_filter<'a>(
 
 
 
+
+/// `arr` as a `LargeList` when it is a `List` (same item field), otherwise unchanged.
+pub(crate) fn widen_list(arr: &ArrayRef) -> Result<ArrayRef, ArrowError> {
+    match arr.data_type() {
+        DataType::List(f) => arrow::compute::cast(arr, &DataType::LargeList(f.clone())),
+        _ => Ok(arr.clone()),
+    }
+}

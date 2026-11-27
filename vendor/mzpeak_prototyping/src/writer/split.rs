@@ -420,7 +420,9 @@ impl<C: CentroidLike + ToMzPeakDataSeries, D: DeconvolutedCentroidLike + ToMzPea
             self.file_index.push(MzPeakArchiveType::SpectrumPeakDataArrays.into());
         }
         let meta = self.spectrum_metadata_writer.finish()?;
-        if !self.chromatogram_metadata_buffer.is_empty() {
+        // VENDORED PATCH (mzPeakConverter audit #4): present and empty when no chromatogram was written
+        // (the index below names the data file in every case).
+        {
             let metadata_fields = self.chromatogram_metadata_buffer.schema();
             let mut writer = ArrowWriter::try_new_with_options(
                 fs::File::create(

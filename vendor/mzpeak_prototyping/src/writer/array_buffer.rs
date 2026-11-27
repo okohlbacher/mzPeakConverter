@@ -42,10 +42,18 @@ use crate::{
 /// across several columns with DIFFERENT formats (`chunk_start`/`chunk_end`/`chunk_values`/
 /// `chunk_transform`), which must NOT be collapsed. `None` for structural columns (the index) with no
 /// accession — those keep name-based dedup.
-fn logical_array_key(f: &Field) -> Option<(&str, &str)> {
-    let acc = f.metadata().get("array_accession").map(String::as_str).filter(|s| !s.is_empty())?;
-    let fmt = f.metadata().get("buffer_format").map(String::as_str).unwrap_or("");
-    Some((acc, fmt))
+///
+/// VENDORED PATCH (mzPeakConverter, Draft 6): a chromatogram field's key holds its `unit` too. The
+/// spec: "If there are intensity arrays with different units [...] they must be defined as separate
+/// arrays in the array index". Keyed without it, a sampled `intensity` in counts per second
+/// (MS:1000814) collapsed into the detector-counts column and its values were indexed as counts.
+fn logical_array_key(f: &Field) -> Option<(&str, &str, &str)> {
+    let meta = f.metadata();
+    let acc = meta.get("array_accession").map(String::as_str).filter(|s| !s.is_empty())?;
+    let fmt = meta.get("buffer_format").map(String::as_str).unwrap_or("");
+    let chromatogram = meta.get("context").is_some_and(|c| c == &BufferContext::Chromatogram.to_string());
+    let unit = if chromatogram { meta.get("unit").map(String::as_str).unwrap_or("") } else { "" };
+    Some((acc, fmt, unit))
 }
 
 /// Rank a field's `buffer_priority` (primary > secondary > unmarked) for coalescing.
@@ -647,9 +655,9 @@ impl PointBuffers {
             for f in self.peak_array_fields.iter() {
                 if let Some(key) = logical_array_key(f) {
                     debug_assert!(
-                        seen.insert((key.0.to_string(), key.1.to_string())),
-                        "one-column-per-array invariant violated: (accession {}, format {}) appears twice in facet columns {:?}",
-                        key.0, key.1,
+                        seen.insert((key.0.to_string(), key.1.to_string(), key.2.to_string())),
+                        "one-column-per-array invariant violated: (accession {}, format {}, chromatogram unit {:?}) appears twice in facet columns {:?}",
+                        key.0, key.1, key.2,
                         self.peak_array_fields.iter().map(|f| f.name()).collect::<Vec<_>>()
                     );
                 }
@@ -1523,6 +1531,21 @@ impl ArrayBuffersBuilder {
     fn mark_primary_arrays(&mut self) -> Vec<BufferName> {
         let mut seen = HashSet::new();
         let mut has_priority = Vec::new();
+        // VENDORED PATCH (mzPeakConverter, Draft 6): a chromatogram facet's primary `intensity` is
+        // the detector-counts one when there is one. Columns of one array type in different units
+        // sort by unit, and the first became primary: a counts-per-second TIC sampled beside
+        // detector-counts traces took the short name, and the counts column became `intensity_f64`.
+        if matches!(self.buffer_context, BufferContext::Chromatogram) {
+            let counts = |f: &FieldRef| {
+                f.metadata().get("array_accession").is_some_and(|a| a == "MS:1000515")
+                    && f.metadata().get("unit").is_some_and(|u| u == "MS:1000131")
+            };
+            if let Some(at) = self.array_fields.iter().position(counts) {
+                let field = self.array_fields.remove(at);
+                let first = self.array_fields.iter().position(|f| f.metadata().get("array_accession").is_some_and(|a| a == "MS:1000515"));
+                self.array_fields.insert(first.unwrap_or(at.min(self.array_fields.len())), field);
+            }
+        }
         for f in self.array_fields.iter_mut() {
             if let Some(mut buff) = BufferName::from_field(self.buffer_context, f.clone()) {
                 if !seen.contains(&(buff.array_type.clone(), buff.buffer_format)) {

@@ -720,15 +720,18 @@ impl SpectrumPointIndex {
             ),
         );
 
+        // The m/z axis by role — the same entry the coordinate predicate uses (`get`), not the
+        // LAST m/z-typed entry of the index (a secondary m/z column would have won).
+        if let Some(entry) = spectrum_array_indices.get(&ArrayType::MZArray) {
+            this.mz_index = read_f64_page_index_from(
+                spectrum_data_reader.metadata(),
+                peak_pq_schema,
+                &entry.path,
+            )
+            .unwrap_or_default();
+        }
         for entry in spectrum_array_indices.iter() {
-            if matches!(entry.array_type, ArrayType::MZArray) {
-                this.mz_index = read_f64_page_index_from(
-                    spectrum_data_reader.metadata(),
-                    peak_pq_schema,
-                    &entry.path,
-                )
-                .unwrap_or_default();
-            } else if entry.is_ion_mobility() {
+            if entry.is_ion_mobility() {
                 this.im_index = read_f64_page_index_from(
                     spectrum_data_reader.metadata(),
                     peak_pq_schema,
@@ -1015,15 +1018,13 @@ impl ChromatogramPointIndex {
         )
         .unwrap_or_default();
 
-        for entry in chromatogram_array_indices.iter() {
-            if matches!(entry.array_type, ArrayType::TimeArray) {
-                this.time_index = read_f64_page_index_from(
-                    chromatogram_data_reader.metadata(),
-                    pq_schema,
-                    &entry.path,
-                )
-                .unwrap_or_default();
-            }
+        if let Some(entry) = chromatogram_array_indices.get(&ArrayType::TimeArray) {
+            this.time_index = read_f64_page_index_from(
+                chromatogram_data_reader.metadata(),
+                pq_schema,
+                &entry.path,
+            )
+            .unwrap_or_default();
         }
 
         this
@@ -1391,12 +1392,10 @@ impl WavelengthSpectrumPointIndex {
         )
         .unwrap_or_default();
 
-        for entry in array_indices.iter() {
-            if matches!(entry.array_type, ArrayType::WavelengthArray) {
-                this.wavelength_index =
-                    read_f64_page_index_from(data_reader.metadata(), pq_schema, &entry.path)
-                        .unwrap_or_default();
-            }
+        if let Some(entry) = array_indices.get(&ArrayType::WavelengthArray) {
+            this.wavelength_index =
+                read_f64_page_index_from(data_reader.metadata(), pq_schema, &entry.path)
+                    .unwrap_or_default();
         }
         this
     }
@@ -1491,18 +1490,21 @@ impl WavelengthSpectrumChunkIndex {
         this.spectrum_index = read_u64_page_index_from(
             data_reader.metadata(),
             peak_pq_schema,
-            &format!("{}.spectrum_index", array_indices.prefix),
+            // The spec names this facet's entity index `wavelength_spectrum_index`; `spectrum_index`
+            // names no column there, which left the primary index empty and every read empty.
+            &format!("{}.{}", array_indices.prefix, BufferContext::WavelengthSpectrum.index_name()),
         )
         .unwrap_or_default();
 
+        // The bounds of the WAVELENGTH axis (this was a copy of the chromatogram's time bounds).
         for entry in array_indices.iter() {
-            if matches!(entry.array_type, ArrayType::TimeArray)
+            if matches!(entry.array_type, ArrayType::WavelengthArray)
                 && matches!(entry.buffer_format, BufferFormat::ChunkBoundsStart)
             {
                 this.wavelength_start_index =
                     read_f64_page_index_from(data_reader.metadata(), peak_pq_schema, &entry.path)
                         .unwrap_or_default();
-            } else if matches!(entry.array_type, ArrayType::TimeArray)
+            } else if matches!(entry.array_type, ArrayType::WavelengthArray)
                 && matches!(entry.buffer_format, BufferFormat::ChunkBoundsEnd)
             {
                 this.wavelength_end_index =

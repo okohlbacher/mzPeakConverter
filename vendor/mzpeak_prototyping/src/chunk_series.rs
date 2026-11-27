@@ -2108,12 +2108,13 @@ mod test {
             None,
             main_axis,
             &arrays,
-            ChunkingStrategy::Delta { chunk_size: 50.0 },
+            &ChunkingStrategy::Delta { chunk_size: 50.0 },
             &Default::default(),
             false,
             false,
             None,
             Some(boundary),
+            None,
         )
         .unwrap();
 
@@ -2194,6 +2195,7 @@ mod test {
             &BufferOverrideTable::default(),
             true,
             false,
+            None,
             None,
             None,
         )?;
@@ -2283,6 +2285,7 @@ mod test {
             &BufferOverrideTable::default(),
             true,
             true,
+            None,
             None,
             None,
         )?;
@@ -2419,6 +2422,7 @@ mod test {
             false,
             None,
             None,
+            None,
         )?;
 
         let rendered = ArrowArrayChunk::to_struct_array(
@@ -2469,6 +2473,7 @@ mod test {
             &overrides,
             false,
             false,
+            None,
             None,
             None,
         )?;
@@ -2536,6 +2541,7 @@ mod test {
             &Default::default(),
             false,
             false,
+            None,
             None,
             None,
         )?;
@@ -2633,6 +2639,7 @@ mod test {
             &Default::default(),
             true,
             true,
+            None,
             None,
             None,
         )?;
@@ -2776,6 +2783,7 @@ mod test {
             &Default::default(),
             true,
             true,
+            None,
             None,
             None,
         )?;

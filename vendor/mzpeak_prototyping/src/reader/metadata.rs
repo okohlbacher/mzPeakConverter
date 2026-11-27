@@ -188,6 +188,7 @@ pub struct ChromatogramMetadataFacet {
     pub(crate) auxiliary_array_counts: Vec<u32>,
     pub(crate) chromatogram_metadata_map: Option<MetadataMapping>,
     pub(crate) precursor_metadata_map: Option<MetadataMapping>,
+    pub(crate) product_metadata_map: Option<MetadataMapping>,
     pub(crate) selected_ion_metadata_map: Option<MetadataMapping>,
 }
 
@@ -206,6 +207,7 @@ impl ChromatogramMetadataFacet {
             auxiliary_array_counts,
             chromatogram_metadata_map,
             precursor_metadata_map,
+            product_metadata_map: None,
             selected_ion_metadata_map,
         }
     }
@@ -330,8 +332,8 @@ pub(crate) fn build_id_index<T: ArchiveSource>(
         pq_schema,
         [format!("id").as_str(), format!("index").as_str()],
     );
-    for batch in handle.with_projection(mask).build()?.flatten() {
-        let root = batch;
+    for batch in handle.with_projection(mask).build()? {
+        let root = batch.map_err(io::Error::other)?;
 
         // Pre-0.7.0 archives packed every facet into one table as nested struct columns, so `index`
         // sits under `spectrum`/`chromatogram` rather than at the top level. That layout is not
@@ -507,7 +509,9 @@ impl ParquetIndexExtractor {
                         self.chromatograms.selected_ion_metadata_map =
                             Some(f.column_mapping.clone().into())
                     }
-                    crate::archive::DataKind::Products => {},
+                    crate::archive::DataKind::Products => {
+                        self.chromatograms.product_metadata_map = Some(f.column_mapping.clone().into());
+                    }
                 },
                 crate::archive::EntityType::WavelengthSpectrum => {
                     let v = self.wavelength_spectra.get_or_insert_default();
@@ -1325,6 +1329,8 @@ pub struct ChromatogramMetadataDecoder<'a> {
     pub descriptions: Vec<ChromatogramDescription>,
     pub precursors: Vec<DoubleIndexed<Precursor>>,
     pub selected_ions: Vec<DoubleIndexed<SelectedIon>>,
+    /// `(chromatogram index, product)` in row order.
+    pub products: Vec<(u64, mzdata::spectrum::Product)>,
     metadata: &'a ReaderMetadata,
 }
 
@@ -1334,6 +1340,7 @@ impl<'a> ChromatogramMetadataDecoder<'a> {
             descriptions: Vec::new(),
             precursors: Vec::new(),
             selected_ions: Vec::new(),
+            products: Vec::new(),
             metadata,
         }
     }
@@ -1428,6 +1435,16 @@ impl<'a> ChromatogramMetadataDecoder<'a> {
         self.selected_ions.extend(acc);
     }
 
+    /// Product isolation windows use the column mapping of the products facet.
+    pub fn decode_batch_product(&mut self, batch: RecordBatch) {
+        let product_arr = StructArray::from(batch);
+        let mut acc = vec![DoubleIndexed::default(); product_arr.len()];
+        let empty = MetadataMapping::default();
+        let mapping = self.metadata.chromatograms.product_metadata_map.as_ref().unwrap_or(&empty);
+        MzPrecursorVisitor::new(&mut acc, mapping, 0, Vec::new()).visit(&product_arr);
+        self.products.extend(acc.into_iter().map(|DoubleIndexed(idx, _, p)| (idx, mzdata::spectrum::Product::new(p.isolation_window))));
+    }
+
     #[allow(unused)]
     pub fn decode_batch(&mut self, batch: RecordBatch) {
         let empty = MetadataMapping::default();
@@ -1483,6 +1500,11 @@ impl<'a> ChromatogramMetadataDecoder<'a> {
         for DoubleIndexed(idx, _prec_idx, precursor) in self.precursors.into_iter() {
             if let Some(i) = index_map.get(&idx).copied() {
                 self.descriptions[i].precursor.push(precursor);
+            }
+        }
+        for (idx, product) in self.products {
+            if let Some(i) = index_map.get(&idx).copied() {
+                self.descriptions[i].products.push(product);
             }
         }
         self.descriptions
@@ -1601,8 +1623,10 @@ impl TimeIndexDecoder {
             ($($dtype:ty)+) => {
                 $(
                     if let Some(time_arr) = time_arr.as_primitive_opt::<$dtype>() {
-                        for (val, time) in arr.iter().flatten().zip(time_arr.iter().flatten()) {
-                            add!(val, time as f64);
+                        for (val, time) in arr.iter().zip(time_arr.iter()) {
+                            if let (Some(val), Some(time)) = (val, time) {
+                                add!(val, time as f64);
+                            }
                         }
                         return Ok(())
                     }
@@ -1666,16 +1690,19 @@ impl SelectedIonIndexDecoder {
         }
 
         if let Some(selected_mz_arr) = selected_mz_arr.as_primitive_opt::<Float64Type>() {
-            for (val, mz) in arr.iter().flatten().zip(selected_mz_arr.iter().flatten()) {
-                add!(val, mz);
+            for (val, mz) in arr.iter().zip(selected_mz_arr.iter()) {
+                if let (Some(val), Some(mz)) = (val, mz) {
+                    add!(val, mz);
+                }
             }
         } else if let Some(selected_mz_arr) = selected_mz_arr.as_primitive_opt::<Float32Type>() {
             for (val, mz) in arr
                 .iter()
-                .flatten()
-                .zip(selected_mz_arr.iter().flatten().map(|v| v as f64))
+                .zip(selected_mz_arr.iter().map(|v| v.map(f64::from)))
             {
-                add!(val, mz);
+                if let (Some(val), Some(mz)) = (val, mz) {
+                    add!(val, mz);
+                }
             }
         } else {
             return Err(parquet::errors::ParquetError::ArrowError(format!(
@@ -1860,7 +1887,7 @@ impl<'a> PeakInfoDecoder<'a> {
 
         let number_of_peaks_col = self.metadata_mapping.find(curie!(MS:1003059));
         let number_of_dp_col = self.metadata_mapping.find(curie!(MS:1003060));
-        let spacing_model_col = self.metadata_mapping.find(curie!(MS:1003820));
+        let spacing_model_col = self.metadata_mapping.find(curie!(MS:1003821));
 
         for (i, c) in schema.columns().iter().enumerate() {
             let parts = c.path().parts();
@@ -1875,19 +1902,20 @@ impl<'a> PeakInfoDecoder<'a> {
                     .iter()
                     .zip(["mz_delta_model"])
                     .all(|(a, b)| a == b)
-                || spacing_model_col.is_some_and(|c| c.path == parts)
+                || parts.first().is_some_and(|name| name == "polynomial_delta_coordinate_interpolation")
+                || spacing_model_col.is_some_and(|c| parts.starts_with(&c.path))
             {
                 median_i = Some(i);
                 self.has_models = true;
                 self.model_column_name = parts[0].to_string();
             }
 
-            if number_of_dp_col.is_some_and(|c| c.path == parts) {
+            if number_of_dp_col.is_some_and(|c| c.path == parts) || parts == ["number_of_data_points"] {
                 dp_i = Some(i);
                 self.has_data_point_counts = true;
                 self.data_point_column_name = c.name().to_string();
             }
-            if number_of_peaks_col.is_some_and(|c| c.path == parts) {
+            if number_of_peaks_col.is_some_and(|c| c.path == parts) || parts == ["number_of_peaks"] {
                 peaks_i = Some(i);
                 self.has_peaks = true;
                 self.peak_column_name = c.name().to_string();

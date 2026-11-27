@@ -4,7 +4,24 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.19.0-rc.1] — 2026-11-27
+
+This release candidate targets [mzPeak 0.9 Draft 6](https://github.com/HUPO-PSI/mzPeak-specification/tree/d62f97c11f49eb1841149f390c56d49324c3e5d4).
+The on-disk format version stays at `0.9.0`.
+
+- Signal footers identify the entity index and the sorted coordinate. Encoders derive
+  chunk boundaries from decoded coordinates, retain array lengths and store unequal-length
+  arrays as auxiliary data.
+- Run metadata uses the Draft 6 instrument reference and one-based processing and component
+  orders. Conversions and filters record processing history. Spectrum metadata carries
+  ancestral precursor selections for multistage fragmentation.
+- Archive reads and rewrites discover standard facets through the manifest and signal
+  axes through the array index. Filters handle optional facets and update imaging declarations.
+- Parquet 60.2 supplies page indexes for repeated columns containing only null values.
+  ZIP finalization errors reach the CLI before it replaces the destination file.
+- The offline Draft 6 checker accepts a local copy of the pinned specification. The CI
+  workflow exercises chunk, point and imaging output. See [conformance evidence](docs/DRAFT6-CONFORMANCE.md).
+
 
 **Output change (Bruker `.d` grids, every archive's `cv_list`).** The timsTOF grid models are
 written under their PSI-MS terms: `MS:1004031` (m/z, `[c0, c1*, c2, c3, c4, a, b]`) and `MS:1004030`

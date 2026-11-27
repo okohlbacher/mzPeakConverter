@@ -3405,6 +3405,9 @@ fn filter_mzpeak_to_mzml(input: &Path, output: &Path, opts: &filter::FilterOpts)
         c.description_mut().precursor.iter_mut().for_each(correct_reader_ion_terms);
         mzml_unstated::mark_precursors(c.description_mut().precursor.iter_mut(), mzml_unstated::Zeros::NONE);
         demote_mzp_params_chrom(c.description_mut());
+        // A precursor's `spectrumRef`, which the archive keeps beside the chromatogram namespace.
+        let index = reader.get_index();
+        exchange_chromatogram_references(c.description_mut(), CHROM_PARENT_REFS, CHROM_SPECTRUM_REFS, |id| index.get(id).is_some());
         unreferenced += drop_precursor_references(&mut c.description_mut().precursor, &left_out);
         if let Some(window) = opts.rt {
             cut_chromatogram_to_window(&mut c, window);
@@ -4056,11 +4059,25 @@ fn intensity_unit_is_a_parameter(chrom: &Chromatogram) -> bool {
 /// [`chromatograms_by_index`] reads its accession back from the source and notes it as that same
 /// parameter, which is taken here for the array's unit: such a trace is moved (its array then
 /// states no unit, the parameter does), such an ion current stays.
-fn unit_keeping_chromatogram_arrays(mut chrom: Chromatogram) -> Chromatogram {
-    let Some(array_unit) = chrom.arrays.get(&ArrayType::IntensityArray).map(|a| a.unit) else {
+///
+/// `for_mzml` is the mzML writers' case. An archive (Draft 6) stores such an intensity in a column of
+/// its unit ([`schema_sample_chromatogram`]; the vendored writer keys the chromatogram columns by
+/// unit), declared in the array index, and needs no parameter; a parameter naming a unit mzdata knows,
+/// on an array in counts or stating none — an mzML export's, read back — gives the array that unit
+/// and is removed, so an archive → mzML → archive round trip stores the intensity in its unit again.
+/// Through 0.18.0 the archive stored a counts-per-second TIC in the counts column, with the parameter.
+fn unit_keeping_chromatogram_arrays(mut chrom: Chromatogram, for_mzml: bool) -> Chromatogram {
+    let Some(mut array_unit) = chrom.arrays.get(&ArrayType::IntensityArray).map(|a| a.unit) else {
         return chrom;
     };
-    let noted = chrom.params().iter().find(|p| !p.is_controlled() && p.name == INTENSITY_ARRAY_UNIT).map(|p| p.value.to_string());
+    let mut noted = chrom.params().iter().find(|p| !p.is_controlled() && p.name == INTENSITY_ARRAY_UNIT).map(|p| p.value.to_string());
+    if let Some(unit) = noted.as_deref().map(Unit::from_accession).filter(|u| *u != Unit::Unknown) {
+        if !for_mzml && matches!(array_unit, Unit::Unknown | Unit::DetectorCounts) {
+            chrom.arrays.get_mut(&ArrayType::IntensityArray).expect("checked above").unit = unit;
+            chrom.description_mut().params.retain(|p| p.is_controlled() || p.name != INTENSITY_ARRAY_UNIT);
+            (array_unit, noted) = (unit, None);
+        }
+    }
     let (unit, stated) = match (array_unit, &noted) {
         (Unit::Unknown, Some(accession)) => (Unit::from_accession(accession), true),
         (unit, _) => (unit, unit != Unit::Unknown),
@@ -4084,7 +4101,8 @@ fn unit_keeping_chromatogram_arrays(mut chrom: Chromatogram) -> Chromatogram {
                 | ChromatogramType::SelectedReactionMonitoringChromatogram
         );
     if an_intensity || chrom.arrays.has_array(&kind) {
-        if noted.is_none() {
+        // The array's unit is a unit mzdata knows here; an archive's column declares it.
+        if for_mzml && noted.is_none() {
             let accession = unit.for_param().0.to_string();
             chrom.description_mut().add_param(Param::new_key_value(INTENSITY_ARRAY_UNIT, mzdata::params::Value::String(accession)));
         }
@@ -4110,34 +4128,29 @@ fn unit_keeping_chromatogram_arrays(mut chrom: Chromatogram) -> Chromatogram {
 /// with no value, and came back as a column named ''.
 fn schema_sample_chromatogram(chrom: Chromatogram) -> Chromatogram {
     // First, so a device trace's `intensity array` in pascal does not become the `intensity` column.
-    let mut chrom = unit_keeping_chromatogram_arrays(chrom);
+    let mut chrom = unit_keeping_chromatogram_arrays(chrom, false);
     chrom.arrays.byte_buffer_map.retain(|t, _| matches!(t, ArrayType::TimeArray | ArrayType::IntensityArray));
-    // The column is declared in detector counts whichever chromatogram is sampled first: an
-    // intensity in another unit names it in its own parameter (`INTENSITY_ARRAY_UNIT`), and the
-    // TIC and base-peak chromatogram synthesized into the same column are in counts.
-    if intensity_unit_is_a_parameter(&chrom) {
-        if let Some(i) = chrom.arrays.get_mut(&ArrayType::IntensityArray) {
-            i.unit = Unit::DetectorCounts;
-        }
-    }
+    // An intensity in another unit than counts (a TIC in counts per second) is sampled in its unit
+    // and gets a column of its own beside the detector-counts `intensity` the writer always has
+    // (spec: intensity arrays of different units are separate arrays in the array index). Through
+    // 0.18.0 it was sampled as counts and stored in the counts column. One of a unit mzdata has no
+    // `Unit` for states none and samples as counts; its parameter names the unit.
     // A time array that cannot be read is sampled as it is; writing that chromatogram fails on it.
     let _ = chromatogram_time_to_minutes(&mut chrom.arrays);
     chrom
 }
 
-/// The chromatograms an mzML lane samples the chromatogram facet's schema from: the source's first
-/// ten ([`schema_sample_chromatogram`]) and, when they are all device traces — none keeps an
-/// `intensity array` — one more with a time and a 64-bit intensity in detector counts. Sampled from
-/// traces alone the facet had no `intensity` column, and the TIC and base-peak chromatogram
-/// synthesized after them (and every ion current past the tenth) were stored as a per-row auxiliary
-/// `intensity array` with no unit. A source with no chromatogram samples nothing, and the writer's
-/// default time and intensity columns stand, as before.
+/// Sample the source's first ten chromatograms and ensure that the schema has a detector-counts
+/// intensity column available for synthesized TIC/BPC. A source intensity in a different unit
+/// gets its own column. Without any samples, the writer already uses its default counts column.
 fn chromatogram_schema_samples(
     reader: &mut MZReaderType<fs::File, CentroidPeak, DeconvolutedPeak>,
     read_path: &Path,
 ) -> impl Iterator<Item = Chromatogram> {
     let mut samples: Vec<Chromatogram> = chromatograms_by_index_noting(reader, read_path, false).take(10).map(schema_sample_chromatogram).collect();
-    if !samples.is_empty() && !samples.iter().any(|c| c.arrays.has_array(&ArrayType::IntensityArray)) {
+    if !samples.is_empty() && !samples.iter().any(|c| {
+        c.arrays.get(&ArrayType::IntensityArray).is_some_and(|a| a.unit == Unit::DetectorCounts)
+    }) {
         let mut arrays = BinaryArrayMap::new();
         for (kind, unit) in [(ArrayType::TimeArray, Unit::Minute), (ArrayType::IntensityArray, Unit::DetectorCounts)] {
             let mut a = DataArray::wrap(&kind, BinaryDataArrayType::Float64, Vec::new());
@@ -4174,8 +4187,8 @@ fn write_source_chromatograms_mzml<W: std::io::Write, I: Iterator<Item = Chromat
     let mut kept: Vec<Chromatogram> = source
         .map(readable_chromatogram_arrays)
         // A device trace's unit, which the writer states for no `intensity array`.
-        .map(unit_keeping_chromatogram_arrays)
-        // The placeholder row an archive holds when it had no chromatogram (`write_empty_chromatogram`).
+        .map(|c| unit_keeping_chromatogram_arrays(c, true))
+        // The placeholder row an archive written before audit #4 holds when it had no chromatogram.
         .filter(|c| !is_placeholder_chromatogram(c))
         .filter(|c| {
             // mzdata's writer `unwrap`s a chromatogram's time array, and this binary aborts on panic.
@@ -4226,6 +4239,7 @@ fn write_source_chromatograms_mzml<W: std::io::Write, I: Iterator<Item = Chromat
         );
     }
     let carried = |kind: ChromatogramType| kept.iter().any(|c| c.chromatogram_type() == kind);
+    let mut ids: std::collections::HashSet<String> = kept.iter().map(|c| c.id().to_string()).collect();
     let mut summaries: Vec<Chromatogram> = [
         (ChromatogramType::TotalIonCurrentChromatogram, &w.tic_collector),
         (ChromatogramType::BasePeakChromatogram, &w.bic_collector),
@@ -4235,6 +4249,13 @@ fn write_source_chromatograms_mzml<W: std::io::Write, I: Iterator<Item = Chromat
     .filter_map(|(_, collector)| summary_over_stated_times(collector.to_chromatogram()))
     .map(time_sorted_summary)
     .filter(|c| c.arrays.get(&ArrayType::TimeArray).and_then(|t| t.data_len().ok()).unwrap_or(0) > 0)
+    .map(|mut c| {
+        // A summary's id must not be a kept chromatogram's ([`free_chromatogram_id`]).
+        let id = free_chromatogram_id(c.id(), &ids);
+        ids.insert(id.clone());
+        c.description_mut().id = id;
+        c
+    })
     .collect();
     w.chromatogram_count = (kept.len() + summaries.len()) as u64;
     for chrom in kept.iter_mut().chain(&mut summaries) {
@@ -4427,7 +4448,7 @@ fn convert_file_tof_grid(
     // facet matches what we write (the synthesized TIC/base-peak are f64 — sampling f64 source
     // chromatograms keeps the schema f64 and avoids an f32/f64 record-batch mismatch).
     builder = builder.sample_array_types_from_chromatograms(chromatogram_schema_samples(&mut reader, read_path));
-    let mut writer = builder.build(handle, !keep_zero_runs());
+    let mut writer = builder.try_build(handle, !keep_zero_runs())?;
     writer.copy_metadata_from(&reader);
     let mut source_refs = None;
     // An mzML hands each array over at its declared binary type; the fidelity block states them.
@@ -5157,7 +5178,7 @@ fn convert_agilent_grid(
              file's keep_zero_runs): its reader stores a sparse point list (agilent:drop-zero-samples)"
         );
     }
-    let mut writer = agilent_grid_writer_builder(level, probe).build(handle, true);
+    let mut writer = agilent_grid_writer_builder(level, probe).try_build(handle, true)?;
     add_processing_metadata(&mut writer);
 
     let mut ms1 = Ms1Chroms::default();
@@ -5742,7 +5763,7 @@ fn convert_file(
 
     // The zero-run mask, unless `--keep-zero-runs` / `--lossless` keeps every profile point, or
     // the input is a continuous-mode imzML (`mask_off`, above).
-    let mut writer = builder.build(handle, !mask_off);
+    let mut writer = builder.try_build(handle, !mask_off)?;
 
     // Positions stated as scan cvParams (imzML, an mzML with positions) are promoted to the
     // `position_*` columns. Their column mappings name IMS terms, so the IMS vocabulary is declared
@@ -7517,7 +7538,7 @@ where
     if let Some(n) = row_group_rows {
         builder = builder.row_group_size(Some(n));
     }
-    let mut writer = builder.build(handle, true);
+    let mut writer = builder.try_build(handle, true)?;
     add_processing_metadata(&mut writer);
     // Both ims-compact lanes (native + SDK) attach the MZP:1000006/7 window band to selected ions.
     ensure_mzp_cv(&mut writer);
@@ -8794,7 +8815,7 @@ fn convert_sciex_grid(
     if mode != TofGridMode::Off {
         builder = builder.add_grid_policies(exact_sqrt_grid_policy()).add_peak_grid_policies(exact_sqrt_grid_policy());
     }
-    let mut writer = builder.build(handle, !keep_zero_runs());
+    let mut writer = builder.try_build(handle, !keep_zero_runs())?;
     add_processing_metadata(&mut writer);
 
     let mut ms1 = Ms1Chroms::default();
@@ -9326,7 +9347,7 @@ fn convert_vendor_reader_tallied<S: Into<VendorSpectrum>>(
         if let Some(policies) = peak_grid.take() {
             builder = builder.add_peak_grid_policies(policies);
         }
-        let mut writer = builder.build(handle, !keep_zero_runs);
+        let mut writer = builder.try_build(handle, !keep_zero_runs)?;
         add_processing_metadata(&mut writer);
         if let Some(m) = &maldi {
             enable_bruker_imaging(&mut writer, m)?;
@@ -9619,7 +9640,7 @@ fn prescan_trial(
     let handle = fs::File::create(&path).with_context(|| format!("creating {}", path.display()))?;
     let chunk = prescan_chunk(trial.mz, chunk_size);
     let mut writer = vendor_writer_builder(chunk.clone(), chunk, level, &convert(probes), trial.encodings())
-        .build(handle, !keep_zero_runs);
+        .try_build(handle, !keep_zero_runs)?;
     for spec in convert(sample) {
         writer.write_spectrum(&spec)?;
     }
@@ -9759,35 +9780,13 @@ fn convert_tsf(
     )
 }
 
-/// The name of the parameter that marks the placeholder row of a run without a chromatogram
-/// ([`write_empty_chromatogram`]): a reader that finds it on a `chromatograms_metadata` row skips
-/// the row. Its value says why the row is there.
+/// The name of the parameter that marked the placeholder row 0.17.0 through 0.18.x wrote for a run
+/// without a chromatogram. Archives are no longer written with one (audit #4: the facet is present
+/// and empty instead); a reader that finds it on an old archive's row skips the row.
 const CHROMATOGRAM_PLACEHOLDER: &str = "placeholder chromatogram";
 
-/// Write one empty chromatogram (zero data points, no fabricated TIC). Mirrors mzML2mzPeak's
-/// `ensure_chromatogram_facet`: keeps the archive openable by the reference reader AND triggers
-/// the writer's index-metadata finalization — the vendored writer emits `chromatograms_metadata`
-/// only when it holds a row, and the vendored reader counts 2 chromatograms where the member is
-/// absent. The (zero-length) TimeArray + IntensityArray are required because the writer unwraps
-/// the TimeArray on the chromatogram path.
-///
-/// The row is an id-less entry with no points and the [`CHROMATOGRAM_PLACEHOLDER`] parameter, so a
-/// reader can tell it from a chromatogram. The footers count it as the facets count: the metadata
-/// facet's `chromatogram_count` is its rows (1), the data facet's one past the largest index with a
-/// row in that file (0, decision D1): the same pair an empty spectrum leaves on the spectrum facets.
-fn write_empty_chromatogram(writer: &mut MzPeakWriterType<fs::File>) -> Result<()> {
-    let mut arrays = BinaryArrayMap::new();
-    arrays.add(DataArray::wrap(&ArrayType::TimeArray, BinaryDataArrayType::Float64, Vec::new()));
-    arrays.add(DataArray::wrap(&ArrayType::IntensityArray, BinaryDataArrayType::Float64, Vec::new()));
-    let mut description = ChromatogramDescription::default();
-    description.add_param(Param::new_key_value(CHROMATOGRAM_PLACEHOLDER, "the run has no chromatogram: this row holds the facet open and is not one"));
-    let empty = Chromatogram::new(description, arrays);
-    writer.write_chromatogram(&empty)?;
-    Ok(())
-}
-
-/// Whether a chromatogram read from an archive is the placeholder row of a run without one
-/// ([`write_empty_chromatogram`]): marked since 0.17.0, before that an id-less row without a point.
+/// Whether a chromatogram read from an archive is the placeholder row an older converter wrote for a
+/// run without one: marked 0.17.0 through 0.18.x, before that an id-less row without a point.
 fn is_placeholder_chromatogram(chrom: &Chromatogram) -> bool {
     chrom.params().iter().any(|p| !p.is_controlled() && p.name == CHROMATOGRAM_PLACEHOLDER)
         || (chrom.id().is_empty() && chrom.arrays.get(&ArrayType::TimeArray).is_none_or(|t| t.data_len().unwrap_or(0) == 0))
@@ -9904,8 +9903,10 @@ impl Ms1Chroms {
     }
 
     /// Write the synthesized TIC and/or base-peak chromatogram — the kinds asked for — their times the
-    /// spectrum start times in minutes. Returns how many were written (0 without an MS1 spectrum).
-    fn write(&self, writer: &mut MzPeakWriterType<fs::File>, tic: bool, bpc: bool) -> Result<usize> {
+    /// spectrum start times in minutes, their ids `TIC` and `BPC` unless `taken` (the source's
+    /// chromatogram ids) holds one ([`free_chromatogram_id`]); each id written is added to `taken`.
+    /// Returns how many were written (0 without an MS1 spectrum).
+    fn write(&self, writer: &mut MzPeakWriterType<fs::File>, tic: bool, bpc: bool, taken: &mut std::collections::HashSet<String>) -> Result<usize> {
         if self.is_empty() {
             return Ok(0);
         }
@@ -9921,26 +9922,18 @@ impl Ms1Chroms {
             }
         };
         let mut n = 0;
-        if tic {
-            let mut tic = synth_chromatogram(
-                "TIC",
-                Param::builder().name("total ion current chromatogram").curie(curie!(MS:1000235)).build(),
-                &self.time,
-                &self.tic,
-            )?;
-            mark(&mut tic);
-            writer.write_chromatogram(&tic)?;
-            n += 1;
-        }
-        if bpc {
-            let mut bpc = synth_chromatogram(
-                "BPC",
-                Param::builder().name("basepeak chromatogram").curie(curie!(MS:1000628)).build(),
-                &self.time,
-                &self.bpc,
-            )?;
-            mark(&mut bpc);
-            writer.write_chromatogram(&bpc)?;
+        for (wanted, base, param, values) in [
+            (tic, "TIC", Param::builder().name("total ion current chromatogram").curie(curie!(MS:1000235)).build(), &self.tic),
+            (bpc, "BPC", Param::builder().name("basepeak chromatogram").curie(curie!(MS:1000628)).build(), &self.bpc),
+        ] {
+            if !wanted {
+                continue;
+            }
+            let id = free_chromatogram_id(base, taken);
+            let mut chrom = synth_chromatogram(&id, param, &self.time, values)?;
+            mark(&mut chrom);
+            writer.write_chromatogram(&chrom)?;
+            taken.insert(id);
             n += 1;
         }
         Ok(n)
@@ -10045,6 +10038,53 @@ fn source_chromatogram(id: &str, kind: ChromatogramType, time_seconds: &[f64], i
     Ok(Chromatogram::new(descr, arrays))
 }
 
+/// `base`, or the first of `base 2`, `base 3`, … that no chromatogram of `taken` has: the id of a
+/// synthesized TIC or base-peak chromatogram. A chromatogram's id is unique (spec: "a unique string
+/// identifier"), and through 0.18.0 a source whose selected-ion trace was named `BPC` gained a second
+/// `BPC`, the synthesized base-peak chromatogram, in the archive and in the mzML export.
+fn free_chromatogram_id(base: &str, taken: &std::collections::HashSet<String>) -> String {
+    if !taken.contains(base) {
+        return base.to_string();
+    }
+    (2..).map(|k| format!("{base} {k}")).find(|id| !taken.contains(id)).expect("an unbounded range has a free id")
+}
+
+// mzML spectrumRef and mzPeak chromatogram precursor_id use different ID spaces.
+// Retain the other format's references by precursor position, including null slots.
+const CHROM_SPECTRUM_REFS: &str = "mzML chromatogram precursor spectrum references";
+const CHROM_PARENT_REFS: &str = "mzPeak chromatogram precursor references";
+
+fn exchange_chromatogram_references(
+    descr: &mut ChromatogramDescription, store_key: &str, restore_key: &str,
+    resolves: impl Fn(&str) -> bool,
+) -> usize {
+    let mut stored: Vec<Option<String>> = Vec::with_capacity(descr.precursor.len());
+    for precursor in &mut descr.precursor {
+        stored.push(precursor.precursor_id.take());
+    }
+    // A user parameter that merely shares the name is left intact.
+    for (index, param) in descr.params.iter().enumerate() {
+        if param.is_controlled() || param.name != restore_key {
+            continue;
+        }
+        let Ok(ids) = serde_json::from_str::<Vec<Option<String>>>(&param.value.to_string()) else { continue };
+        if ids.len() != descr.precursor.len() {
+            continue;
+        }
+        for (precursor, id) in descr.precursor.iter_mut().zip(ids) {
+            precursor.precursor_id = id.filter(|id| resolves(id));
+        }
+        descr.params.remove(index);
+        break;
+    }
+    let count = stored.iter().flatten().count();
+    if count != 0 {
+        let value = serde_json::to_string(&stored).expect("string IDs serialize as JSON");
+        descr.add_param(Param::new_key_value(store_key, mzdata::params::Value::String(value)));
+    }
+    count
+}
+
 /// Write the chromatogram facet: every chromatogram the source carries — the device traces a Bruker
 /// `.d` input records in `chromatography-data.sqlite` ([`bruker_traces`]) among them — and, when
 /// `synth` and there were MS1 spectra, a TIC and a base-peak chromatogram summed over those spectra,
@@ -10069,7 +10109,7 @@ fn finish_chromatograms<I: Iterator<Item = Chromatogram>>(
 ) -> Result<Vec<String>> {
     let traces = bruker_traces::read(input).into_iter().map(|t| (t.chromatogram, t.rescaled, t.merged));
     let source: Vec<(Chromatogram, bool, bool)> =
-        source.map(|c| (unit_keeping_chromatogram_arrays(readable_chromatogram_arrays(c)), false, false)).chain(traces).collect();
+        source.map(|c| (unit_keeping_chromatogram_arrays(readable_chromatogram_arrays(c), false), false, false)).chain(traces).collect();
     let carried = |kind: ChromatogramType| source.iter().filter(|(c, _, _)| c.chromatogram_type() == kind).count();
     let (source_tic, source_bpc) =
         (carried(ChromatogramType::TotalIonCurrentChromatogram), carried(ChromatogramType::BasePeakChromatogram));
@@ -10092,10 +10132,13 @@ fn finish_chromatograms<I: Iterator<Item = Chromatogram>>(
         }).collect();
         writer.set_chromatogram_array_processing(shared);
     }
-    let synthesized = ms1.write(writer, want_tic, want_bpc)?;
+    let mut ids: std::collections::HashSet<String> = source.iter().map(|(c, _, _)| c.id().to_string()).collect();
+    let synthesized = ms1.write(writer, want_tic, want_bpc, &mut ids)?;
     let mut n = synthesized;
     let mut applied: Vec<String> = Vec::new();
+    let mut spectrum_refs = 0usize;
     for (mut chrom, rescaled, merged) in source {
+        spectrum_refs += exchange_chromatogram_references(chrom.description_mut(), CHROM_SPECTRUM_REFS, CHROM_PARENT_REFS, |id| ids.contains(id));
         let to_minutes = chromatogram_time_to_minutes(&mut chrom.arrays)?;
         writer.write_chromatogram(&chrom)?;
         n += 1;
@@ -10115,9 +10158,14 @@ fn finish_chromatograms<I: Iterator<Item = Chromatogram>>(
     } else {
         String::new()
     };
+    // None at all leaves the chromatogram facets present and empty (the writer emits them anyway).
     log::info!("chromatograms: {synthesized} synthesized + {} from source = {n}{carried_note}", n - synthesized);
-    if n == 0 {
-        write_empty_chromatogram(writer)?;
+    if spectrum_refs > 0 {
+        log::info!(
+            "{spectrum_refs} chromatogram precursor(s) name a spectrum (spectrumRef), not a chromatogram: a chromatogram \
+             precursor's `precursor_id` is a chromatogram id, so each is kept as the chromatogram parameter \
+             {CHROM_SPECTRUM_REFS:?} and the mzML export writes it back"
+        );
     }
     Ok(applied)
 }
@@ -10279,7 +10327,7 @@ fn fixup_run_metadata(target: &mut impl MSDataFileMetadata, input: &Path) -> Opt
     // 2. default_source_file_id / default_data_processing_id ← first list entry, when unset.
     let first_sf = target.file_description().source_files.first().map(|sf| sf.id.clone());
     let first_dp = target.data_processings().first().map(|dp| dp.id.clone());
-    // The spec's run block REQUIRES an integer `default_instrument_id` (mzPeak-specification
+    // The spec's run block REQUIRES an integer `default_instrument_configuration_id` (mzPeak-specification
     // `schema/ms_run.json`: required, `"type": "integer"`), so a run without an instrument record
     // gets an EMPTY configuration `0` to point at — what mzML does too (`instrumentConfigurationList`
     // needs one entry; msconvert writes a bare one for an unknown instrument). 0.10.0 wrote `null`
@@ -10691,17 +10739,11 @@ fn own_software(target: &mut impl MSDataFileMetadata, taken: &mut std::collectio
 /// then inherits the new default, which extends that very entry. Where the source states no
 /// processing, the step is the only entry.
 ///
-/// An ARCHIVE's list holds more than its default: its default processing is its source's (an mzML
-/// source's `pwiz_Reader_…_conversion`), and the steps this tool's archive lanes recorded on the
-/// way — the conversion that wrote the archive (`mzpeak_convert_conversion`, with its
-/// `transformation` params), a filter (`mzpeak_convert_filter`) — stand beside it, named by
-/// nothing. The data the export writes went through them, so the step holds their methods too,
-/// between the default's and its own, each one `order` after the last: every entry of those two
-/// ids (and their numbered repeats) in list order, minus a method the default's chain already holds
-/// (an archive made from this tool's own mzML has it in its default) — one step per method of that
-/// chain, so two steps with the same options (a filter run twice over the same window) are both
-/// there. A source without such entries — every raw file, an mzML some other tool wrote — is
-/// extended as before.
+/// Current archives extend the source pipelines with the operations that were applied. Earlier
+/// archives logged those operations as standalone entries beside the source's default. Carry
+/// those operations into the export chain when the default does not already hold them. Each
+/// invocation starts its own entry, in list order, and matching a step already present consumes
+/// one occurrence, so a filter repeated with identical options is represented twice.
 ///
 /// Ids must be unique in an mzML, and a source written by this tool already holds
 /// `mzpeak-convert` (another version, maybe) and this very step, so an id in use gets a numeric
@@ -11816,7 +11858,7 @@ mod tests {
         };
         for (chrom, expected) in cases() {
             let unit = chrom.arrays.get(&ArrayType::IntensityArray).unwrap().unit;
-            let kept = super::unit_keeping_chromatogram_arrays(chrom);
+            let kept = super::unit_keeping_chromatogram_arrays(chrom, false);
             assert_eq!(kept.arrays.len(), 2, "{}", kept.id());
             let a = kept.arrays.get(&expected).unwrap_or_else(|| panic!("{}: no {expected:?}", kept.id()));
             assert_eq!((a.unit, a.dtype, a.to_f32().unwrap().to_vec()), (unit, BinaryDataArrayType::Float32, vec![3.5, 4.5]), "{}", kept.id());
@@ -11824,7 +11866,7 @@ mod tests {
         // A chromatogram that already holds an array of the kind keeps both as they are.
         let mut both = chromatogram("pressure", C::PressureChromatogram, Unit::Pascal);
         both.arrays.add(DataArray::wrap(&ArrayType::PressureArray, BinaryDataArrayType::Float32, Vec::new()));
-        assert!(super::unit_keeping_chromatogram_arrays(both).arrays.has_array(&ArrayType::IntensityArray));
+        assert!(super::unit_keeping_chromatogram_arrays(both, false).arrays.has_array(&ArrayType::IntensityArray));
 
         // Sampled for the schema, a pascal trace leaves no `intensity` column in pascal behind.
         let sampled = super::schema_sample_chromatogram(chromatogram("p", C::PressureChromatogram, Unit::Pascal));
@@ -11832,7 +11874,7 @@ mod tests {
 
         // An intensity in another intensity unit, and an ion current whatever unit it states, stay
         // the `intensity array`: moved like a trace, a TIC in counts per second had no intensity
-        // left. The unit's accession is the chromatogram's parameter; the column samples as counts.
+        // left. mzML carries an explicit unit note, and the archive samples the original unit.
         let noted = |c: &super::Chromatogram| -> Vec<String> {
             c.params().iter().filter(|p| p.name == super::INTENSITY_ARRAY_UNIT).map(|p| p.value.to_string()).collect()
         };
@@ -11842,14 +11884,14 @@ mod tests {
             (chromatogram("relative x100", C::Unknown, Unit::PercentBasePeakTimes100), "MS:1000905"),
             (chromatogram("srm", C::SelectedReactionMonitoringChromatogram, Unit::Volt), "UO:0000218"),
         ] {
-            let kept = super::unit_keeping_chromatogram_arrays(chrom);
+            let kept = super::unit_keeping_chromatogram_arrays(chrom, true);
             assert!(kept.arrays.has_array(&ArrayType::IntensityArray) && kept.arrays.len() == 2, "{}", kept.id());
             assert_eq!(noted(&kept), [accession], "{}", kept.id());
             assert!(super::intensity_unit_is_a_parameter(&kept));
             let sampled = super::schema_sample_chromatogram(kept.clone());
-            assert_eq!(sampled.arrays.get(&ArrayType::IntensityArray).unwrap().unit, Unit::DetectorCounts, "{}", kept.id());
-            // Read back from the archive (the column's counts) or from the export: nothing is added.
-            let again = super::unit_keeping_chromatogram_arrays(kept);
+            assert_eq!(sampled.arrays.get(&ArrayType::IntensityArray).unwrap().unit, Unit::from_accession(accession), "{}", kept.id());
+            // Read back from the export: the unit note stays unique.
+            let again = super::unit_keeping_chromatogram_arrays(kept, true);
             assert!(again.arrays.has_array(&ArrayType::IntensityArray) && noted(&again) == [accession], "{}", again.id());
         }
         // A unit mzdata has no `Unit` for comes noted by `chromatograms_by_index`, on an array that
@@ -11859,7 +11901,7 @@ mod tests {
         let with_note = |id: &str, kind: C, accession: &str| {
             let mut c = chromatogram(id, kind, Unit::Unknown);
             c.description_mut().add_param(Param::new_key_value(super::INTENSITY_ARRAY_UNIT, mzdata::params::Value::String(accession.to_string())));
-            super::unit_keeping_chromatogram_arrays(c)
+            super::unit_keeping_chromatogram_arrays(c, true)
         };
         let moved = with_note("ELSD", C::Unknown, "UO:0000095");
         assert!(moved.arrays.has_array(&ArrayType::nonstandard("ELSD")) && !moved.arrays.has_array(&ArrayType::IntensityArray));

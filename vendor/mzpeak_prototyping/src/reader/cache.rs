@@ -171,7 +171,7 @@ impl DataCacheBlock {
             let cache = builder
                 .load_cache_block(
                     SimpleInterval::new(spectrum_index, spectrum_index + CHUNK_CACHE_BLOCK_SIZE),
-                    &reader.metadata,
+                    reader.metadata.spectra.array_indices.clone(),
                     query_index,
                 )
                 .await?;

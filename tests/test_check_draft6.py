@@ -178,7 +178,23 @@ class CheckDraft6(unittest.TestCase):
         m = {"spectra_metadata.parquet": ("spectrum", "metadata", parquet_bytes(metadata_table([], [])))}
         self.assertTrue(self.run_on(m)["ok"])
 
+    def test_absent_index_entry_and_rank0_axis(self):
+        # converter style: no entry for the index column, main axis at sorting_rank 0
+        ai = {"prefix": "point", "entries": [dict(e, sorting_rank=0 if e["path"] == "point.mz" else None)
+                                             for e in POINT_AI["entries"][1:]]}
+        r = self.run_on(point_members(ai=ai))
+        self.assertTrue(r["ok"], r["errors"])
+        self.assertIn("entity_index_entry_absent", {w["code"] for w in r["warnings"]})
+        self.assertFails(self.run_on(point_members(ai=ai, mz=(200.0, 100.0, 150.0))), "sorting_rank_order")
+
     # ---- negative controls
+    def test_index_column_type(self):
+        st = pa.StructArray.from_arrays([pa.array([0], pa.int64()), pa.array([1.0]), pa.array([1.0], pa.float32())],
+                                        names=["spectrum_index", "mz", "intensity"])
+        m = point_members(npts=(1, 0))
+        m["spectra_data.parquet"] = ("spectrum", "data_arrays", parquet_bytes(pa.table({"point": st}), {"spectrum_array_index": POINT_AI}))
+        self.assertFails(self.run_on(m), "entity_index_type")
+
     def test_deflated_member(self):
         self.assertFails(self.run_on(compress={"spectra_data.parquet": zipfile.ZIP_DEFLATED}), "zip_not_stored")
 

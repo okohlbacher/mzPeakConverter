@@ -719,18 +719,10 @@ Contents:
   the source lacks, and lead the facet (`--no-chromatograms` synthesizes none). An mzML or imzML
   whose spectra state no scan start time (`MS:1000016`) gets no synthesized pair: mzdata reads an
   unstated time as 0, and every point of the trace would sit at time 0 (two corpus imaging runs held
-  1,196 and 34,840 such points). A facet with nothing else to hold — that case, or a run with no MS1
-  spectrum and no source chromatogram — carries one **placeholder row**: `id` empty,
-  `chromatogram_type` null, `number_of_data_points` 0, no row in `chromatograms_data`, and (since
-  0.17.0) the parameter `placeholder chromatogram`, whose value says why the row is there. The
-  reference reader needs the facet to open the archive; a reader should skip a row that carries the
-  parameter, or has an empty id and no points, as this converter's mzML export does, and
-  `mzpeak-convert <archive>` reports it as `chromatograms: 0 (one placeholder row: …)`. The two
-  footers count it as every facet counts: `chromatograms_metadata` declares `chromatogram_count` 1,
-  its rows (the validator's `chromatogram_count_agreement` holds a metadata facet to its row count),
-  and `chromatograms_data` declares 0, one past the largest index with a row in that file (decision
-  D1, below) — the same pair a centroid-only run leaves on `spectra_metadata` (3) and
-  `spectra_data` (0). A value that is not an
+  1,196 and 34,840 such points). If the run has no stored or synthesized chromatograms, both
+  chromatogram Parquet members contain zero rows and declare a count of zero.
+  Version 0.18.0 and earlier could use a single id-less placeholder row. The
+  converter recognizes that historical row during inspection and mzML export. A value that is not an
   intensity, such as a device trace's pressure, flow rate, temperature or solvent percentage,
   has no column of its own: it is stored in that chromatogram's `auxiliary_arrays` in
   `chromatograms_metadata`, under its name and in its unit, and the trace's `intensity` values in
@@ -743,17 +735,12 @@ Contents:
   non-standard array named after the chromatogram — values and data type untouched. Through
   0.17.0-rc.1 it went into the shared `intensity` column, which is declared in detector counts, and
   the unit was gone from the archive and from both mzML exports (49 chromatograms of 12 corpus mzML
-  files). An intensity stays in the `intensity` column: an array in detector counts or stating no
-  unit, as it is; one in another unit PSI-MS allows on an intensity array (`MS:1000814` counts per
-  second, `MS:1000132` percent of base peak, `MS:1000905` the same times 100), and the array of an
-  ion-current chromatogram (TIC, base peak, SIC, SIM, SRM) in whatever unit it states, with the
-  stated unit's accession as that chromatogram's parameter **`intensity array unit`** (no accession;
-  value e.g. `MS:1000814`), which both mzML exports write as a userParam, and
-  `mzml:chromatogram-intensity-unit-as-parameter` declared: the column goes on declaring detector
-  counts, which the synthesized TIC and base-peak chromatogram beside it are in. A unit mzdata has
-  no name for (it knows 29 units) reads as no unit; the lane reads the accession back
-  from the source's `<chromatogram>` and stores the array by the same rule, with the same
-  parameter stating the unit (the stored array cannot name a unit mzdata does not know). The
+  files). Detector counts and counts per second occupy distinct intensity
+  columns with their own units in the array index. The same rule applies to other
+  intensity units the converter can represent. mzML export also records a
+  non-count unit in the chromatogram's `intensity array unit` parameter, which
+  restores the unit on reimport. When the underlying reader cannot represent
+  the unit, this parameter carries the original accession. The
   facet keeps its `intensity` column when the first chromatograms of the source are all device
   traces.
 - `vendor/…` — embedded original side-files (optional, see §8).

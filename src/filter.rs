@@ -18,13 +18,9 @@
 //!     incrementing by 1) requires, and every column that holds a spectrum index follows
 //!     ([`Renumber`]); a reference to a spectrum that was filtered out is nulled. The ids stay.
 //!
-//! Facets are classified by schema INTROSPECTION, not a hard-coded name list (the format is
-//! extensible): a member is per-spectrum if it has `spectrum.index`, a `point`/`chunk.spectrum_index`,
-//! or a top-level `ordinal`; a chromatogram facet if it has `chromatogram.index` /
-//! `chunk.chromatogram_index`; otherwise run-global (copied verbatim, as are wavelength-spectrum
-//! facets, which the spectrum filters do not select). A member that LOOKS
-//! per-spectrum-shaped (a top-level `point`/`chunk`/`peak` struct) but carries no key we can map to
-//! survivors is a hard ERROR — we never silently ship a facet that references dropped spectra.
+//! The manifest identifies facets. The declared table schema supplies the entity index and the
+//! signal footer supplies array paths and units. Auxiliary members are copied by default.
+
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -93,8 +89,7 @@ pub fn parse_rt(s: &str) -> Result<(f64, f64)> {
     Ok((lo, hi))
 }
 
-/// True when `input` should be treated as a mzPeak archive: a `.mzpeak` extension, or any ZIP whose
-/// members include `mzpeak_index.json`.
+/// Recognize mzPeak archives by the .mzpeak extension or their root index member.
 pub fn is_mzpeak_input(input: &Path) -> bool {
     if input.is_dir() {
         return input.join("mzpeak_index.json").is_file();
@@ -136,7 +131,7 @@ pub fn report_inspect(input: &Path) -> Result<()> {
     if let Some(entry) = find_member(&files, EntityType::Chromatogram, DataKind::Metadata) {
         let bytes = archive.read(&entry.name)?;
         let rows = parquet_row_count(&bytes)?;
-        // The one row of a run without a chromatogram is the writer's placeholder (`write_empty_chromatogram`), not one.
+        // The one row an older converter wrote for a run without a chromatogram is a placeholder, not one.
         if rows == 1 && single_row_is_placeholder(&bytes).unwrap_or(false) {
             println!("chromatograms: 0 (one placeholder row: the run has no chromatogram)");
         } else {
@@ -169,6 +164,8 @@ fn single_row_is_placeholder(bytes: &[u8]) -> Result<bool> {
 pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
     let (mut archive, mut index) = RewriteInput::open(input)?;
     crate::reject_legacy_tof_delta(input, index.pointer("/metadata/ims_calibration"))?;
+    validate_grid_json(&index)?;
+    let mut grid_migrated = migrate_grid_json(&mut index);
     // `--pixel-size` on the archive's own grid, before anything is re-encoded: a contradiction with
     // a stated size is refused here.
     if let Some(user) = &opts.pixel_size {
@@ -177,8 +174,9 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
     let orig_files = index_file_entries(&index)?;
 
     let member_names = archive.names(&orig_files);
+    let present: HashSet<&String> = member_names.iter().collect();
     for name in orig_files.keys() {
-        if !member_names.contains(name) {
+        if !present.contains(name) {
             bail!("manifest member {name:?} is missing");
         }
     }
@@ -275,6 +273,16 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
         }
     }
 
+    let omit_wavelength = wavelength_survivors.as_ref().is_some_and(Renumber::is_empty);
+    let mut repairs = HashMap::new();
+    for (name, file) in &orig_files {
+        if known_parquet(file) && !(omit_wavelength && file.entity_type == EntityType::WavelengthSpectrum) {
+            let repair = archive.inspect_parquet(input, file).with_context(|| format!("checking facet {name}"))?;
+            grid_migrated |= repair.migrate_grid;
+            repairs.insert(name.clone(), repair);
+        }
+    }
+
     // ── write the output archive ────────────────────────────────────────────────────────────────
     if let Some(parent) = output.parent() {
         if !parent.as_os_str().is_empty() {
@@ -306,19 +314,19 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
             .get(name)
             .cloned()
             .unwrap_or_else(|| synthesize_entry(name));
-        // No wavelength spectrum survives: their facets go, as `--drop-aux 'wavelength_spectra*'` takes them.
-        if wavelength_survivors.as_ref().is_some_and(Renumber::is_empty)
-            && matches!(fe.entity_type, EntityType::WavelengthSpectrum)
+        let known_table = known_parquet(&fe);
+        if known_table && fe.entity_type == EntityType::WavelengthSpectrum && omit_wavelength
         {
             continue;
         }
-
-        let known_table = !matches!(fe.entity_type, EntityType::Other(_))
-            && !matches!(&fe.data_kind, DataKind::Proprietary | DataKind::Other(_));
         let possible_table = spectra.is_some() && matches!(fe.entity_type, EntityType::Spectrum)
             && (matches!(&fe.data_kind, DataKind::Other(kind) if kind != "other")
                 || (fe.data_kind == DataKind::Proprietary
                     && matches!(name.as_str(), "vendor_scan_trailers.parquet" | "vendor_scan_trailers_wide.parquet")));
+        let mut repair = repairs.remove(name).unwrap_or_default();
+        if known_table && grid_migrated {
+            repair.migrate_grid = true;
+        }
         let mut src = archive.open_member(name)?;
         let mut prefix = Vec::new();
         if possible_table {
@@ -326,13 +334,17 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
         }
         let parquet = known_table || prefix == b"PAR1";
         let mut src = std::io::Cursor::new(prefix).chain(src);
-        if parquet && (filtering_spectra || chrom_kept.is_some()) {
+        if parquet && (filtering_spectra || chrom_kept.is_some() || repair.needed()) {
             let mut bytes = Vec::new();
             src.read_to_end(&mut bytes)?;
-            let class = classify_facet(&bytes, &fe)
-                .with_context(|| format!("classifying facet {name}"))?;
-            let out_bytes = process_parquet(name, &bytes, class, spectra, opts, chrom_kept.as_ref(), wavelength_survivors.as_ref())
-                .with_context(|| format!("filtering facet {name}"))?;
+            let out_bytes = if filtering_spectra || chrom_kept.is_some() {
+                let class = classify_facet(&bytes, &fe)
+                    .with_context(|| format!("classifying facet {name}"))?;
+                process_parquet(name, &bytes, class, spectra, opts, chrom_kept.as_ref(),
+                    wavelength_survivors.as_ref(), &repair)
+            } else {
+                repair.copy_or_repair(&bytes)
+            }.with_context(|| format!("rewriting facet {name}"))?;
             // Through the hashing path: the bytes changed, so the SHA-512 must be recomputed. The
             // entry is the source's, and `start_for_entry` + `write_all` shipped its old checksum on
             // the re-encoded bytes (review 2026-09-30).
@@ -366,6 +378,9 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
     if wavelength_survivors.as_ref().is_some_and(|w| !w.is_identity()) {
         renumbered.push("wavelength_spectrum");
     }
+    if grid_migrated {
+        declare_grid_upgrade(&mut index)?;
+    }
     carry_index_metadata(&mut w, &index, opts, input, &dropped, &injected, spectra, &renumbered, imaging_removed)?;
 
     // ── injection (Phase 1) ─────────────────────────────────────────────────────────────────────
@@ -391,6 +406,11 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
 /// point counts refreshed from the facet that was dropped. The wavelength (UV/PDA) facets stay
 /// droppable: they reference only each other, so `--drop-aux 'wavelength_spectra*'` strips the trace
 /// and leaves a readable archive.
+fn known_parquet(entry: &FileEntry) -> bool {
+    !matches!(entry.entity_type, EntityType::Other(_))
+        && !matches!(entry.data_kind, DataKind::Proprietary | DataKind::Other(_))
+}
+
 fn is_core_facet(fe: &FileEntry) -> bool {
     matches!(fe.entity_type, EntityType::Spectrum | EntityType::Chromatogram)
         && !matches!(fe.data_kind, DataKind::Proprietary)
@@ -558,8 +578,7 @@ impl Renumber {
 }
 
 /// What a spectrum filter keeps, read from the spectrum metadata ([`compute_survivors`]).
-#[derive(Debug)]
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Survivors {
     /// The kept spectra and their new indices.
     pub kept: Renumber,
@@ -597,7 +616,7 @@ fn compute_survivors<T: ChunkReader + 'static>(facet: ParquetRecordBatchReaderBu
         let spectrum = &spectrum;
         let index = u64_child(spectrum, "index")
             .ok_or_else(|| anyhow!("spectrum.index missing/!uint64"))?;
-        let ids = lstr_child(spectrum, "id");
+        let ids = lstr_child(spectrum, "id")?;
         // A predicate over a column that is missing, or that no lossless cast turns into the type it is
         // compared as, must fail rather than default: read as level 0 / NaN, `--ms-level` / `--rt` kept
         // no spectra and still exited 0. Another integer width (`ms_level`) or float width (`time`) is
@@ -621,12 +640,12 @@ fn compute_survivors<T: ChunkReader + 'static>(facet: ParquetRecordBatchReaderBu
         let time = time.as_ref().and_then(|t| t.as_any().downcast_ref::<Float64Array>());
         let ms = ms.as_ref().and_then(|m| m.as_any().downcast_ref::<arrow::array::UInt8Array>());
         let precursor = struct_col(&batch, "precursor");
-        let pids = precursor.and_then(|p| lstr_child(p, "precursor_id"));
+        let pids = precursor.map(|p| lstr_child(p, "precursor_id")).transpose()?.flatten();
 
         for row in 0..batch.num_rows() {
             total += 1;
             let idx = index.value(row);
-            if let Some(ids) = ids {
+            if let Some(ids) = &ids {
                 if ids.is_valid(row) {
                     id_to_index.insert(ids.value(row).to_string(), idx);
                 }
@@ -643,7 +662,7 @@ fn compute_survivors<T: ChunkReader + 'static>(facet: ParquetRecordBatchReaderBu
             if keep {
                 survivors.insert(idx);
                 if level >= 2 {
-                    if let Some(pids) = pids {
+                    if let Some(pids) = &pids {
                         if pids.is_valid(row) {
                             let pid = pids.value(row);
                             if !pid.is_empty() {
@@ -712,6 +731,14 @@ enum Facet {
 /// Classify a Parquet facet by its arrow schema. Errors when a facet LOOKS per-spectrum-shaped (a
 /// top-level `point`/`chunk`/`peak` struct) but has no key we can map to survivors.
 fn classify_facet(bytes: &[u8], fe: &FileEntry) -> Result<Facet> {
+    if let DataKind::Other(_) = fe.data_kind {
+        return if fe.entity_type == EntityType::Spectrum && has_top_level(bytes, "source_index")? {
+            Ok(Facet::SpectrumSecondary)
+        } else {
+            Ok(Facet::RunGlobal)
+        };
+    }
+
     // Wavelength (UV/PDA) facets reference only each other, and are filtered against the surviving
     // wavelength spectra (`run`). Their `source_index` scans facet used to reach the "index does not
     // identify its entity" refusal below and abort every filter, a pure --sdrf included.
@@ -855,14 +882,15 @@ fn process_parquet(
     opts: &FilterOpts,
     chrom_kept: Option<&HashMap<u64, Vec<bool>>>,
     wavelength: Option<&Renumber>,
+    repair: &FooterRepair,
 ) -> Result<Vec<u8>> {
     let copy = || -> BatchMap { Box::new(|b: &RecordBatch| Ok(Some(b.clone()))) };
     // The rows whose reference to a filtered-out spectrum was nulled, over the whole facet: counted
     // per batch, it was reported once per 1024 rows (24 times on a Thermo run under --ms-level 2).
     let nulled = &Cell::new(0usize);
     let (map, mode): (BatchMap, CountMode) = match (class, spectra, wavelength) {
-        (Facet::RunGlobal, _, _) => return Ok(bytes.to_vec()), // verbatim
-        (Facet::WavelengthMeta | Facet::WavelengthSecondary | Facet::WavelengthData(_), _, None) => return Ok(bytes.to_vec()),
+        (Facet::RunGlobal, _, _) => return repair.copy_or_repair(bytes), // verbatim
+        (Facet::WavelengthMeta | Facet::WavelengthSecondary | Facet::WavelengthData(_), _, None) => return repair.copy_or_repair(bytes),
         (Facet::WavelengthMeta, _, Some(kept)) => (Box::new(move |b| filter_by_top_key(b, "index", kept)), CountMode::WavelengthMeta),
         (Facet::WavelengthSecondary, _, Some(kept)) => {
             let own = own_index(bytes, kept)?;
@@ -906,13 +934,13 @@ fn process_parquet(
         (Facet::ChromatogramMeta, _, _) => {
             // Only --rt changes a chromatogram; otherwise copy verbatim, footer counts included.
             let Some(kept) = chrom_kept else {
-                return Ok(bytes.to_vec());
+                return repair.copy_or_repair(bytes);
             };
             let total = kept.values().map(|points| kept_count(points)).sum();
             (Box::new(move |b| Ok(Some(refresh_chrom_point_counts(b, kept)?))), CountMode::ChromatogramMeta(total))
         }
     };
-    let out = reencode(bytes, map, mode, || nulled.set(0))?;
+    let out = reencode(bytes, map, mode, repair, || nulled.set(0))?;
     if nulled.get() > 0 {
         log::warn!(
             "{name}: {} rows referenced a filtered-out spectrum (a precursor's parent, or a scan's \
@@ -925,6 +953,7 @@ fn process_parquet(
 
 /// How to recompute the per-facet count KVs after filtering.
 enum CountMode {
+    Preserve,
     SpectrumMeta,
     SpectrumData(String),
     /// Spectrum and chromatogram secondaries and the vendor facets: no entity count (issue #1,
@@ -945,20 +974,20 @@ enum CountMode {
 /// (`apply_encodings`) and the facet its layout (`apply_layout`); on any encoding incompatibility we
 /// retry the whole facet with plain zstd (correctness first), calling `restart` first, as `map` sees
 /// every batch again.
-fn reencode<F>(bytes: &[u8], map: F, mode: CountMode, restart: impl Fn()) -> Result<Vec<u8>>
+fn reencode<F>(bytes: &[u8], map: F, mode: CountMode, repair: &FooterRepair, restart: impl Fn()) -> Result<Vec<u8>>
 where
     F: Fn(&RecordBatch) -> Result<Option<RecordBatch>>,
 {
-    match reencode_inner(bytes, &map, &mode, true) {
+    match reencode_inner(bytes, &map, &mode, repair, true) {
         Ok(v) => Ok(v),
         Err(_) => {
             restart();
-            reencode_inner(bytes, &map, &mode, false)
+            reencode_inner(bytes, &map, &mode, repair, false)
         }
     }
 }
 
-fn reencode_inner<F>(bytes: &[u8], map: &F, mode: &CountMode, fancy: bool) -> Result<Vec<u8>>
+fn reencode_inner<F>(bytes: &[u8], map: &F, mode: &CountMode, repair: &FooterRepair, fancy: bool) -> Result<Vec<u8>>
 where
     F: Fn(&RecordBatch) -> Result<Option<RecordBatch>>,
 {
@@ -996,14 +1025,40 @@ where
         "wavelength_spectrum_count",
         "wavelength_spectrum_data_point_count",
     ];
+    let array_index = repair.array_index.as_ref();
     let preserved: Vec<KeyValue> = orig_kv
         .into_iter()
-        .filter(|kv| kv.key != "ARROW:schema" && !count_keys.contains(&kv.key.as_str()))
-        .collect();
+        .filter(|kv| kv.key != "ARROW:schema"
+            && array_index.is_none_or(|updated| kv.key != updated.key)
+            && (matches!(mode, CountMode::Preserve) || !count_keys.contains(&kv.key.as_str())))
+        .chain(array_index.cloned())
+        .map(|mut kv| -> Result<KeyValue> {
+            if repair.migrate_grid {
+                if let Some(raw) = kv.value.as_mut() {
+                    if let Some(new) = legacy_grid_alias(raw) {
+                        *raw = new.into();
+                    } else if let Ok(mut value) = serde_json::from_str(raw) {
+                        validate_grid_json(&value)?;
+                        let changed = migrate_grid_json(&mut value);
+                        let cv_list = kv.key == mzpeak_prototyping::constants::CV_LIST_KEY && value.is_array();
+                        if cv_list {
+                            upgrade_grid_cv_list(&mut value)?;
+                        }
+                        if changed || cv_list {
+                            *raw = value.to_string();
+                        }
+                    }
+                }
+            }
+            Ok(kv)
+        })
+        .collect::<Result<_>>()?;
 
     let mut props = WriterProperties::builder()
         .set_compression(Compression::ZSTD(ZstdLevel::try_new(5).unwrap()))
-        .set_key_value_metadata(Some(preserved));
+        .set_key_value_metadata(Some(preserved))
+        .set_statistics_enabled(parquet::file::properties::EnabledStatistics::Page)
+        .set_offset_index_disabled(false);
     if fancy {
         props = apply_layout(apply_encodings(props, &source), &source, mode);
     }
@@ -1025,6 +1080,12 @@ where
             if out.num_rows() == 0 {
                 continue;
             }
+            let out = if repair.migrate_grid {
+                let cols = out.columns().iter().map(migrate_grid_column).collect::<Result<Vec<_>>>()?;
+                RecordBatch::try_new(out.schema(), cols)?
+            } else {
+                out
+            };
             accumulate_counts(&out, mode, intensity, &mut rows, &mut points, &mut keys);
             write_row_groups(&mut writer, &mut row_groups, out, None)?;
         }
@@ -1103,7 +1164,7 @@ fn accumulate_counts(
                 }
             }
         }
-        CountMode::Vendor | CountMode::ChromatogramMeta(_) => {}
+        CountMode::Preserve | CountMode::Vendor | CountMode::ChromatogramMeta(_) => {}
     }
 }
 
@@ -1159,7 +1220,7 @@ fn count_kvs(mode: &CountMode, rows: u64, points: u64, keys: &BTreeSet<u64>) -> 
             ("wavelength_spectrum_count".into(), bound),
             ("wavelength_spectrum_data_point_count".into(), points.to_string()),
         ],
-        CountMode::Vendor => vec![],
+        CountMode::Preserve | CountMode::Vendor => vec![],
         CountMode::ChromatogramMeta(total) => vec![
             ("chromatogram_count".into(), rows.to_string()),
             ("chromatogram_data_point_count".into(), total.to_string()),
@@ -1321,6 +1382,330 @@ fn map_indices(col: &ArrayRef, new: impl Fn(u64) -> Option<u64>) -> Result<Array
     Ok(arrow::compute::cast_with_options(&mapped, col.data_type(), &opts)?)
 }
 
+fn legacy_grid_alias(value: &str) -> Option<&'static str> {
+    match value {
+        "MS:9999001" => Some("MS:1004030"),
+        "MS:9999002" => Some("MS:1004031"),
+        _ => None,
+    }
+}
+
+fn validate_grid_json(value: &serde_json::Value) -> Result<()> {
+    match value {
+        serde_json::Value::Array(items) => items.iter().try_for_each(validate_grid_json),
+        serde_json::Value::Object(object) => {
+            let model = ["accession", "model", "grid_type", "transform"].into_iter()
+                .filter_map(|key| object.get(key)?.as_str())
+                .find_map(|value| legacy_grid_alias(value).map(|_| value));
+            if let Some(model) = model {
+                let width = if model == "MS:9999001" { 4 } else { 7 };
+                for key in ["parameters", "transform_params", "value"] {
+                    if let Some(values) = object.get(key).and_then(|v| v.as_array()) {
+                        if values.len() != width || !values.iter().all(|v| v.as_f64().is_some_and(f64::is_finite)) {
+                            bail!("legacy Bruker grid {model} has invalid coefficients; reconvert from the source .d");
+                        }
+                    }
+                }
+            }
+            object.values().try_for_each(validate_grid_json)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn migrate_grid_json(value: &mut serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(s) => {
+            if let Some(new) = legacy_grid_alias(s) {
+                *s = new.into();
+                true
+            } else {
+                false
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().map(migrate_grid_json).fold(false, |a, b| a | b),
+        serde_json::Value::Object(object) => object.values_mut().map(migrate_grid_json).fold(false, |a, b| a | b),
+        _ => false,
+    }
+}
+
+fn declare_grid_upgrade(index: &mut serde_json::Value) -> Result<()> {
+    let metadata = index["metadata"].as_object_mut().ok_or_else(|| anyhow!("expected metadata object"))?;
+    upgrade_grid_cv_list(metadata.entry("cv_list").or_insert_with(|| serde_json::json!([])))?;
+    let transforms = metadata.entry("transformations").or_insert_with(|| serde_json::json!([])).as_array_mut()
+        .ok_or_else(|| anyhow!("expected transformations array"))?;
+    let label = serde_json::json!("archive-rewrite:bruker-grid-cv-accessions");
+    if !transforms.contains(&label) {
+        transforms.push(label);
+    }
+    Ok(())
+}
+
+fn upgrade_grid_cv_list(list: &mut serde_json::Value) -> Result<()> {
+    let list = list.as_array_mut().ok_or_else(|| anyhow!("expected cv_list array"))?;
+    let cv = serde_json::to_value(mzpeak_prototyping::param::ms_cv_entry())?;
+    let version = |entry: &serde_json::Value| -> Vec<u32> {
+        entry["version"].as_str().unwrap_or_default().split('.').filter_map(|v| v.parse().ok()).collect()
+    };
+    if let Some(existing) = list.iter_mut().find(|cv| cv["id"] == "MS") {
+        if version(existing) < version(&cv) {
+            *existing = cv;
+        }
+    } else {
+        list.push(cv);
+    }
+    Ok(())
+}
+
+/// Rewrite legacy CURIE strings without touching numeric signal, coefficients, or grid indices.
+fn migrate_grid_column(column: &ArrayRef) -> Result<ArrayRef> {
+    use arrow::array::{AsArray, ListArray, StringArray, LargeStringArray};
+    let grid_struct = |fields: &arrow::datatypes::Fields| {
+        fields.iter().any(|field| field.name() == "grid_type")
+    };
+    match column.data_type() {
+        DataType::Utf8 => Ok(Arc::new(column.as_string::<i32>().iter()
+            .map(|value| value.map(|v| legacy_grid_alias(v).unwrap_or(v))).collect::<StringArray>())),
+        DataType::LargeUtf8 => Ok(Arc::new(column.as_string::<i64>().iter()
+            .map(|value| value.map(|v| legacy_grid_alias(v).unwrap_or(v))).collect::<LargeStringArray>())),
+        DataType::Struct(fields) => {
+            let array = column.as_struct();
+            let columns = fields.iter().zip(array.columns()).map(|(field, child)| {
+                if grid_struct(fields) && field.name() != "grid_type" {
+                    Ok(child.clone())
+                } else {
+                    migrate_grid_column(child)
+                }
+            }).collect::<Result<Vec<_>>>()?;
+            Ok(Arc::new(StructArray::try_new(fields.clone(), columns, array.nulls().cloned())?))
+        }
+        DataType::List(field) if matches!(field.data_type(), DataType::Struct(_)) => {
+            let array = column.as_list::<i32>();
+            Ok(Arc::new(ListArray::try_new(field.clone(), array.offsets().clone(),
+                migrate_grid_column(array.values())?, array.nulls().cloned())?))
+        }
+        DataType::LargeList(field) if matches!(field.data_type(), DataType::Struct(_)) => {
+            let array = column.as_list::<i64>();
+            Ok(Arc::new(LargeListArray::try_new(field.clone(), array.offsets().clone(),
+                migrate_grid_column(array.values())?, array.nulls().cloned())?))
+        }
+        _ => Ok(column.clone()),
+    }
+}
+
+fn signal_index_key(entity: &EntityType) -> Option<(&'static str, &'static str)> {
+    use mzpeak_prototyping::constants::*;
+    match entity {
+        EntityType::Spectrum => Some(("spectrum", SPECTRUM_ARRAY_INDEX)),
+        EntityType::Chromatogram => Some(("chromatogram", CHROMATOGRAM_ARRAY_INDEX)),
+        EntityType::WavelengthSpectrum => Some(("wavelength_spectrum", WAVELENGTH_SPECTRUM_ARRAY_INDEX)),
+        EntityType::Other(_) => None,
+    }
+}
+
+#[derive(Default)]
+struct FooterRepair {
+    missing_indexes: bool,
+    array_index: Option<KeyValue>,
+    migrate_grid: bool,
+}
+
+impl FooterRepair {
+    fn inspect_reader<T: ChunkReader + 'static>(builder: ParquetRecordBatchReaderBuilder<T>, entry: &FileEntry) -> Result<Self> {
+        let mut repair = Self::inspect(builder.schema(), builder.metadata(), entry)?;
+        if matches!(entry.data_kind, DataKind::Peaks | DataKind::DataArray) {
+            if let Some((_, key)) = signal_index_key(&entry.entity_type) {
+                if let Some(index) = axis_index(builder.metadata(), key)? {
+                    if index["prefix"] == "chunk" {
+                        repair.migrate_grid |= check_chunk_coordinates(builder, &index)?;
+                    }
+                }
+            }
+        }
+        Ok(repair)
+    }
+
+    fn inspect(schema: &SchemaRef, footer: &ParquetMetaData, entry: &FileEntry) -> Result<Self> {
+        let missing_indexes = footer.row_groups().iter().filter(|group| group.num_rows() > 0)
+            .flat_map(|group| group.columns()).any(|column| {
+                column.statistics().is_none() || column.column_index_offset().is_none()
+                    || column.offset_index_offset().is_none()
+            });
+        let mut migrate_grid = false;
+        for kv in footer.file_metadata().key_value_metadata().into_iter().flatten() {
+            let Some(value) = kv.value.as_deref().filter(|v| v.contains("MS:999900")) else { continue };
+            if legacy_grid_alias(value).is_some() {
+                migrate_grid = true;
+            } else if let Ok(mut json) = serde_json::from_str(value) {
+                validate_grid_json(&json)?;
+                migrate_grid |= migrate_grid_json(&mut json);
+            }
+        }
+        if !matches!(entry.data_kind, DataKind::Peaks | DataKind::DataArray) {
+            return Ok(Self { missing_indexes, migrate_grid, ..Self::default() });
+        }
+        let Some((entity, key)) = signal_index_key(&entry.entity_type) else {
+            return Ok(Self { missing_indexes, migrate_grid, ..Self::default() });
+        };
+        let mut index = axis_index(footer, key)?
+            .ok_or_else(|| anyhow!("missing {key}; reconvert the source to create the signal array index"))?;
+        validate_grid_json(&index)?;
+        let array_changed = migrate_grid_json(&mut index);
+        migrate_grid |= array_changed;
+        let prefix = index["prefix"].as_str().filter(|p| matches!(*p, "point" | "chunk"))
+            .ok_or_else(|| anyhow!("invalid signal layout prefix; reconvert the source"))?.to_owned();
+        let index_name = format!("{entity}_index");
+        let index_path = format!("{prefix}.{index_name}");
+        let (_, root) = schema.column_with_name(&prefix).ok_or_else(|| anyhow!("missing signal root {prefix}"))?;
+        let DataType::Struct(fields) = root.data_type() else { bail!("signal root {prefix} is not a struct") };
+        if !fields.first().is_some_and(|field| field.name() == &index_name && field.data_type() == &DataType::UInt64) {
+            bail!("{index_path} must be the first child and have type UInt64; reconvert the source");
+        }
+        let entries = index["entries"].as_array_mut().ok_or_else(|| anyhow!("{key} has no entries list"))?;
+        let found = entries.iter().filter(|entry| entry["path"] == index_path).count();
+        if found > 1 {
+            bail!("{key} contains duplicate entries for {index_path}");
+        }
+        let shift_ranks = entries.iter().any(|entry| entry["path"] != index_path && entry["sorting_rank"] == 0);
+        let mut updated = shift_ranks || found == 0 || array_changed;
+        for value in entries.iter_mut() {
+            if value["path"] == index_path {
+                for (field, wanted) in [
+                    ("buffer_format", serde_json::json!("index")),
+                    ("array_type", serde_json::json!("MS:1003870")),
+                    ("data_type", serde_json::json!("MS:1000522")),
+                    ("sorting_rank", serde_json::json!(0)),
+                ] {
+                    if value[field] != wanted {
+                        value[field] = wanted;
+                        updated = true;
+                    }
+                }
+            } else if shift_ranks {
+                if let Some(rank) = value["sorting_rank"].as_u64() {
+                    value["sorting_rank"] = serde_json::json!(rank.checked_add(1)
+                        .ok_or_else(|| anyhow!("sorting rank overflows in {key}"))?);
+                }
+            }
+        }
+        if found == 0 {
+            entries.insert(0, serde_json::json!({
+                "path": index_path, "array_type": "MS:1003870", "array_name": "index array",
+                "context": entity, "data_type": "MS:1000522", "buffer_format": "index",
+                "buffer_priority": "primary", "sorting_rank": 0,
+            }));
+        }
+        let array_index = if updated { Some(KeyValue::new(key.to_string(), serde_json::to_string(&index)?)) } else { None };
+        Ok(Self { missing_indexes, array_index, migrate_grid })
+    }
+
+    fn needed(&self) -> bool {
+        self.missing_indexes || self.array_index.is_some() || self.migrate_grid
+    }
+
+    fn copy_or_repair(&self, bytes: &[u8]) -> Result<Vec<u8>> {
+        if self.needed() {
+            reencode(bytes, |batch| Ok(Some(batch.clone())), CountMode::Preserve, self, || {})
+        } else {
+            Ok(bytes.to_vec())
+        }
+    }
+}
+
+/// Read only the scalar chunk bounds and codec, plus the grid discriminator of any grid struct.
+fn check_chunk_coordinates<T: ChunkReader + 'static>(
+    builder: ParquetRecordBatchReaderBuilder<T>,
+    index: &serde_json::Value,
+) -> Result<bool> {
+    let child = |role: &str| -> Result<&str> {
+        let mut names = index["entries"].as_array().into_iter().flatten()
+            .filter(|entry| entry["buffer_format"] == role)
+            .filter_map(|entry| entry["path"].as_str()?.strip_prefix("chunk."));
+        let name = names.next().ok_or_else(|| anyhow!("missing {role} column in the signal array index; reconvert the source"))?;
+        if names.next().is_some() {
+            bail!("multiple {role} columns in a single chunked facet; reconvert the source");
+        }
+        Ok(name)
+    };
+    let (start, end, codec) = (child("chunk_start")?, child("chunk_end")?, child("chunk_encoding")?);
+    let values = child("chunk_values")?;
+    let (_, root) = builder.schema().column_with_name("chunk").ok_or_else(|| anyhow!("missing chunk root"))?;
+    let DataType::Struct(fields) = root.data_type() else { bail!("chunk root is not a struct") };
+    if !fields.iter().any(|field| field.name() == values) {
+        bail!("missing chunk value column {values}; reconvert the source");
+    }
+    let entity_index = fields.first().ok_or_else(|| anyhow!("no entity index in chunk schema"))?.name().clone();
+    let grids: Vec<String> = fields.iter().filter(|field| matches!(field.data_type(), DataType::Struct(nested)
+        if nested.iter().any(|child| child.name() == "grid_type"))).map(|f| f.name().clone()).collect();
+    let mut paths = vec![format!("chunk.{entity_index}"), format!("chunk.{start}"), format!("chunk.{end}"), format!("chunk.{codec}")];
+    paths.extend(grids.iter().flat_map(|grid| [format!("chunk.{grid}.grid_type"), format!("chunk.{grid}.parameters")]));
+    let projection = ProjectionMask::columns(builder.parquet_schema(), paths.iter().map(String::as_str));
+
+    let mut previous: Option<(u64, f64)> = None;
+    let mut migrate_grid = false;
+    for batch in builder.with_projection(projection).build()? {
+        let batch = batch?;
+        let chunk = struct_col(&batch, "chunk").ok_or_else(|| anyhow!("missing chunk columns"))?;
+        let keys = u64_child(chunk, &entity_index).ok_or_else(|| anyhow!("missing chunk entity index"))?;
+        let (first, last, encoding) = (float_child(chunk, start), float_child(chunk, end), chunk.column_by_name(codec));
+        let (Some(first), Some(last), Some(encoding)) = (first, last, encoding) else {
+            bail!("missing or unsupported chunk bounds/encoding columns; reconvert the source");
+        };
+        if encoding.null_count() > 0 {
+            bail!("null chunk codec; reconvert the source to regenerate the chunk rows");
+        }
+        for (index, (lo, hi)) in keys.iter().zip(first.iter().zip(last.iter())) {
+            let (Some(index), Some(lo), Some(hi)) = (index, lo, hi) else {
+                bail!("null chunk index or bounds; reconvert the source to regenerate the chunk rows");
+            };
+            if !lo.is_finite() || !hi.is_finite() || lo > hi || previous.is_some_and(|(old, max)| {
+                old > index || (old == index && max > lo)
+            }) {
+                bail!("invalid or overlapping chunk bounds; reconvert the source to regenerate the chunk rows");
+            }
+            previous = Some((index, hi));
+        }
+        for name in &grids {
+            let Some(grid) = chunk.column_by_name(name).and_then(|array| array.as_any().downcast_ref::<StructArray>()) else { continue };
+            let Some(kind) = grid.column_by_name("grid_type") else { continue };
+            let physical = kind.data_type();
+            if !matches!(physical, DataType::Utf8 | DataType::LargeUtf8) {
+                bail!("unsupported grid_type representation {physical}; reconvert the source before rewriting");
+            }
+            let curies = AnyCURIEArray::try_from(kind).map_err(|e| anyhow!("unsupported grid_type representation: {e:?}"))?;
+            for row in (0..kind.len()).filter(|&row| grid.is_valid(row)) {
+                let Some(curie) = curies.value(row) else { continue };
+                let n = if curie == mzpeak_prototyping::grid::TimsTofMzGrid2::LEGACY_ACCESSION { 7 }
+                    else if curie == mzpeak_prototyping::grid::TimsTofTimsLinearGrid2::LEGACY_ACCESSION { 4 }
+                    else { continue };
+                if n == 7 {
+                    let codec = match encoding.data_type() {
+                        DataType::Utf8 | DataType::LargeUtf8 => AnyCURIEArray::try_from(encoding).ok(),
+                        _ => None,
+                    };
+                    if codec.and_then(|values| values.value(row)) != Some(mzdata::curie!(MS:1003826)) {
+                        bail!("legacy Bruker m/z grid {curie} has an incompatible chunk codec; reconvert from the source .d");
+                    }
+                }
+                let parameters = grid.column_by_name("parameters").and_then(|values| {
+                    use arrow::array::AsArray;
+                    values.as_list_opt::<i64>().and_then(|list| list.is_valid(row).then(|| list.value(row)))
+                        .or_else(|| values.as_list_opt::<i32>().and_then(|list| list.is_valid(row).then(|| list.value(row))))
+                }).and_then(|values| lossless(Some(&values), DataType::is_floating, &DataType::Float64));
+                let usable = parameters.and_then(|values| {
+                    let values = values.as_any().downcast_ref::<Float64Array>()?;
+                    Some(values.len() == n && values.iter().all(|v| v.is_some_and(f64::is_finite)))
+                });
+                if usable != Some(true) {
+                    bail!("legacy Bruker grid {curie} has invalid coefficients; reconvert from the source .d");
+                }
+                migrate_grid = true;
+            }
+        }
+    }
+    Ok(migrate_grid)
+}
+
 /// Find an array by CV accession and buffer role in the Parquet footer, independent of its name.
 fn axis_index(footer: &ParquetMetaData, key: &str) -> Result<Option<serde_json::Value>> {
     footer.file_metadata().key_value_metadata().into_iter().flatten()
@@ -1480,6 +1865,29 @@ fn cut_auxiliary_arrays(
     index: &UInt64Array,
     kept: &HashMap<u64, Vec<bool>>,
 ) -> Result<ArrayRef> {
+    // Normalize both list levels internally, then restore their original Arrow offset widths.
+    fn large_list_type(data_type: &DataType) -> DataType {
+        let field = |f: &Arc<Field>| Arc::new(f.as_ref().clone().with_data_type(large_list_type(f.data_type())));
+        match data_type {
+            DataType::List(item) | DataType::LargeList(item) => DataType::LargeList(field(item)),
+            DataType::Struct(fields) => DataType::Struct(fields.iter().map(field).collect()),
+            other => other.clone(),
+        }
+    }
+    let storage = large_list_type(col.data_type());
+    if &storage == col.data_type() {
+        return cut_large_auxiliary_arrays(col, index, kept);
+    }
+    let large = arrow::compute::cast(col, &storage)?;
+    let cut = cut_large_auxiliary_arrays(&large, index, kept)?;
+    Ok(arrow::compute::cast(&cut, col.data_type())?)
+}
+
+fn cut_large_auxiliary_arrays(
+    col: &ArrayRef,
+    index: &UInt64Array,
+    kept: &HashMap<u64, Vec<bool>>,
+) -> Result<ArrayRef> {
     let lists = col
         .as_any()
         .downcast_ref::<LargeListArray>()
@@ -1519,6 +1927,11 @@ fn cut_auxiliary_arrays(
                 continue;
             }
             let values = &bytes.values()[window[e] as usize..window[e + 1] as usize];
+            if points.iter().all(|keep| *keep) {
+                cut.values().append_slice(values);
+                cut.append(true);
+                continue;
+            }
             let width = match data_type.value(e) {
                 Some(t) if t == mzdata::curie!(MS:1000521) || t == mzdata::curie!(MS:1000519) => 4, // 32-bit float, integer
                 Some(t) if t == mzdata::curie!(MS:1000523) || t == mzdata::curie!(MS:1000522) => 8, // 64-bit float, integer
@@ -1736,12 +2149,6 @@ fn carry_index_metadata(
     if let Some(software) = step.software {
         if let Some(entries) = meta.entry("software_list").or_insert_with(|| serde_json::json!([])).as_array_mut() {
             entries.push(software);
-        }
-    }
-    let cv_list = meta.entry("cv_list").or_insert_with(|| serde_json::json!([]));
-    if let Some(cvs) = cv_list.as_array_mut() {
-        if !cvs.iter().any(|cv| cv["id"] == "MS") {
-            cvs.push(serde_json::to_value(mzpeak_prototyping::param::ms_cv_entry())?);
         }
     }
     mzpeak_prototyping::param::normalize_wire_metadata(&mut meta);
@@ -1978,6 +2385,30 @@ impl RewriteInput {
         Ok(bytes)
     }
 
+    fn inspect_parquet(&mut self, archive_path: &Path, entry: &FileEntry) -> Result<FooterRepair> {
+        use mzpeak_prototyping::archive::ArchiveFacetReader;
+
+        let name = &entry.name;
+        let member = match self {
+            Self::Zip(zip) => {
+                let zip_member = zip.by_name(name)?;
+                if zip_member.compression() != zip::CompressionMethod::Stored {
+                    drop(zip_member);
+                    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(self.read(name)?))?;
+                    return FooterRepair::inspect_reader(builder, entry);
+                }
+                ArchiveFacetReader::new(File::open(archive_path)?, zip_member.data_start(), zip_member.size(), 0)
+            }
+            Self::Directory(path) => {
+                let file = File::open(mzpeak_prototyping::archive::directory_member_path(path, name)?)?;
+                let size = file.metadata()?.len();
+                ArchiveFacetReader::new(file, 0, size, 0)
+            }
+        };
+        let builder = ParquetRecordBatchReaderBuilder::try_new(member)?;
+        FooterRepair::inspect_reader(builder, entry)
+    }
+
     fn names(&self, files: &HashMap<String, FileEntry>) -> Vec<String> {
         match self {
             Self::Zip(zip) => zip.file_names().filter(|name| !name.ends_with('/')).map(str::to_owned).collect(),
@@ -2090,8 +2521,19 @@ fn float_child(s: &StructArray, name: &str) -> Option<Float64Array> {
     values.as_any().downcast_ref::<Float64Array>().cloned()
 }
 
-fn lstr_child<'a>(s: &'a StructArray, name: &str) -> Option<&'a arrow::array::LargeStringArray> {
-    s.column_by_name(name)?.as_any().downcast_ref::<arrow::array::LargeStringArray>()
+/// A string child of `s` as a `LargeStringArray`, whatever offset width it is stored in (Draft 6:
+/// `string` and `large_string` are equivalent; a third-party `string` id column was ignored, so a
+/// spectrum filter dropped no dangling precursor link and reported none). `None` when the child is
+/// absent; an error when it is present but not a string.
+fn lstr_child(s: &StructArray, name: &str) -> Result<Option<arrow::array::LargeStringArray>> {
+    let Some(col) = s.column_by_name(name) else { return Ok(None) };
+    match col.data_type() {
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+            use arrow::array::AsArray;
+            Ok(Some(arrow::compute::cast(col, &DataType::LargeUtf8)?.as_string::<i64>().clone()))
+        }
+        other => bail!("{name} is {other}, not a string column"),
+    }
 }
 
 /// `col` cast to `to` when its type passes `kind` and every value converts exactly; `None` when the
@@ -2232,7 +2674,7 @@ mod tests {
             dropped_ids: ["s2", "s6"].map(String::from).into(),
         };
         let fe = FileEntry::new("spectra_metadata_precursors.parquet".to_string(), EntityType::Spectrum, DataKind::Precursors);
-        let out = process_parquet(&fe.name, &bytes, classify_facet(&bytes, &fe).unwrap(), Some(&spectra), &FilterOpts::default(), None, None).unwrap();
+        let out = process_parquet(&fe.name, &bytes, classify_facet(&bytes, &fe).unwrap(), Some(&spectra), &FilterOpts::default(), None, None, &FooterRepair::default()).unwrap();
         let t = ParquetRecordBatchReaderBuilder::try_new(bytes_of(&out)).unwrap().build().unwrap().next().unwrap().unwrap();
         let u64s = |name: &str| to_u64(t.column_by_name(name).unwrap()).unwrap().iter().collect::<Vec<_>>();
         let strs = |name: &str| {
@@ -2244,6 +2686,33 @@ mod tests {
         assert_eq!(u64s("precursor_index"), [None, Some(0), None, None]);
         assert_eq!(strs("precursor_id"), [None, Some("s3".into()), Some("USI:elsewhere".into()), None]);
         assert_eq!(strs("spectrum_reference"), [None, None, Some("other run".into()), None]);
+    }
+
+    /// Draft 6: a spectrum `id` stored as `string` is the `large_string` id. Read as `large_string`
+    /// only, a third-party archive's ids were never known, so no dropped spectrum was: a
+    /// `spectrum_reference` naming one survived `--ms-level`. A non-string id is refused.
+    #[test]
+    fn survivors_read_spectrum_ids_of_either_offset_width() {
+        let meta = |ids: ArrayRef| {
+            let levels = Arc::new(UInt8Array::from(vec![1u8, 2, 1])) as ArrayRef;
+            parquet(vec![("index", Arc::new(UInt64Array::from(vec![0u64, 1, 2])) as ArrayRef), ("id", ids), ("ms_level", levels)], &[])
+        };
+        let opts = FilterOpts { ms_levels: vec![2], ..Default::default() };
+        let survivors = |bytes: &[u8]| compute_survivors(ParquetRecordBatchReaderBuilder::try_new(bytes_of(bytes)).unwrap(), &opts);
+        let small = survivors(&meta(Arc::new(arrow::array::StringArray::from(vec!["s0", "s1", "s2"])))).unwrap();
+        let large = survivors(&meta(Arc::new(arrow::array::LargeStringArray::from(vec!["s0", "s1", "s2"])))).unwrap();
+        assert_eq!(small.dropped_ids, ["s0", "s2"].map(String::from).into());
+        assert_eq!(small.dropped_ids, large.dropped_ids);
+        assert!(survivors(&meta(Arc::new(UInt64Array::from(vec![0u64, 1, 2])))).is_err(), "an integer id is not a string");
+
+        // Through the rewrite: the reference to a dropped spectrum is nulled, in its own `string` type.
+        let refs = Arc::new(arrow::array::StringArray::from(vec![Some("s0"), Some("s1")])) as ArrayRef;
+        let bytes = parquet(vec![("source_index", Arc::new(UInt64Array::from(vec![1u64, 1])) as ArrayRef), ("spectrum_reference", refs)], &[]);
+        let fe = FileEntry::new("spectra_metadata_scans.parquet".to_string(), EntityType::Spectrum, DataKind::Scans);
+        let out = process_parquet(&fe.name, &bytes, classify_facet(&bytes, &fe).unwrap(), Some(&small), &FilterOpts::default(), None, None, &FooterRepair::default()).unwrap();
+        let t = ParquetRecordBatchReaderBuilder::try_new(bytes_of(&out)).unwrap().build().unwrap().next().unwrap().unwrap();
+        let refs = t.column_by_name("spectrum_reference").unwrap().as_any().downcast_ref::<arrow::array::StringArray>().expect("kept as string").clone();
+        assert_eq!(refs.iter().collect::<Vec<_>>(), [None, Some("s1")]);
     }
 
     /// Mass spectrum filtering leaves chromatogram parent references intact.
@@ -2259,7 +2728,7 @@ mod tests {
         );
         let spectra = Survivors { kept: Renumber::new([3u64, 5]), total: 7, dangling: 0, dropped_ids: ["s2", "s6"].map(String::from).into() };
         let fe = FileEntry::new("chromatograms_metadata_precursors.parquet".to_string(), EntityType::Chromatogram, DataKind::Precursors);
-        let out = process_parquet(&fe.name, &bytes, classify_facet(&bytes, &fe).unwrap(), Some(&spectra), &FilterOpts::default(), None, None).unwrap();
+        let out = process_parquet(&fe.name, &bytes, classify_facet(&bytes, &fe).unwrap(), Some(&spectra), &FilterOpts::default(), None, None, &FooterRepair::default()).unwrap();
         let t = ParquetRecordBatchReaderBuilder::try_new(bytes_of(&out)).unwrap().build().unwrap().next().unwrap().unwrap();
         let u64s = |name: &str| to_u64(t.column_by_name(name).unwrap()).unwrap().iter().collect::<Vec<_>>();
         let ids = t.column_by_name("precursor_id").unwrap().as_any().downcast_ref::<arrow::array::LargeStringArray>().unwrap().clone();
@@ -2283,6 +2752,105 @@ mod tests {
     }
 
     #[test]
+    fn legacy_signal_footer_and_page_indexes_upgrade_without_changing_rows() {
+        let points = StructArray::from(vec![
+            (Arc::new(Field::new("spectrum_index", DataType::UInt64, false)), Arc::new(UInt64Array::from(vec![0, 0])) as ArrayRef),
+            (Arc::new(Field::new("mz", DataType::Float64, false)), Arc::new(Float64Array::from(vec![100.25, 125.5])) as ArrayRef),
+        ]);
+        let batch = RecordBatch::try_from_iter(vec![("point", Arc::new(points) as ArrayRef)]).unwrap();
+        let index = serde_json::json!({"prefix": "point", "entries": [{
+            "path": "point.mz", "array_type": "MS:1000514", "array_name": "m/z array",
+            "context": "spectrum", "data_type": "MS:1000523", "buffer_format": "point",
+            "sorting_rank": 0, "unit": "MS:1000040",
+        }]}).to_string();
+        let props = WriterProperties::builder().set_statistics_enabled(parquet::file::properties::EnabledStatistics::Chunk)
+            .set_key_value_metadata(Some(vec![KeyValue::new("spectrum_array_index".to_string(), index)])).build();
+        let mut bytes = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let original = ParquetRecordBatchReaderBuilder::try_new(bytes_of(&bytes)).unwrap();
+        let entry = FileEntry::new("legacy".into(), EntityType::Spectrum, DataKind::DataArray);
+        let repair = FooterRepair::inspect(original.schema(), original.metadata(), &entry).unwrap();
+        assert!(repair.missing_indexes && repair.array_index.is_some());
+        let upgraded = repair.copy_or_repair(&bytes).unwrap();
+        let upgraded = ParquetRecordBatchReaderBuilder::try_new(bytes_of(&upgraded)).unwrap();
+        assert!(!FooterRepair::inspect(upgraded.schema(), upgraded.metadata(), &entry).unwrap().needed());
+        let index = axis_index(upgraded.metadata(), "spectrum_array_index").unwrap().unwrap();
+        assert_eq!(index["entries"][0]["path"], "point.spectrum_index");
+        assert_eq!(index["entries"][0]["array_type"], "MS:1003870");
+        assert_eq!(index["entries"][1]["sorting_rank"], 1);
+        let output = upgraded.build().unwrap().next().unwrap().unwrap();
+        assert_eq!(batch.columns(), output.columns());
+    }
+
+    #[test]
+    fn legacy_bruker_grid_upgrade_keeps_coefficients_and_refuses_ambiguous_rows() {
+        use arrow::datatypes::{Float64Type, UInt32Type};
+        let facet = |coefficients: Vec<f64>, hi: Option<f64>, encoding: Option<&str>| {
+            let params = LargeListArray::from_iter_primitive::<Float64Type, _, _>([
+                Some(coefficients.into_iter().map(Some).collect::<Vec<_>>())
+            ]);
+            let indices = LargeListArray::from_iter_primitive::<UInt32Type, _, _>([
+                Some(vec![Some(12), Some(2)])
+            ]);
+            let as_field = |name: &str, array: ArrayRef| (Arc::new(Field::new(name, array.data_type().clone(), true)), array);
+            let grid = StructArray::from(vec![
+                as_field("grid_type", Arc::new(arrow::array::LargeStringArray::from(vec!["MS:9999002"]))),
+                as_field("parameters", Arc::new(params)),
+                as_field("indices", Arc::new(indices)),
+            ]);
+            let values = LargeListArray::from_iter_primitive::<Float64Type, _, _>([None::<Vec<Option<f64>>>]);
+            let data = StructArray::from(vec![
+                as_field("spectrum_index", Arc::new(UInt64Array::from(vec![0]))),
+                as_field("lower", Arc::new(Float64Array::from(vec![100.0]))),
+                as_field("upper", Arc::new(Float64Array::from(vec![hi]))),
+                as_field("method", Arc::new(arrow::array::LargeStringArray::from(vec![encoding]))),
+                as_field("coordinates", Arc::new(values)),
+                as_field("grid", Arc::new(grid)),
+            ]);
+            let entries: Vec<_> = [
+                ("chunk.lower", "chunk_start"), ("chunk.upper", "chunk_end"), ("chunk.method", "chunk_encoding"),
+                ("chunk.coordinates", "chunk_values"), ("chunk.grid", "chunk_transform")
+            ].into_iter().map(|(path, role)| serde_json::json!({
+                "path": path, "buffer_format": role, "array_type": "MS:1000514", "context": "spectrum",
+                "data_type": "MS:1000523", "array_name": "m/z array",
+            })).collect();
+            let index = serde_json::json!({"prefix": "chunk", "entries": entries}).to_string();
+            parquet(vec![("chunk", Arc::new(data))], &[("spectrum_array_index", &index)])
+        };
+        let entry = FileEntry::new("profile".into(), EntityType::Spectrum, DataKind::DataArray);
+        let coefficients = vec![4.0, 3.0, 0.0, 0.0, 0.0, 0.25, 1.0];
+        let codec = Some("MS:1003826");
+        for (params, hi, encoded) in [
+            (vec![5.0; 6], Some(130.0), codec),
+            (coefficients.clone(), None, codec),
+            (coefficients.clone(), Some(130.0), None),
+            (coefficients.clone(), Some(130.0), Some("MS:1000576")),
+        ] {
+            let bytes = facet(params, hi, encoded);
+            let builder = ParquetRecordBatchReaderBuilder::try_new(bytes_of(&bytes)).unwrap();
+            assert!(FooterRepair::inspect_reader(builder, &entry).is_err());
+        }
+        let original = facet(coefficients, Some(130.0), codec);
+        let builder = ParquetRecordBatchReaderBuilder::try_new(bytes_of(&original)).unwrap();
+        let before = builder.build().unwrap().next().unwrap().unwrap();
+        let repair = FooterRepair::inspect_reader(
+            ParquetRecordBatchReaderBuilder::try_new(bytes_of(&original)).unwrap(), &entry).unwrap();
+        assert!(repair.migrate_grid);
+        let upgraded = repair.copy_or_repair(&original).unwrap();
+        let builder = ParquetRecordBatchReaderBuilder::try_new(bytes_of(&upgraded)).unwrap();
+        let after = builder.build().unwrap().next().unwrap().unwrap();
+        let grid = |b: &RecordBatch| struct_col(b, "chunk").unwrap().column_by_name("grid").unwrap()
+            .as_any().downcast_ref::<StructArray>().unwrap().clone();
+        let (before, after) = (grid(&before), grid(&after));
+        let kind = AnyCURIEArray::try_from(after.column_by_name("grid_type").unwrap()).unwrap();
+        assert_eq!(kind.value(0), Some(mzdata::curie!(MS:1004031)));
+        assert_eq!(after.column_by_name("parameters"), before.column_by_name("parameters"));
+        assert_eq!(after.column_by_name("indices"), before.column_by_name("indices"));
+    }
+
+    #[test]
     fn chromatogram_filter_uses_the_array_index_path_and_unit() {
         let data = StructArray::from(vec![
             (Arc::new(Field::new("chromatogram_index", DataType::UInt64, false)), Arc::new(UInt64Array::from(vec![0, 0])) as ArrayRef),
@@ -2298,7 +2866,7 @@ mod tests {
         let kept = chromatogram_kept_points(&bytes, rt).unwrap().unwrap();
         assert_eq!(kept[&0], [false, true]);
         let trimmed = process_parquet("trace", &bytes, Facet::ChromatogramData("point".into()), None,
-            &FilterOpts { rt: Some(rt), ..Default::default() }, Some(&kept), None).unwrap();
+            &FilterOpts { rt: Some(rt), ..Default::default() }, Some(&kept), None, &FooterRepair::default()).unwrap();
         assert_eq!(parquet_row_count(&trimmed).unwrap(), 1);
     }
 
@@ -2341,7 +2909,7 @@ mod tests {
             let bytes = parquet(vec![("source_index", source_index.clone())], &[(key, "4")]);
             let fe = FileEntry::new(name.to_string(), entity, kind);
             let class = classify_facet(&bytes, &fe).unwrap();
-            let out = process_parquet(name, &bytes, class, Some(&survivors), &FilterOpts::default(), None, None).unwrap();
+            let out = process_parquet(name, &bytes, class, Some(&survivors), &FilterOpts::default(), None, None, &FooterRepair::default()).unwrap();
             assert!(!footer_keys(&out).iter().any(|k| k.ends_with("_count")), "{name}: {:?}", footer_keys(&out));
         }
     }

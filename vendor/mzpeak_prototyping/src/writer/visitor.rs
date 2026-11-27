@@ -3275,6 +3275,87 @@ impl ArrayBuilder for ChromatogramDetailsBuilder {
     }
 }
 
+/// VENDORED PATCH (mzPeakConverter, Draft 6): the `products` facet of a chromatogram — an SRM/MRM
+/// transition's Q3 isolation window. Upstream wrote no products table, so every transition's product
+/// m/z was gone from the archive and from its mzML export. The schema is the spectrum products
+/// schema: `source_index` the chromatogram, `precursor_index` the precursor's (normally null),
+/// `product_index` 0-based over all rows, `isolation_window` the window.
+#[derive(Default, Debug)]
+pub struct ProductBuilder {
+    source_index: UInt64Builder,
+    precursor_index: UInt64Builder,
+    product_index: UInt64Builder,
+    isolation_window: IsolationWindowBuilder,
+}
+
+impl ArrayBuilder for ProductBuilder {
+    fn len(&self) -> usize {
+        self.source_index.len()
+    }
+
+    fn finish(&mut self) -> ArrayRef {
+        let fields = self.fields();
+        let arrays = vec![
+            finish_it!(self.source_index),
+            finish_it!(self.precursor_index),
+            finish_it!(self.product_index),
+            self.isolation_window.finish(),
+        ];
+        Arc::new(StructArray::new(fields.into(), arrays, None))
+    }
+
+    fn finish_cloned(&self) -> ArrayRef {
+        let fields = self.fields();
+        let arrays = vec![
+            finish_cloned!(self.source_index),
+            finish_cloned!(self.precursor_index),
+            finish_cloned!(self.product_index),
+            self.isolation_window.finish_cloned(),
+        ];
+        Arc::new(StructArray::new(fields.into(), arrays, None))
+    }
+
+    anyways!();
+}
+
+impl StructVisitor<(u64, Option<u64>, u64, &mzdata::spectrum::Product)> for ProductBuilder {
+    fn append_value(&mut self, item: &(u64, Option<u64>, u64, &mzdata::spectrum::Product)) -> bool {
+        let (i, j, k, item) = item;
+        self.source_index.append_value(*i);
+        self.precursor_index.append_option(*j);
+        self.product_index.append_value(*k);
+        self.isolation_window.append_value(&item.isolation_window);
+        true
+    }
+}
+
+impl VisitorBase for ProductBuilder {
+    fn fields(&self) -> Vec<FieldRef> {
+        vec![
+            field!("source_index", DataType::UInt64),
+            field!("precursor_index", DataType::UInt64),
+            field!("product_index", DataType::UInt64),
+            field!("isolation_window", self.isolation_window.as_struct_type()),
+        ]
+    }
+
+    fn append_null(&mut self) {
+        self.source_index.append_null();
+        self.precursor_index.append_null();
+        self.product_index.append_null();
+        self.isolation_window.append_null();
+    }
+
+    fn map_metadata_columns(&self) -> Vec<MetadataColumn> {
+        let mut cols = Vec::new();
+        for mut col in self.isolation_window.map_metadata_columns() {
+            col.path.insert(0, "isolation_window".into());
+            cols.push(col);
+        }
+        cols
+    }
+}
+
 #[derive(Default, Debug)]
 pub struct ChromatogramBuilder {
     chromatogram_index_counter: u64,
@@ -3282,6 +3363,8 @@ pub struct ChromatogramBuilder {
     chromatogram: ChromatogramDetailsBuilder,
     precursor: PrecursorBuilder,
     selected_ion: SelectedIonBuilder,
+    product: ProductBuilder,
+    product_index_counter: u64,
     id_to_index: HashMap<String, u64>,
 }
 
@@ -3330,6 +3413,18 @@ impl ChromatogramBuilder {
         self.selected_ion.finish()
     }
 
+    pub fn product_metadata_columns(&self) -> Vec<MetadataColumn> {
+        self.product.map_metadata_columns()
+    }
+
+    pub fn finish_product(&mut self) -> ArrayRef {
+        self.product.finish()
+    }
+
+    pub fn product(&self) -> &ProductBuilder {
+        &self.product
+    }
+
     pub fn precursor(&self) -> &PrecursorBuilder {
         &self.precursor
     }
@@ -3352,6 +3447,22 @@ impl ChromatogramBuilder {
         let out =
             self.chromatogram
                 .append_value(self.chromatogram_index_counter, item, auxiliary_arrays);
+        // A product belongs to the chromatogram's precursor: the same `precursor_index` (a
+        // chromatogram index, normally null).
+        let first_precursor_index = item
+            .precursor_iter()
+            .next()
+            .and_then(|p| p.precursor_id.as_ref())
+            .and_then(|s| self.id_to_index.get(s).copied());
+        for product in item.description().products.iter() {
+            self.product.append_value(&(
+                self.chromatogram_index_counter,
+                first_precursor_index,
+                self.product_index_counter,
+                product,
+            ));
+            self.product_index_counter += 1;
+        }
         for precursor in item.precursor_iter() {
             let precursor_index = precursor
                 .precursor_id

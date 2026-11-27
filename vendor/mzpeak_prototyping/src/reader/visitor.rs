@@ -44,11 +44,15 @@ impl<'a> ParameterVisitor<'a> {
         if let Some(name) = self.root.column_by_name("name") {
             if let Some(arr) = name.as_string_opt::<i64>() {
                 for (i, v) in arr.iter().enumerate() {
-                    self.destination[i].name = v.unwrap().to_string();
+                    if let Some(v) = v {
+                        self.destination[i].name = v.to_string();
+                    }
                 }
             } else if let Some(arr) = name.as_string_opt::<i32>() {
                 for (i, v) in arr.iter().enumerate() {
-                    self.destination[i].name = v.unwrap().to_string();
+                    if let Some(v) = v {
+                        self.destination[i].name = v.to_string();
+                    }
                 }
             } else {
                 panic!("Unsupported data type {:?}", name.data_type());
@@ -75,7 +79,8 @@ impl<'a> ParameterVisitor<'a> {
             }
         }
         if let Some(values) = self.root.column_by_name("value") {
-            let values = values.as_struct();
+            let (fields, columns) = values.as_struct().flatten();
+            let values = StructArray::new(fields, columns, None);
             if let Some(ints) = values.column_by_name("integer") {
                 if ints.null_count() != n {
                     let ints = ints.as_primitive::<Int64Type>();
@@ -129,6 +134,13 @@ impl<'a> ParameterVisitor<'a> {
                 }
             }
         }
+        if self.root.null_count() > 0 {
+            self.destination = self.destination
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, param)| self.root.is_valid(i).then_some(param))
+                .collect();
+        }
         self.destination
     }
 }
@@ -145,7 +157,7 @@ macro_rules! extract_unit {
         let units: UnitCollection<'_> = match &$metacol.unit {
             crate::param::PathOrCURIE::Path(items) => {
                 if let Some(val) = $array.column_by_name(items.last().unwrap()) {
-                    UnitCollection::series(val.as_struct())
+                    UnitCollection::series(val)
                 } else {
                     log::error!("The path {} did not exist", items.join("."));
                     UnitCollection::unknown()
@@ -567,10 +579,11 @@ impl<'a> MzSpectrumVisitor<'a> {
                     "time"
                     | "auxiliary_arrays"
                     | "number_of_auxiliary_arrays"
-                    | "mz_delta_model" => {}
-                    "polarity" => self.visit_polarity(spec_arr, index),
+                    | "mz_delta_model"
+                    | "polynomial_delta_coordinate_interpolation" => {}
+                    "polarity" | "scan_polarity" => self.visit_polarity(spec_arr, index),
                     "spectrum_type" => self.visit_spectrum_type(spec_arr, index),
-                    "mz_signal_continuity" => self.visit_mz_signal_continuity(spec_arr, index),
+                    "mz_signal_continuity" | "spectrum_representation" => self.visit_mz_signal_continuity(spec_arr, index),
                     "ms_level" => self.visit_ms_level(spec_arr, index),
                     "lowest_observed_mz" => self.visit_lowest_mz(spec_arr, index),
                     "highest_observed_mz" => self.visit_highest_mz(spec_arr, index),
@@ -936,8 +949,8 @@ impl<'a> UnitCollection<'a> {
         }
     }
 
-    fn series(unit_series: &'a StructArray) -> Self {
-        Self::Array(UnitArray::from_struct_array(unit_series))
+    fn series(unit_series: &'a ArrayRef) -> Self {
+        Self::Array(UnitArray::from(unit_series))
     }
 
     fn singular(unit: Unit) -> Self {
@@ -1108,6 +1121,12 @@ pub trait VisitorBuilderBase<'a, T> {
             return;
         }
 
+        if let Some(group) = arr.as_struct_opt() {
+            let name = spec_arr.fields()[index].name();
+            self.visit_nested_params(group, self.metadata_map().member(name));
+            return;
+        }
+
         let (name, unit, accession, term_marker) = if let Some(metacol) = metacol {
             let unit = extract_unit!(metacol, spec_arr);
             let accession: Option<CURIE> = metacol.accession;
@@ -1210,7 +1229,7 @@ pub trait VisitorBuilderBase<'a, T> {
                 let arr: &BooleanArray = arr.as_boolean();
                 convert!(arr, value => { value }, |value: bool, builder: MemParamBuilder| { builder.value(value) });
             }
-            DataType::Utf8 => {
+            DataType::Utf8 | DataType::LargeUtf8 => {
                 if let Some(arr) = spec_arr.column(index).as_string_opt::<i64>() {
                     convert!(arr, value => { true }, string_to_curie_or_value);
                 } else if let Some(arr) = spec_arr.column(index).as_string_opt::<i32>() {
@@ -1236,6 +1255,23 @@ pub trait VisitorBuilderBase<'a, T> {
         }
     }
 
+    fn visit_nested_params(&mut self, group: &StructArray, mapping: Option<&MetadataMapping>)
+    where
+        T: ParamDescribed,
+    {
+        let (fields, arrays) = group.flatten();
+        let group = StructArray::new(fields, arrays, None);
+        for (index, name) in group.column_names().into_iter().enumerate() {
+            if name == "parameters" {
+                self.visit_parameters(&group, &[]);
+            } else if let Some(spec) = mapping.and_then(|m| m.traverse::<&str>(&[], name)) {
+                self.visit_as_param(&group, index, Some(spec), None);
+            } else if let Some(child) = group.column(index).as_struct_opt() {
+                self.visit_nested_params(child, mapping.and_then(|m| m.member(name)));
+            }
+        }
+    }
+
     fn visit_processing_id(&mut self, entries: &StructArray, index: usize) where T: ParamDescribed {
         let column = entries.column(index);
         for (row, description) in self.iter_instances() {
@@ -1255,6 +1291,9 @@ pub trait VisitorBuilderBase<'a, T> {
         macro_rules! process {
             ($params_array:expr) => {
                 for (i, descr) in self.iter_instances() {
+                    if $params_array.is_null(i) {
+                        continue;
+                    }
                     let params = $params_array.value(i);
                     let params = ParameterVisitor::new(params.as_struct()).build();
 
@@ -1818,7 +1857,7 @@ impl<'a> MzScanVisitor<'a> {
                     "ion_mobility_value" => ion_mobility_value_index = Some(index),
                     "ion_mobility_type" => ion_mobility_type_index = Some(index),
                     "scan_start_time" => self.visit_scan_start_time(spec_arr, index, None),
-                    "injection_time" => self.visit_injection_time(spec_arr, index),
+                    "injection_time" | "ion_injection_time" => self.visit_injection_time(spec_arr, index),
                     "filter_string" => self.visit_filter_string(spec_arr, index),
                     "preset_scan_configuration" => {
                         self.visit_preset_scan_configuration(spec_arr, index)
@@ -2011,11 +2050,17 @@ impl<'a> MzPrecursorVisitor<'a> {
 
     fn visit_activation(&mut self, spec_arr: &StructArray, index: usize) {
         let spec_arr = spec_arr.column(index).as_struct();
-        let params_array = spec_arr.column_by_name("parameters").unwrap();
+        let Some(params_array) = spec_arr.column_by_name("parameters") else {
+            self.visit_activation_columns(spec_arr);
+            return;
+        };
 
         macro_rules! process {
             ($params_array:expr) => {
                 for (i, descr) in self.iter_instances() {
+                    if $params_array.is_null(i) {
+                        continue;
+                    }
                     let params = $params_array.value(i);
                     let params = params.as_struct();
 
@@ -2627,16 +2672,42 @@ impl<'a> MzChromatogramBuilder<'a> {
 }
 
 #[derive(Default, Debug)]
-pub struct AuxiliaryArrayVisitor(Vec<DataArray>);
+pub struct AuxiliaryArrayVisitor {
+    arrays: Vec<DataArray>,
+    unsupported: Vec<bool>,
+}
 
 impl AuxiliaryArrayVisitor {
     fn visit_data(&mut self, index: usize, arrays: &StructArray) {
-        let arr = arrays.column(index);
-        let arr = arr.as_list::<i64>();
-        for (i, item) in arr.iter().enumerate() {
-            if let Some(item) = item {
-                self.0[i].data = item.as_primitive::<UInt8Type>().values().to_vec();
+        let column = arrays.column(index);
+        for (row, array) in self.arrays.iter_mut().enumerate() {
+            if column.is_null(row) {
+                continue;
             }
+            array.data = if let Some(values) = column.as_list_opt::<i64>() {
+                values
+                    .value(row)
+                    .as_primitive::<UInt8Type>()
+                    .values()
+                    .to_vec()
+            } else if let Some(values) = column.as_list_opt::<i32>() {
+                values
+                    .value(row)
+                    .as_primitive::<UInt8Type>()
+                    .values()
+                    .to_vec()
+            } else if let Some(values) = column.as_binary_opt::<i64>() {
+                values.value(row).to_vec()
+            } else if let Some(values) = column.as_binary_opt::<i32>() {
+                values.value(row).to_vec()
+            } else {
+                self.unsupported[row] = true;
+                log::warn!(
+                    "Skipping optional auxiliary array with non-byte payload type {}",
+                    column.data_type()
+                );
+                continue;
+            };
         }
     }
 
@@ -2646,13 +2717,14 @@ impl AuxiliaryArrayVisitor {
         let params = visitor.build();
 
         for (i, param) in params.into_iter().enumerate() {
-            let accession = param.curie().unwrap();
-            let val = ArrayType::from_accession(accession).unwrap();
-            if matches!(val, ArrayType::NonStandardDataArray { name: _ }) {
-                self.0[i].name = ArrayType::nonstandard(param.value.to_string());
-            } else {
-                self.0[i].name = val;
-            }
+            self.arrays[i].name = match param.curie().and_then(ArrayType::from_accession) {
+                Some(ArrayType::NonStandardDataArray { .. }) => {
+                    let name = param.value.to_string();
+                    ArrayType::nonstandard(if name.is_empty() { param.name } else { name })
+                }
+                Some(name) => name,
+                None => ArrayType::nonstandard(param.name),
+            };
         }
     }
 
@@ -2660,9 +2732,18 @@ impl AuxiliaryArrayVisitor {
         let arr = arrays.column(index);
         let visitor = AnyCURIEArray::try_from(arr).unwrap();
 
-        for (i, da) in self.0.iter_mut().enumerate() {
-            let val = visitor.value(i).unwrap();
-            da.dtype = BinaryDataArrayType::from_accession(val).unwrap();
+        for (i, da) in self.arrays.iter_mut().enumerate() {
+            if let Some(dtype) = visitor
+                .value(i)
+                .and_then(BinaryDataArrayType::from_accession)
+            {
+                da.dtype = dtype;
+            } else {
+                self.unsupported[i] = true;
+                log::warn!(
+                    "Skipping optional auxiliary array with unsupported data type at index {i}"
+                );
+            }
         }
     }
 
@@ -2670,11 +2751,21 @@ impl AuxiliaryArrayVisitor {
         let arr = arrays.column(index);
         let visitor = AnyCURIEArray::try_from(arr).unwrap();
 
-        for (i, da) in self.0.iter_mut().enumerate() {
-            let val = visitor.value(i).unwrap();
-            da.compression = BinaryCompressionType::from_accession(val).unwrap();
-            if matches!(da.compression, BinaryCompressionType::NoCompression) {
-                da.compression = BinaryCompressionType::Decoded;
+        for (i, da) in self.arrays.iter_mut().enumerate() {
+            match visitor
+                .value(i)
+                .and_then(BinaryCompressionType::from_accession)
+            {
+                Some(BinaryCompressionType::NoCompression) => {
+                    da.compression = BinaryCompressionType::Decoded
+                }
+                Some(compression) => da.compression = compression,
+                None => {
+                    self.unsupported[i] = true;
+                    log::warn!(
+                        "Skipping optional auxiliary array with unsupported compression at index {i}"
+                    );
+                }
             }
         }
     }
@@ -2683,40 +2774,58 @@ impl AuxiliaryArrayVisitor {
         let arr = arrays.column(index);
         let visitor = UnitArray::from(arr);
 
-        for (i, da) in self.0.iter_mut().enumerate() {
+        for (i, da) in self.arrays.iter_mut().enumerate() {
             let val = visitor.value(i);
             da.unit = val;
         }
     }
 
     fn visit_parameters(&mut self, index: usize, arrays: &StructArray) {
-        let arr = arrays.column(index).as_list::<i64>();
-
-        for (i, da) in self.0.iter_mut().enumerate() {
-            if arr.is_null(i) {
-                continue;
-            }
-            let val = arr.value(i);
-            let val = val.as_struct();
-            da.params_mut().extend(ParameterVisitor::new(val).build());
+        let arr = arrays.column(index);
+        macro_rules! visit_list {
+            ($list:expr) => {
+                for (array, value) in self.arrays.iter_mut().zip($list.iter()) {
+                    if let Some(value) = value {
+                        array
+                            .params_mut()
+                            .extend(ParameterVisitor::new(value.as_struct()).build());
+                    }
+                }
+            };
+        }
+        if let Some(list) = arr.as_list_opt::<i32>() {
+            visit_list!(list);
+        } else {
+            visit_list!(arr.as_list::<i64>());
         }
     }
 
     fn visit_data_processing_id(&mut self, index: usize, arrays: &StructArray) {
         let arr = arrays.column(index);
-        let arr = arr.as_string::<i64>();
-        for (i, da) in self.0.iter_mut().enumerate() {
-            if arr.is_null(i) {
-                continue;
-            }
-            let val: Box<str> = arr.value(i).into();
-            da.set_data_processing_reference(Some(val));
+        for (i, da) in self.arrays.iter_mut().enumerate() {
+            let id = arr
+                .as_string_opt::<i32>()
+                .and_then(|ids| ids.is_valid(i).then(|| ids.value(i)))
+                .or_else(|| {
+                    arr.as_string_opt::<i64>()
+                        .and_then(|ids| ids.is_valid(i).then(|| ids.value(i)))
+                });
+            da.set_data_processing_reference(id.map(Into::into));
         }
     }
 
     pub fn visit(mut self, arrays: &StructArray) -> Vec<DataArray> {
+        let filtered;
+        let arrays = if arrays.null_count() > 0 {
+            let valid = arrow::compute::is_not_null(arrays).unwrap();
+            filtered = arrow::compute::filter(arrays, &valid).unwrap();
+            filtered.as_struct()
+        } else {
+            arrays
+        };
         let n = arrays.len();
-        self.0.resize(n, Default::default());
+        self.arrays.resize(n, Default::default());
+        self.unsupported.resize(n, false);
         let column_names = arrays.column_names();
         for (index, col_name) in column_names.iter().enumerate() {
             match *col_name {
@@ -2745,6 +2854,19 @@ impl AuxiliaryArrayVisitor {
             }
         }
 
-        self.0
+        self.arrays
+            .into_iter()
+            .zip(self.unsupported)
+            .filter_map(|(mut array, unsupported)| {
+                if unsupported {
+                    return None;
+                }
+                if array.compression != BinaryCompressionType::Decoded {
+                    // mzPeak stores raw compressed bytes. mzdata uses the Base64 form read from mzML.
+                    array.data = base64_simd::STANDARD.encode_type::<Vec<u8>>(&array.data);
+                }
+                Some(array)
+            })
+            .collect()
     }
 }

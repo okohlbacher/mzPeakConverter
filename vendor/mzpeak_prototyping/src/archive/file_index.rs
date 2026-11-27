@@ -151,6 +151,9 @@ impl FileEntry {
             (EntityType::Chromatogram, DataKind::SelectedIons) => {
                 super::MzPeakArchiveType::ChromatogramMetadataSelectedIons
             }
+            (EntityType::Chromatogram, DataKind::Products) => {
+                super::MzPeakArchiveType::ChromatogramMetadataProducts
+            }
             (EntityType::WavelengthSpectrum, DataKind::DataArray) => {
                 super::MzPeakArchiveType::WavelengthSpectrumDataArrays
             }
@@ -227,6 +230,7 @@ pub(crate) const fn entity_data_kind_to_archive_type(entity_type: &EntityType, d
                 DataKind::Metadata => super::MzPeakArchiveType::ChromatogramMetadata,
                 DataKind::Precursors => super::MzPeakArchiveType::ChromatogramMetadataPrecursors,
                 DataKind::SelectedIons => super::MzPeakArchiveType::ChromatogramMetadataSelectedIons,
+                DataKind::Products => super::MzPeakArchiveType::ChromatogramMetadataProducts,
                 _ => super::MzPeakArchiveType::Other,
             },
             EntityType::WavelengthSpectrum => match data_kind {

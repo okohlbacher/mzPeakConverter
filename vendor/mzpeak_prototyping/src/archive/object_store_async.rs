@@ -47,7 +47,7 @@ pub trait AsyncArchiveSource: Clone + 'static {
     ) -> impl Future<Output = io::Result<ArrowReaderMetadata>> {
         async move {
             let mut handle = self.open_entry_by_index(index).await?;
-            let opts = ArrowReaderOptions::new().with_page_index(true);
+            let opts = ArrowReaderOptions::new().with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Optional);
             let meta = ArrowReaderMetadata::load_async(&mut handle, opts).await?;
             Ok(meta)
         }
@@ -156,7 +156,7 @@ impl AsyncZipArchiveSource {
 
     pub async fn metadata_for_index(&self, index: usize) -> io::Result<ArrowReaderMetadata> {
         let mut handle = self.open_entry_by_index(index).await?;
-        let opts = ArrowReaderOptions::new().with_page_index(true);
+        let opts = ArrowReaderOptions::new().with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Optional);
         let meta = ArrowReaderMetadata::load_async(&mut handle, opts).await?;
         Ok(meta)
     }
@@ -373,30 +373,30 @@ impl<T: AsyncArchiveSource + 'static> AsyncArchiveReader<T> {
     async fn init_from_archive(archive: T) -> io::Result<Self> {
         let mut members = SchemaMetadataManager::default();
         for (i, name) in archive.file_names().iter().enumerate() {
-            let tp = archive
+            // Roles come from the manifest only (conformance: no member-name dependence other
+            // than `mzpeak_index.json`); unlisted, unknown and proprietary members are skipped,
+            // exactly like the sync `ArchiveReader::from_archive`.
+            let Some(tp) = archive
                 .file_index()
                 .iter()
                 .find(|s| s.name == *name)
-                .map(|s| s.archive_type());
-            let metadata = archive.metadata_for_index(i).await.ok();
-            let tp = tp.unwrap_or_else(|| MzPeakArchiveType::classify_from_suffix(&name));
-
-            if !matches!(
-                tp,
-                MzPeakArchiveType::Other | MzPeakArchiveType::Proprietary
-            ) && metadata.is_none()
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "{name} classified as {tp:?} was expected to be a Parquet file, but was not"
-                    ),
-                ));
+                .map(|s| s.archive_type())
+            else {
+                continue;
+            };
+            if matches!(tp, MzPeakArchiveType::Other | MzPeakArchiveType::Proprietary) {
+                continue;
             }
+            let metadata = archive.metadata_for_index(i).await.map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{name} classified as {tp:?} was expected to be a Parquet file: {e}"),
+                )
+            })?;
 
             let entry = MzPeakArchiveEntry {
                 entry_index: i,
-                metadata,
+                metadata: Some(metadata),
                 name: name.clone(),
                 entry_type: tp,
             };
@@ -699,6 +699,59 @@ mod test {
         reader.read_to_string(&mut buf).await?;
         assert!(buf.len() > 0);
 
+        Ok(())
+    }
+
+    /// Audit #9: roles come from `mzpeak_index.json` only. A listed Parquet member with a
+    /// non-standard name resolves to its role; an unlisted member with a role-like suffix, an
+    /// unknown-role member and a proprietary member are skipped (none is Parquet, so the old
+    /// suffix fallback failed on `spectra_data.parquet`).
+    #[tokio::test]
+    async fn test_roles_from_manifest_only() -> io::Result<()> {
+        use std::io::Write;
+        let batch = arrow::record_batch::RecordBatch::try_from_iter([(
+            "x",
+            Arc::new(arrow::array::Int64Array::from(vec![1i64])) as arrow::array::ArrayRef,
+        )])
+        .unwrap();
+        let mut parquet_bytes = Vec::new();
+        let mut w =
+            parquet::arrow::ArrowWriter::try_new(&mut parquet_bytes, batch.schema(), None).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+
+        let index = r#"{"files":[
+            {"name":"member_a","entity_type":"spectrum","data_kind":"metadata"},
+            {"name":"notes.bin","entity_type":"unheard_of","data_kind":"metadata"},
+            {"name":"raw.d.gz","entity_type":"spectrum","data_kind":"proprietary"}
+        ],"metadata":{}}"#;
+        let mut zip_bytes = std::io::Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut zip_bytes);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for (name, data) in [
+                ("member_a", parquet_bytes.as_slice()),
+                ("spectra_data.parquet", b"not parquet".as_slice()),
+                ("notes.bin", b"not parquet".as_slice()),
+                ("raw.d.gz", b"not parquet".as_slice()),
+                ("mzpeak_index.json", index.as_bytes()),
+            ] {
+                z.start_file(name, opts).unwrap();
+                z.write_all(data)?;
+            }
+            z.finish().unwrap();
+        }
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let path = ObjectPath::from("t.mzpeak");
+        store.put(&path, zip_bytes.into_inner().into()).await?;
+
+        let reader =
+            AsyncArchiveReader::<AsyncZipArchiveSource>::from_store_path(store, path).await?;
+        let m = &reader.members;
+        assert_eq!(m.spectrum_metadata.as_ref().map(|e| e.name.as_str()), Some("member_a"));
+        assert!(m.spectrum_data_arrays.is_none());
+        assert!(m.peaks_data_arrays.is_none());
         Ok(())
     }
 

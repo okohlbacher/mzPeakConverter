@@ -266,12 +266,13 @@ impl ConvertArgs {
             self.intensity_i32,
             self.ion_mobility_f32,
             self.intensity_slof,
+            false,
         )
-        .create_type_overrides(self.chunked_encoding)
+        .create_type_overrides(self.chunked_encoding.clone())
     }
 
     pub fn chromatogram_chunked_encoding(&self) -> Option<ChunkingStrategy> {
-        self.chromatogram_chunked_encoding.or(self.chunked_encoding)
+        self.chromatogram_chunked_encoding.clone().or_else(|| self.chunked_encoding.clone())
     }
 }
 
@@ -301,7 +302,7 @@ pub fn configure_writer_builder(
         .buffer_size(args.buffer_size)
         .include_time_with_spectrum_data(args.include_time_with_spectrum_data)
         .shuffle_mz(args.shuffle_mz)
-        .chunked_encoding(args.chunked_encoding)
+        .chunked_encoding(args.chunked_encoding.clone())
         .chromatogram_chunked_encoding(args.chromatogram_chunked_encoding())
         .null_zeros(args.null_zeros)
         .write_batch_size(args.write_batch_size.map(usize::from))

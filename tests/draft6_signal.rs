@@ -5,7 +5,7 @@ use arrow::array::{Array, AsArray};
 use arrow::datatypes::{Float64Type, Int64Type, UInt32Type};
 use mzdata::mzpeaks::coordinate::SimpleInterval;
 use mzdata::prelude::*;
-use mzdata::spectrum::{ArrayType, BinaryDataArrayType, DataArray};
+use mzdata::spectrum::{ArrayType, BinaryDataArrayType, DataArray, SignalContinuity};
 use mzpeak_prototyping::chunk_series::ChunkingStrategy;
 use mzpeak_prototyping::{MzPeakReader, MzPeakWriter};
 
@@ -19,11 +19,31 @@ fn unequal_arrays_remain_intact_in_point_and_chunk_archives() {
     let profile = source.get_spectrum_by_index(1).unwrap();
     let axis_len = profile.raw_arrays().unwrap().mzs().unwrap().len();
 
-    for (tag, encoding) in [
-        ("point", None),
+    let numpress = Some(ChunkingStrategy::NumpressLinear { chunk_size: 50.0 });
+    for (tag, encoding, continuity, facet) in [
+        (
+            "point",
+            None,
+            SignalContinuity::Profile,
+            "spectra_data.parquet",
+        ),
         (
             "chunk",
-            Some(ChunkingStrategy::NumpressLinear { chunk_size: 50.0 }),
+            numpress.clone(),
+            SignalContinuity::Profile,
+            "spectra_data.parquet",
+        ),
+        (
+            "point",
+            None,
+            SignalContinuity::Centroid,
+            "spectra_peaks.parquet",
+        ),
+        (
+            "chunk",
+            numpress,
+            SignalContinuity::Centroid,
+            "spectra_peaks.parquet",
         ),
     ] {
         let spectra: Vec<_> = [axis_len, axis_len - 2, axis_len + 2]
@@ -32,6 +52,7 @@ fn unequal_arrays_remain_intact_in_point_and_chunk_archives() {
             .map(|(i, n)| {
                 let mut spectrum = profile.clone();
                 spectrum.description.index = i;
+                spectrum.description.signal_continuity = continuity;
                 let mut array = DataArray::from_name_and_type(
                     &ArrayType::SignalToNoiseArray,
                     BinaryDataArrayType::Float64,
@@ -46,6 +67,7 @@ fn unequal_arrays_remain_intact_in_point_and_chunk_archives() {
             .chunked_encoding(encoding.clone())
             .peaks_chunked_encoding(encoding)
             .sample_array_types_from_spectra(spectra.iter().take(1).cloned())
+            .sample_array_types_for_peaks_from_spectra(spectra.iter().take(1).cloned())
             .build(&mut container, false);
         writer.copy_metadata_from(&source);
         writer.write_all_owned(spectra.into_iter()).unwrap();
@@ -53,10 +75,27 @@ fn unequal_arrays_remain_intact_in_point_and_chunk_archives() {
         drop(writer);
 
         let mut reader = MzPeakReader::from_buf(container.into_inner().into()).unwrap();
-        let index = reader.metadata.spectrum_array_indices();
+        let is_profile = continuity == SignalContinuity::Profile;
+        let read_arrays = |reader: &mut MzPeakReader, index| {
+            if is_profile {
+                reader.get_spectrum_arrays(index)
+            } else {
+                reader.get_spectrum_peak_arrays_for(index)
+            }
+            .unwrap()
+            .unwrap()
+        };
+        let index = if is_profile {
+            reader.metadata.spectrum_array_indices()
+        } else {
+            reader.metadata.peak_array_indices().unwrap()
+        };
         let key = index.get(&ArrayType::IndexArray).unwrap();
         assert_eq!(key.path, format!("{tag}.spectrum_index"));
-        assert_eq!(index.iter().filter(|e| e.sorting_rank == Some(1)).count(), 1);
+        assert_eq!(
+            index.iter().filter(|e| e.sorting_rank == Some(1)).count(),
+            1
+        );
         assert_eq!(key.buffer_format.to_string(), "index");
         assert_eq!(key.data_type, arrow::datatypes::DataType::UInt64);
         assert_eq!(key.array_type, ArrayType::IndexArray);
@@ -111,20 +150,25 @@ fn unequal_arrays_remain_intact_in_point_and_chunk_archives() {
             .into_iter()
             .enumerate()
         {
-            let arrays = reader.get_spectrum_arrays(i as u64).unwrap().unwrap();
+            let arrays = read_arrays(&mut reader, i as u64);
             let sn = arrays.get(&ArrayType::SignalToNoiseArray).unwrap();
             assert_eq!(
                 sn.to_f64().unwrap().as_ref(),
                 (0..n).map(|j| (n - j) as f64).collect::<Vec<_>>()
             );
+            if i > 0 {
+                let spectrum = reader.get_spectrum(i).unwrap();
+                let extra = spectrum
+                    .raw_arrays()
+                    .unwrap()
+                    .get(&ArrayType::SignalToNoiseArray)
+                    .unwrap();
+                assert_eq!(extra.to_f64().unwrap(), sn.to_f64().unwrap());
+            }
         }
 
         if tag == "chunk" {
-            let cols = reader
-                .open_parquet("spectra_data.parquet")
-                .unwrap()
-                .build()
-                .unwrap();
+            let cols = reader.open_parquet(facet).unwrap().build().unwrap();
             let mut checked = 0;
             for batch in cols {
                 let batch = batch.unwrap();
@@ -150,7 +194,7 @@ fn unequal_arrays_remain_intact_in_point_and_chunk_archives() {
                         0,
                         "Numpress values list must be present and empty"
                     );
-                    let arrays = reader.get_spectrum_arrays(keys.value(i)).unwrap().unwrap();
+                    let arrays = read_arrays(&mut reader, keys.value(i));
                     let mz = arrays.mzs().unwrap();
                     assert!(mz.contains(&starts.value(i)));
                     assert!(mz.contains(&ends.value(i)));
