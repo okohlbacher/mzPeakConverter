@@ -342,33 +342,40 @@ impl<'a> MzSpectrumVisitor<'a> {
     }
 
     fn visit_mz_signal_continuity(&mut self, spec_arr: &StructArray, index: usize) {
-        let continuity_array = AnyCURIEArray::try_from(spec_arr.column(index)).unwrap();
+        let arr = spec_arr.column(index);
 
         for (i, descr) in self.iter_instances() {
-            if continuity_array.is_null(i) {
+            let Some(term) = term_or_literal(arr, i) else {
                 continue;
             };
-            let continuity_curie = continuity_array.value(i).unwrap();
-            descr.signal_continuity = match continuity_curie {
-                curie!(MS:1000525) => mzdata::spectrum::SignalContinuity::Unknown,
-                curie!(MS:1000127) => mzdata::spectrum::SignalContinuity::Centroid,
-                curie!(MS:1000128) => mzdata::spectrum::SignalContinuity::Profile,
-                _ => todo!("Don't know how to deal with {continuity_curie}"),
+            descr.signal_continuity = match term {
+                Ok(curie!(MS:1000525)) => mzdata::spectrum::SignalContinuity::Unknown,
+                Ok(curie!(MS:1000127)) => mzdata::spectrum::SignalContinuity::Centroid,
+                Ok(curie!(MS:1000128)) => mzdata::spectrum::SignalContinuity::Profile,
+                term => {
+                    add_unmapped_term(descr, term);
+                    continue;
+                }
             };
         }
     }
 
     fn visit_spectrum_type(&mut self, spec_arr: &StructArray, index: usize) {
-        let spec_type_array = spec_arr.column(index);
-
-        let curie_array = AnyCURIEArray::try_from(spec_type_array).unwrap();
+        let arr = spec_arr.column(index);
 
         for (i, descr) in self.iter_instances() {
-            let spec_type = curie_array
-                .value(i)
+            let Some(term) = term_or_literal(arr, i) else {
+                continue;
+            };
+            // Only MS accessions name spectrum types; another namespace's number is a different term.
+            let spec_type = term.as_ref().ok()
+                .filter(|v| v.controlled_vocabulary == ControlledVocabulary::MS)
                 .and_then(|v| SpectrumType::from_accession(v.accession));
             if let Some(spec_type) = spec_type {
+                // Replaces any spectrum type term already present instead of adding a second one.
                 descr.set_spectrum_type(spec_type);
+            } else {
+                add_unmapped_term(descr, term);
             }
         }
     }
@@ -899,6 +906,46 @@ impl<'a> From<LargeCURIEStrArray<'a>> for AnyCURIEArray<'a> {
     fn from(value: LargeCURIEStrArray<'a>) -> Self {
         Self::LargeString(value)
     }
+}
+
+/// Read one row of a CURIE-valued column, keeping the text of a term mzdata cannot represent.
+/// Legacy CURIE structs only encode MS and UO, so they always yield a parsed term.
+fn term_or_literal(arr: &ArrayRef, index: usize) -> Option<Result<CURIE, String>> {
+    if arr.is_null(index) {
+        return None;
+    }
+    let text = if let Some(arr) = arr.as_string_opt::<i32>() {
+        arr.value(index)
+    } else if let Some(arr) = arr.as_string_opt::<i64>() {
+        arr.value(index)
+    } else {
+        return AnyCURIEArray::try_from(arr).unwrap().value(index).map(Ok);
+    };
+    Some(crate::param::parse_curie(text).map_err(|_| text.to_string()))
+}
+
+/// Keep a term mzdata has no field for as a parameter, so that a rewrite writes it back.
+fn add_unmapped_term<T: ParamDescribed>(descr: &mut T, term: Result<CURIE, String>) {
+    let present = descr.params().iter().any(|p| match &term {
+        Ok(curie) => p.curie() == Some(*curie),
+        Err(text) => crate::param::LiteralCvParam::decode_name(&p.name)
+            .is_some_and(|literal| literal.accession.as_deref() == Some(text.as_str())),
+    });
+    if present {
+        return;
+    }
+    let param = match term {
+        Ok(curie) => mzdata::Param::builder().curie(curie).build(),
+        Err(text) => {
+            let literal = crate::param::LiteralCvParam {
+                name: String::new(),
+                accession: Some(text),
+                unit: None,
+            };
+            mzdata::Param::builder().name(literal.encode_name()).build()
+        }
+    };
+    descr.add_param(param);
 }
 
 pub struct UnitArray<'a>(AnyCURIEArray<'a>);
@@ -1641,18 +1688,21 @@ impl<'a> MzScanVisitor<'a> {
         }
     }
 
-    fn visit_scan_start_time(&mut self, spec_arr: &StructArray, index: usize, unit: Option<Unit>) {
+    fn visit_scan_start_time(&mut self, spec_arr: &StructArray, index: usize, units: UnitCollection<'_>) {
         let arr = spec_arr.column(index);
         if arr.null_count() == arr.len() {
             return;
         }
-        let unit = unit.unwrap_or(Unit::Minute);
-        let scalar = match unit {
-            Unit::Minute => 1.0,
+        let mut warned = false;
+        let mut scalar = |unit: Unit| match unit {
+            // A column or row without a unit keeps the minute default.
+            Unit::Minute | Unit::Unknown => 1.0,
             Unit::Second => 1.0 / 60.0,
             Unit::Millisecond => 1.0 / (60.0 * 1000.0),
             _ => {
-                log::error!("A unit {unit} other than a time unit provided, defaulting to minutes");
+                if !std::mem::replace(&mut warned, true) {
+                    log::error!("A unit {unit} other than a time unit provided, defaulting to minutes");
+                }
                 1.0
             }
         };
@@ -1667,7 +1717,7 @@ impl<'a> MzScanVisitor<'a> {
                     if $arr.is_null(i) {
                         continue;
                     };
-                    descr.start_time = $arr.value(i) as f64 * scalar;
+                    descr.start_time = $arr.value(i) as f64 * scalar(units.value(i));
                 }
             };
         }
@@ -1872,14 +1922,8 @@ impl<'a> MzScanVisitor<'a> {
                         curie!(MS:1000512) => self.visit_filter_string(spec_arr, index),
                         curie!(MS:1000616) => self.visit_preset_scan_configuration(spec_arr, index),
                         curie!(MS:1000016) => {
-                            let unit = match &colspec.unit {
-                                crate::param::PathOrCURIE::Path(_items) => todo!(),
-                                crate::param::PathOrCURIE::CURIE(curie) => {
-                                    Some(Unit::from_curie(curie))
-                                }
-                                crate::param::PathOrCURIE::None => None,
-                            };
-                            self.visit_scan_start_time(spec_arr, index, unit);
+                            let units = extract_unit!(colspec, spec_arr);
+                            self.visit_scan_start_time(spec_arr, index, units);
                         }
                         curie!(MS:1000927) => self.visit_injection_time(spec_arr, index),
                         _ => self.visit_as_param(spec_arr, index, Some(colspec), None),
@@ -1899,7 +1943,9 @@ impl<'a> MzScanVisitor<'a> {
                     "scan_windows" => self.visit_scan_windows(spec_arr, index),
                     "ion_mobility_value" => ion_mobility_value_index = Some(index),
                     "ion_mobility_type" => ion_mobility_type_index = Some(index),
-                    "scan_start_time" => self.visit_scan_start_time(spec_arr, index, None),
+                    "scan_start_time" => {
+                        self.visit_scan_start_time(spec_arr, index, UnitCollection::unknown())
+                    }
                     "injection_time" | "ion_injection_time" => self.visit_injection_time(spec_arr, index),
                     "filter_string" => self.visit_filter_string(spec_arr, index),
                     "preset_scan_configuration" => {
@@ -2649,31 +2695,21 @@ impl<'a> MzChromatogramBuilder<'a> {
     }
 
     fn visit_chromatogram_type(&mut self, spec_arr: &StructArray, index: usize) {
-        let spec_type_array = AnyCURIEArray::try_from(spec_arr.column(index)).unwrap();
-        for (i, descr) in self
-            .offsets
-            .iter()
-            .copied()
-            .zip(self.descriptions.iter_mut())
-        {
-            // Null-guard, mirroring the SPECTRUM continuity visitor above. Without it a single
-            // chromatogram row with a null `chromatogram_type` aborts the whole process on an
-            // `Option::unwrap`, and the writer does emit such rows -- every Waters MRM archive
-            // carries one (id "", type null), so `--to mzml` on those crashed outright.
-            if spec_type_array.is_null(i) {
-                continue;
-            }
-            let chromatogram_type_curie = spec_type_array.value(i).unwrap();
-            // VENDORED PATCH: an archive written before the writer's SIM/SRM patch stores those
-            // chromatograms under mzdata's instrument terms MS:1000472/MS:1000473, which
-            // `from_accession` does not know; read them as the chromatograms they were written for.
-            let chromatogram_type = match chromatogram_type_curie.accession {
-                1000472 => Some(ChromatogramType::SelectedIonMonitoringChromatogram),
-                1000473 => Some(ChromatogramType::SelectedReactionMonitoringChromatogram),
-                accession => ChromatogramType::from_accession(accession),
-            };
-            if let Some(chromatogram_type) = chromatogram_type {
-                descr.chromatogram_type = chromatogram_type;
+        let array = spec_arr.column(index);
+        for (row, desc) in self.iter_instances() {
+            let Some(term) = term_or_literal(array, row) else { continue };
+            let kind = term.as_ref().ok()
+                .filter(|c| c.controlled_vocabulary == ControlledVocabulary::MS)
+                .and_then(|c| match c.accession {
+                    // Older writers recorded the SIM/SRM instrument modes.
+                    1000472 => Some(ChromatogramType::SelectedIonMonitoringChromatogram),
+                    1000473 => Some(ChromatogramType::SelectedReactionMonitoringChromatogram),
+                    n => ChromatogramType::from_accession(n),
+                });
+            if let Some(kind) = kind {
+                desc.chromatogram_type = kind;
+            } else {
+                add_unmapped_term(desc, term);
             }
         }
     }
@@ -2975,6 +3011,21 @@ mod promoted_parameter_tests {
     }
 
     #[test]
+    fn foreign_trace_type_with_an_ms_numeric_suffix_is_preserved() {
+        let array: ArrayRef = Arc::new(StringArray::from(vec!["FUTURE:1000235"]));
+        let table = StructArray::from(vec![(Arc::new(Field::new("chromatogram_type", DataType::Utf8, false)), array)]);
+        let mut descriptions = [ChromatogramDescription::default()];
+        let initial = descriptions[0].chromatogram_type;
+        let mapping = MetadataMapping::default();
+        let mut visitor = MzChromatogramBuilder::new(&mut descriptions, &mapping, 0);
+        visitor.offsets = vec![0];
+        visitor.visit_chromatogram_type(&table, 0);
+        assert_eq!(descriptions[0].chromatogram_type, initial);
+        let literal = crate::param::LiteralCvParam::decode_name(&descriptions[0].params()[0].name).unwrap();
+        assert_eq!(literal.accession.as_deref(), Some("FUTURE:1000235"));
+    }
+
+    #[test]
     fn foreign_promoted_metadata_preserves_nested_nulls_and_integer_ranges() {
         let list = ListArray::from_iter_primitive::<Int16Type, _, _>([Some(vec![Some(-2), None, Some(4)])]);
         let arrays: Vec<(&str, ArrayRef)> = vec![
@@ -2991,5 +3042,158 @@ mod promoted_parameter_tests {
         assert_eq!(*value("opt_counts"), mzdata::params::Value::String("[-2,null,4]".into()));
         assert_eq!(*value("opt_status"), mzdata::params::Value::Int(-99));
         assert_eq!(*value("opt_big"), mzdata::params::Value::String(u64::MAX.to_string()));
+    }
+}
+
+#[cfg(test)]
+mod marker_and_scan_unit_tests {
+    use std::sync::Arc;
+
+    use arrow::datatypes::{Field, Fields};
+
+    use super::*;
+    use crate::param::{LiteralCvParam, PathOrCURIE};
+
+    fn literal_accessions(params: &[mzdata::Param]) -> Vec<String> {
+        params
+            .iter()
+            .filter_map(|p| LiteralCvParam::decode_name(&p.name)?.accession)
+            .collect()
+    }
+
+    #[test]
+    fn spectrum_terms_keep_unknown_values_as_params() {
+        let spec_arr = StructArray::from(vec![
+            (
+                Arc::new(Field::new("index", DataType::UInt64, false)),
+                Arc::new(UInt64Array::from(vec![0, 1, 2, 3])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("spectrum_type", DataType::Utf8, true)),
+                Arc::new(StringArray::from(vec![
+                    Some("MS:1000580"),
+                    Some("PRIDE:1000579"),
+                    Some("FOO:0000001"),
+                    None,
+                ])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("mz_signal_continuity", DataType::LargeUtf8, true)),
+                Arc::new(LargeStringArray::from(vec![
+                    Some("MS:1000127"),
+                    Some("MS:1000128"),
+                    Some("FOO:0000002"),
+                    None,
+                ])) as ArrayRef,
+            ),
+        ]);
+        let mut descriptions = vec![SpectrumDescription::default(); 4];
+        descriptions[0].set_spectrum_type(SpectrumType::MS1Spectrum);
+        let mapping = MetadataMapping::from(Vec::new());
+        // Visiting twice shows that preserved terms are not duplicated.
+        for _ in 0..2 {
+            MzSpectrumVisitor::new(&mut descriptions, &mapping, 0).visit(&spec_arr);
+        }
+
+        assert_eq!(descriptions[0].spectrum_type(), Some(SpectrumType::MSnSpectrum));
+        assert_eq!(descriptions[0].params().len(), 1);
+        assert_eq!(descriptions[0].signal_continuity, mzdata::spectrum::SignalContinuity::Centroid);
+
+        assert_eq!(descriptions[1].spectrum_type(), None);
+        assert_eq!(descriptions[1].params().len(), 1);
+        assert_eq!(
+            descriptions[1].params()[0].curie(),
+            Some(ControlledVocabulary::PRIDE.curie(1000579))
+        );
+        assert_eq!(descriptions[1].signal_continuity, mzdata::spectrum::SignalContinuity::Profile);
+
+        assert_eq!(descriptions[2].spectrum_type(), None);
+        assert_eq!(descriptions[2].signal_continuity, mzdata::spectrum::SignalContinuity::Unknown);
+        assert_eq!(literal_accessions(descriptions[2].params()), ["FOO:0000001", "FOO:0000002"]);
+
+        assert!(descriptions[3].params().is_empty());
+    }
+
+    #[test]
+    fn legacy_spectrum_type_struct_checks_namespace() {
+        let curies = StructArray::new(
+            Fields::from(vec![
+                Field::new("cv_id", DataType::UInt8, true),
+                Field::new("accession", DataType::UInt32, true),
+            ]),
+            vec![
+                Arc::new(UInt8Array::from(vec![1, 2])) as ArrayRef,
+                Arc::new(UInt32Array::from(vec![1000580, 1000579])) as ArrayRef,
+            ],
+            None,
+        );
+        let spec_arr = StructArray::from(vec![
+            (
+                Arc::new(Field::new("index", DataType::UInt64, false)),
+                Arc::new(UInt64Array::from(vec![0, 1])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("spectrum_type", curies.data_type().clone(), true)),
+                Arc::new(curies) as ArrayRef,
+            ),
+        ]);
+        let mut descriptions = vec![SpectrumDescription::default(); 2];
+        let mapping = MetadataMapping::from(Vec::new());
+        MzSpectrumVisitor::new(&mut descriptions, &mapping, 0).visit(&spec_arr);
+
+        assert_eq!(descriptions[0].spectrum_type(), Some(SpectrumType::MSnSpectrum));
+        assert_eq!(descriptions[1].spectrum_type(), None);
+        assert_eq!(descriptions[1].params()[0].curie(), Some(curie!(UO:1000579)));
+    }
+
+    fn scan_start_times(unit: PathOrCURIE, units: Option<ArrayRef>) -> Vec<f64> {
+        let mut columns = vec![
+            (
+                Arc::new(Field::new("source_index", DataType::UInt64, false)),
+                Arc::new(UInt64Array::from(vec![0, 1, 2, 3])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("scan_start_time", DataType::Float64, true)),
+                Arc::new(Float64Array::from(vec![Some(2.0), Some(120.0), Some(1.5), None])) as ArrayRef,
+            ),
+        ];
+        if let Some(units) = units {
+            columns.push((
+                Arc::new(Field::new("scan_start_time_unit", units.data_type().clone(), true)),
+                units,
+            ));
+        }
+        let spec_arr = StructArray::from(columns);
+        let mapping = MetadataMapping::from(vec![
+            MetadataColumn::new(
+                "scan start time".into(),
+                vec!["scan_start_time".into()],
+                Some(curie!(MS:1000016)),
+            )
+            .with_unit(unit),
+        ]);
+        let mut descriptions = vec![Indexed::<ScanEvent>::default(); 4];
+        for d in descriptions.iter_mut() {
+            d.1.start_time = -1.0;
+        }
+        MzScanVisitor::new(&mut descriptions, &mapping, 0, Vec::new()).visit(&spec_arr);
+        descriptions.into_iter().map(|d| d.1.start_time).collect()
+    }
+
+    #[test]
+    fn scan_start_time_uses_per_row_units() {
+        let units: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("UO:0000031"),
+            Some("UO:0000010"),
+            None,
+            Some("UO:0000028"),
+        ]));
+        let path = PathOrCURIE::Path(vec!["scan_start_time_unit".into()]);
+        // A row without a unit is read in minutes; a null time stays unset.
+        assert_eq!(scan_start_times(path, Some(units)), [2.0, 2.0, 1.5, -1.0]);
+
+        let seconds = PathOrCURIE::CURIE(curie!(UO:0000010));
+        assert_eq!(scan_start_times(seconds, None), [2.0 / 60.0, 2.0, 1.5 / 60.0, -1.0]);
+        assert_eq!(scan_start_times(PathOrCURIE::None, None), [2.0, 120.0, 1.5, -1.0]);
     }
 }
