@@ -1,6 +1,6 @@
 # Draft 6 release review
 
-mzPeakConverter 0.19.0-rc.4 targets mzPeak 0.9 Draft 6. The review started with converter `c4db6fc` and used specification `d62f97c11f49eb1841149f390c56d49324c3e5d4`. The on-disk version is `0.9.0`. [Implementation plan](DRAFT6-CONFORMANCE.md) · [Pinned conformance requirements](https://github.com/HUPO-PSI/mzPeak-specification/blob/d62f97c11f49eb1841149f390c56d49324c3e5d4/docs/conformance.md)
+mzPeakConverter 0.19.0-rc.5 targets mzPeak 0.9 Draft 6. The review started with converter `c4db6fc` and used specification `d62f97c11f49eb1841149f390c56d49324c3e5d4`. The on-disk version is `0.9.0`. [Implementation plan](DRAFT6-CONFORMANCE.md) · [Pinned conformance requirements](https://github.com/HUPO-PSI/mzPeak-specification/blob/d62f97c11f49eb1841149f390c56d49324c3e5d4/docs/conformance.md)
 
 ## Converter paths reviewed
 
@@ -36,6 +36,7 @@ The CLI chooses the input reader, storage layout and output writer. mzML import 
 4. **A late filesystem error could report a successful conversion.** The final ZIP write is now checked before the staged file replaces the destination. Three injected failures exercised early payload, later payload and archive finalization. Each returned a failure and preserved the previous destination byte for byte. [Fault-injection test](../tests/zip_finalization.py)
 5. **A structurally valid archive could advertise the wrong start of a grid chunk.** Full decoding found 50 such rows in a published HEK archive and one in a Shimadzu archive. Their Parquet fields, counts and checksums all passed. Rewrites now recalculate the bounds from the stored grid model and indices. A separate column comparison verifies the encoded signal payload. [Rewrite regression](../tests/draft6_legacy_grid.rs) · [Full-corpus migration harness](../tests/public_rewrite_e2e.py)
 6. **An activation with two dissociation methods could lose the second on export.** The writer and rewrite paths now classify a spectrum precursor that states activation information without identifying the method. They use the PSI-MS root for the unknown method. On mzML export the converter emits each stated dissociation method. Regression inputs include collision energy alone, CID with ETD, the explicit root term, unrelated parameters and a null activation. [CLI round trips and Parquet checks](../tests/draft6_activation.rs)
+7. **Sequential export repeatedly read the same metadata pages.** On 4,000 spectra from the 893,769-spectrum MSV000090203 archive, the candidate read metadata in batches keyed by at most 512 spectrum IDs. The comparison measured 70.75 seconds before and 3.17 seconds after, with logical reads falling from 29.29 GB to 1.21 GB. The complete exports were byte-identical. The Bruker and mixed optical fixtures also matched byte for byte. On a Thermo fixture the spectrum body matched, while the run header differed in the ordering of equivalent CV parameters. Random access and widely separated requested IDs retain the single-spectrum path. [Batch regression](../tests/draft6_sparse_reader.rs)
 
 ## What limits the claim
 
