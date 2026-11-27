@@ -1520,6 +1520,20 @@ impl<
                 (checksum, writer) = self.take_writer()?.unwrap();
                 self.digest_summaries.push(checksum);
             }
+            // VENDORED PATCH (mzPeakConverter, Draft 6): the spectrum SRM/MRM products (Q3
+            // windows), only when a spectrum has one — the spec: "usually empty or absent".
+            if self.spectrum_metadata_buffer.product().len() > 0 {
+                let mut entry = FileEntry::from(MzPeakArchiveType::SpectrumMetadataProducts);
+                entry.column_mapping = self.spectrum_metadata_buffer.product_metadata_columns().into();
+                let encryption_props = self.encryption_properties.get(&entry.name).cloned();
+                writer.start_for_entry(entry).map_err(io::Error::from)?;
+                let metadata_fields = self.spectrum_metadata_buffer.product().schema();
+                self.archive_writer = Some(Self::wrap_writer(writer, metadata_fields, encryption_props)?);
+                let s = self.spectrum_metadata_buffer.finish_product();
+                self.write_struct_arrays(s)?;
+                (checksum, writer) = self.take_writer()?.unwrap();
+                self.digest_summaries.push(checksum);
+            }
             // ----------------------------------------------
 
             if !self.wavelength_spectrum_metadata_buffer.is_empty() {
@@ -1865,6 +1879,7 @@ impl<
         record(MzPeakArchiveType::SpectrumMetadataScans, s.scan().finish_cloned(), s.scan_metadata_columns());
         record(MzPeakArchiveType::SpectrumMetadataPrecursors, s.precursor().finish_cloned(), s.precursor_metadata_columns());
         record(MzPeakArchiveType::SpectrumMetadataSelectedIons, s.selected_ion().finish_cloned(), s.selected_ion_metadata_columns());
+        record(MzPeakArchiveType::SpectrumMetadataProducts, s.product().finish_cloned(), s.product_metadata_columns());
         record(MzPeakArchiveType::ChromatogramMetadata, c.chromatogram().finish_cloned(), c.chromatogram_metadata_columns());
         record(MzPeakArchiveType::ChromatogramMetadataPrecursors, c.precursor().finish_cloned(), c.precursor_metadata_columns());
         record(MzPeakArchiveType::ChromatogramMetadataSelectedIons, c.selected_ion().finish_cloned(), c.selected_ion_metadata_columns());

@@ -25,7 +25,7 @@ use crate::constants::{
     CHROMATOGRAM_METADATA_PRECURSORS_NAME, CHROMATOGRAM_METADATA_PRODUCTS_NAME,
     CHROMATOGRAM_METADATA_SELECTED_IONS_NAME, SPECTRUM_DATA_ARRAYS_NAME, SPECTRUM_METADATA_NAME,
     SPECTRUM_METADATA_PRECURSORS_NAME, SPECTRUM_METADATA_SCANS_NAME,
-    SPECTRUM_METADATA_SELECTED_IONS_NAME, SPECTRUM_PEAK_DATA_ARRAYS_NAME,
+    SPECTRUM_METADATA_SELECTED_IONS_NAME, SPECTRUM_METADATA_PRODUCTS_NAME, SPECTRUM_PEAK_DATA_ARRAYS_NAME,
     WAVELENGTH_SPECTRUM_DATA_ARRAYS_NAME, WAVELENGTH_SPECTRUM_METADATA_NAME,
     WAVELENGTH_SPECTRUM_METADATA_SCANS_NAME,
 };
@@ -408,6 +408,7 @@ pub enum MzPeakArchiveType {
     SpectrumMetadataScans,
     SpectrumMetadataPrecursors,
     SpectrumMetadataSelectedIons,
+    SpectrumMetadataProducts,
     SpectrumDataArrays,
     SpectrumPeakDataArrays,
 
@@ -440,6 +441,7 @@ impl MzPeakArchiveType {
             MzPeakArchiveType::SpectrumMetadataScans => SPECTRUM_METADATA_SCANS_NAME,
             MzPeakArchiveType::SpectrumMetadataPrecursors => SPECTRUM_METADATA_PRECURSORS_NAME,
             MzPeakArchiveType::SpectrumMetadataSelectedIons => SPECTRUM_METADATA_SELECTED_IONS_NAME,
+            MzPeakArchiveType::SpectrumMetadataProducts => SPECTRUM_METADATA_PRODUCTS_NAME,
             MzPeakArchiveType::ChromatogramMetadataPrecursors => {
                 CHROMATOGRAM_METADATA_PRECURSORS_NAME
             }
@@ -467,6 +469,8 @@ impl MzPeakArchiveType {
         } else if name.ends_with(MzPeakArchiveType::SpectrumMetadataSelectedIons.tag_file_suffix())
         {
             MzPeakArchiveType::SpectrumMetadataSelectedIons
+        } else if name.ends_with(MzPeakArchiveType::SpectrumMetadataProducts.tag_file_suffix()) {
+            MzPeakArchiveType::SpectrumMetadataProducts
         } else if name.ends_with(MzPeakArchiveType::ChromatogramMetadata.tag_file_suffix()) {
             MzPeakArchiveType::ChromatogramMetadata
         } else if name
@@ -914,6 +918,7 @@ pub struct SchemaMetadataManager {
     pub(crate) spectrum_scan_metadata: Option<MzPeakArchiveEntry>,
     pub(crate) spectrum_precursor_metadata: Option<MzPeakArchiveEntry>,
     pub(crate) spectrum_selected_ion_metadata: Option<MzPeakArchiveEntry>,
+    pub(crate) spectrum_product_metadata: Option<MzPeakArchiveEntry>,
 
     pub(crate) spectrum_data_arrays: Option<MzPeakArchiveEntry>,
     pub(crate) peaks_data_arrays: Option<MzPeakArchiveEntry>,
@@ -944,6 +949,7 @@ impl SchemaMetadataManager {
                 DataKind::Scans => self.spectrum_scan_metadata.as_ref(),
                 DataKind::Precursors => self.spectrum_precursor_metadata.as_ref(),
                 DataKind::SelectedIons => self.spectrum_selected_ion_metadata.as_ref(),
+                DataKind::Products => self.spectrum_product_metadata.as_ref(),
                 _ => None,
             },
             EntityType::Chromatogram => match data_kind {
@@ -992,6 +998,9 @@ impl SchemaMetadataManager {
             }
             MzPeakArchiveType::SpectrumMetadataSelectedIons => {
                 self.spectrum_selected_ion_metadata = Some(entry)
+            }
+            MzPeakArchiveType::SpectrumMetadataProducts => {
+                self.spectrum_product_metadata = Some(entry)
             }
             MzPeakArchiveType::ChromatogramMetadataPrecursors => {
                 self.chromatogram_precursor_metadata = Some(entry)
@@ -1326,6 +1335,21 @@ impl<T: ArchiveSource + 'static> ArchiveReader<T> {
     }
 
     /// VENDORED PATCH (mzPeakConverter, Draft 6): the SRM/MRM products facet, when written.
+    /// VENDORED PATCH (mzPeakConverter, Draft 6): the spectrum SRM/MRM products (Q3 windows).
+    pub fn spectra_metadata_products(
+        &self,
+    ) -> io::Result<ParquetRecordBatchReaderBuilder<T::File>> {
+        if let Some(meta) = self.members.spectrum_product_metadata.as_ref() {
+            self.archive
+                .read_index(meta.entry_index, Some(meta.metadata.clone().unwrap()))
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Spectrum products entry not found",
+            ))
+        }
+    }
+
     pub fn chromatograms_metadata_products(
         &self,
     ) -> io::Result<ParquetRecordBatchReaderBuilder<T::File>> {

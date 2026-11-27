@@ -74,6 +74,13 @@ pub const MZP_CV_VERSION: &str = "0.2.0";
 /// snapshot), the tag `mzp-cv-<MZP_CV_VERSION>`; it pointed at `main` through 0.15.0.
 pub const MZP_CV_URI: &str = "https://raw.githubusercontent.com/okohlbacher/mzPeakConverter/mzp-cv-0.2.0/cv/mzpeak.obo";
 
+/// Compatibility fields retaining the exact Bruker interval endpoints.
+pub const MZP_IM_WINDOW_LOWER: CURIE =
+    CURIE::new(mzdata::params::ControlledVocabulary::Unknown, 1_000_006);
+/// Upper endpoint of the same Bruker interval.
+pub const MZP_IM_WINDOW_UPPER: CURIE =
+    CURIE::new(mzdata::params::ControlledVocabulary::Unknown, 1_000_007);
+
 /// The `cv_list` entry for the converter-owned MZP vocabulary (`cv/mzpeak.obo`). An archive that
 /// carries any `MZP:` accession MUST list it, exactly as it lists MS and UO, so a reader can resolve
 /// the prefix; the writer seeds only MS+UO, so lanes that emit MZP terms push this themselves

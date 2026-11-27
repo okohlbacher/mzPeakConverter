@@ -25,7 +25,7 @@ use mzdata::{
 
 use crate::{
     constants::{CHROMATOGRAM, PRECURSOR, SCAN, SELECTED_ION, SPECTRUM},
-    param::MetadataColumn,
+    param::{MetadataColumn, MZP_IM_WINDOW_LOWER, MZP_IM_WINDOW_UPPER},
     spectrum::AuxiliaryArray,
     writer::{base::EntryMetadataDerivedFromData, builder::SpectrumFieldVisitors},
 };
@@ -1417,8 +1417,12 @@ impl ArrayBuilder for IsolationWindowBuilder {
     }
 }
 
-impl StructVisitor<mzdata::spectrum::IsolationWindow> for IsolationWindowBuilder {
-    fn append_value(&mut self, item: &mzdata::spectrum::IsolationWindow) -> bool {
+impl IsolationWindowBuilder {
+    fn append_with_parameters(
+        &mut self,
+        item: &mzdata::spectrum::IsolationWindow,
+        parameters: &[Param],
+    ) {
         match item.flags {
             // `NoIsolation` (mzdata 0.66.7): all ions were fragmented on purpose. Written as nulls,
             // the same arm as `Unknown` and what upstream mzpeak_prototyping `1505fce` does. This is
@@ -1458,7 +1462,13 @@ impl StructVisitor<mzdata::spectrum::IsolationWindow> for IsolationWindowBuilder
                 }
             }
         }
-        self.parameters.append_empty();
+        self.parameters.append_iter(parameters);
+    }
+}
+
+impl StructVisitor<mzdata::spectrum::IsolationWindow> for IsolationWindowBuilder {
+    fn append_value(&mut self, item: &mzdata::spectrum::IsolationWindow) -> bool {
+        self.append_with_parameters(item, &[]);
         true
     }
 }
@@ -1773,13 +1783,76 @@ impl ArrayBuilder for PrecursorBuilder {
     anyways!();
 }
 
+/// The native scan bounds define the window. Selected-ion mobility is a different quantity and
+/// can even lie outside it. Use the midpoint in calibrated 1/K0 solely as the interval reference.
+fn mobility_window_parameters(ions: &[mzdata::spectrum::SelectedIon]) -> Option<[Param; 4]> {
+    let mut observed = None;
+    for ion in ions {
+        let mut lower = None;
+        let mut upper = None;
+        for param in ion.params.as_deref().map(Vec::as_slice).unwrap_or_default() {
+            let bound = match param.curie() {
+                Some(MZP_IM_WINDOW_LOWER) => &mut lower,
+                Some(MZP_IM_WINDOW_UPPER) => &mut upper,
+                _ => continue,
+            };
+            let value = param.value.to_f64().ok()?;
+            if param.unit != Unit::VoltSecondPerSquareCentimeter
+                || !value.is_finite()
+                || bound.is_some_and(|previous| previous != value)
+            {
+                return None;
+            }
+            *bound = Some(value);
+        }
+        match (lower, upper) {
+            (None, None) => {}
+            (Some(lo), Some(hi)) if lo <= hi && observed.is_none_or(|prior| prior == (lo, hi)) => {
+                observed = Some((lo, hi));
+            }
+            _ => return None,
+        }
+    }
+    let (lo, hi) = observed?;
+    let target = lo.midpoint(hi);
+    let mobility = |name, term, value| {
+        Param::builder()
+            .name(name)
+            .curie(term)
+            .value(value)
+            .unit(Unit::VoltSecondPerSquareCentimeter)
+            .build()
+    };
+    Some([
+        mobility("ion mobility isolation window target", curie!(MS:1004014), target),
+        mobility(
+            "ion mobility isolation window lower offset",
+            curie!(MS:1004015),
+            target - lo,
+        ),
+        mobility(
+            "ion mobility isolation window upper offset",
+            curie!(MS:1004016),
+            hi - target,
+        ),
+        Param::builder()
+            .name("ion mobility isolation window target derivation")
+            .value("arithmetic midpoint of the calibrated inverse reduced ion mobility bounds")
+            .build(),
+    ])
+}
+
 impl StructVisitor<(u64, Option<u64>, &mzdata::spectrum::Precursor)> for PrecursorBuilder {
     fn append_value(&mut self, item: &(u64, Option<u64>, &mzdata::spectrum::Precursor)) -> bool {
         let (i, j, item) = item;
         self.source_index.append_value(*i);
         self.precursor_index.append_option(*j);
         self.precursor_id.append_option(item.precursor_id.as_ref());
-        self.isolation_window.append_value(&item.isolation_window);
+        if let Some(parameters) = mobility_window_parameters(&item.ions) {
+            self.isolation_window.append_with_parameters(&item.isolation_window, &parameters);
+        } else {
+            self.isolation_window.append_value(&item.isolation_window);
+        }
         self.activation.append_value(&item.activation);
         true
     }
@@ -2713,6 +2786,12 @@ pub struct SpectrumBuilder {
     pub(crate) scan: ScanBuilder,
     pub(crate) precursor: PrecursorBuilder,
     pub(crate) selected_ion: SelectedIonBuilder,
+    /// VENDORED PATCH (mzPeakConverter, Draft 6): the SRM/MRM products (Q3 windows) of each
+    /// spectrum. mzdata's `SpectrumDescription` has no products, so the caller hands them over with
+    /// [`SpectrumBuilder::append_products`] right after the spectrum. Same builder and schema as the
+    /// chromatogram products.
+    product: ProductBuilder,
+    product_index_counter: u64,
     id_to_index: HashMap<String, u64>,
     /// Each spectrum's OWN precursors (its own selections, not the replicated chain), by index, so an
     /// MSn spectrum can replicate its parents' chains however far back they are (Draft 6: "the writer
@@ -2804,6 +2883,31 @@ impl SpectrumBuilder {
     /// accumulated arrays to build the table as a [`StructArray`].
     pub fn finish_selected_ion(&mut self) -> ArrayRef {
         self.selected_ion.finish()
+    }
+
+    pub fn product(&self) -> &ProductBuilder {
+        &self.product
+    }
+
+    pub fn product_metadata_columns(&self) -> Vec<MetadataColumn> {
+        self.product.map_metadata_columns()
+    }
+
+    pub fn finish_product(&mut self) -> ArrayRef {
+        self.product.finish()
+    }
+
+    /// The products of the spectrum appended last, in source order, `product_index` counting on
+    /// over the run. `precursor_index` is null: mzML ties a product to its spectrum, not to one of
+    /// the spectrum's precursors, so no relation is invented.
+    pub fn append_products(&mut self, products: &[mzdata::spectrum::Product]) {
+        let Some(source) = self.spectrum_index_counter.checked_sub(1) else {
+            return;
+        };
+        for p in products {
+            self.product.append_value(&(source, None, self.product_index_counter, p));
+            self.product_index_counter += 1;
+        }
     }
 
     pub fn add_visitors_from(&mut self, visitors: SpectrumFieldVisitors) {

@@ -613,15 +613,9 @@ pub(crate) const TDF_T1_CURIE: CURIE = CURIE::new(ControlledVocabulary::Unknown,
 pub(crate) const TDF_T2_CURIE: CURIE = CURIE::new(ControlledVocabulary::Unknown, 1_000_009);
 pub(crate) const TDF_MZ_CAL_ID_CURIE: CURIE = CURIE::new(ControlledVocabulary::Unknown, 1_000_010);
 
-/// Converter-owned accessions for an isolation window's 1/K0 band (`cv/mzpeak.obo` MZP:1000006 /
-/// MZP:1000007). PSI-MS has no term for the mobility bounds of an isolation window (children of
-/// MS:1000792 / MS:1002892 checked at 4.1.259); the provisional MZP vocabulary is represented in
-/// this crate as `ControlledVocabulary::Unknown` CURIEs, which the vendored writer/reader render and
-/// parse as `MZP:` (see `mzpeak_prototyping::param::curie_to_string`). mzdata's own `Display` panics
-/// on `Unknown`, so these must never reach an mzdata writer un-demoted (`demote_mzp_params` in
-/// `main.rs` handles the mzML export).
-pub(crate) const MZP_IM_WINDOW_LOWER: CURIE = CURIE::new(ControlledVocabulary::Unknown, 1_000_006);
-pub(crate) const MZP_IM_WINDOW_UPPER: CURIE = CURIE::new(ControlledVocabulary::Unknown, 1_000_007);
+// Keep the exact 1/K0 bounds for selected-ion readers of existing files. The writer also
+// projects this interval into precursor isolation_window.parameters with PSI-MS terms.
+pub(crate) use mzpeak_prototyping::param::{MZP_IM_WINDOW_LOWER, MZP_IM_WINDOW_UPPER};
 pub(crate) const IM_WINDOW_LOWER_NAME: &str = "isolation window inverse reduced ion mobility lower limit";
 pub(crate) const IM_WINDOW_UPPER_NAME: &str = "isolation window inverse reduced ion mobility upper limit";
 
@@ -1369,10 +1363,8 @@ pub(crate) fn build_precursors(
                 // reader splitting at the midpoint between adjacent centres misplaces the
                 // boundary — measured 3.5% of the mobility axis on average, up to 10.3%, on a
                 // real dia-PASEF run. Emit the true bounds so readers never have to guess.
-                // Carried as MZP:1000006/7 (converter-owned provisional terms; PSI-MS has none
-                // for an isolation window's mobility bounds). The vendored writer/reader route
-                // every CURIE through `curie_to_string`/`parse_curie`, so the Unknown-CV
-                // representation is safe there; the mzML export demotes them to userParam.
+                // Keep the exact endpoints for old readers and portable mzML export.
+                // The mzPeak writer also records the interval under the precursor window.
                 add_isolation_mobility_band(
                     &mut ion,
                     mobility(w.scan_begin as f64),

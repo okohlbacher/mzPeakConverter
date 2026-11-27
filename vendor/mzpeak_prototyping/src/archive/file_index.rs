@@ -136,6 +136,9 @@ impl FileEntry {
             (EntityType::Spectrum, DataKind::SelectedIons) => {
                 super::MzPeakArchiveType::SpectrumMetadataSelectedIons
             }
+            (EntityType::Spectrum, DataKind::Products) => {
+                super::MzPeakArchiveType::SpectrumMetadataProducts
+            }
             (EntityType::Spectrum, DataKind::Peaks) => {
                 super::MzPeakArchiveType::SpectrumPeakDataArrays
             }
@@ -223,6 +226,7 @@ pub(crate) const fn entity_data_kind_to_archive_type(entity_type: &EntityType, d
                 DataKind::Scans => super::MzPeakArchiveType::SpectrumMetadataScans,
                 DataKind::Precursors => super::MzPeakArchiveType::SpectrumMetadataPrecursors,
                 DataKind::SelectedIons => super::MzPeakArchiveType::SpectrumMetadataSelectedIons,
+                DataKind::Products => super::MzPeakArchiveType::SpectrumMetadataProducts,
                 _ => super::MzPeakArchiveType::Other,
             },
             EntityType::Chromatogram => match data_kind {
@@ -301,6 +305,7 @@ impl From<super::MzPeakArchiveType> for FileEntry {
             super::MzPeakArchiveType::SpectrumMetadataScans => FileEntry::new(value.tag_file_suffix().into(), EntityType::Spectrum, DataKind::Scans),
             super::MzPeakArchiveType::SpectrumMetadataPrecursors => FileEntry::new(value.tag_file_suffix().into(), EntityType::Spectrum, DataKind::Precursors),
             super::MzPeakArchiveType::SpectrumMetadataSelectedIons => FileEntry::new(value.tag_file_suffix().into(), EntityType::Spectrum, DataKind::SelectedIons),
+            super::MzPeakArchiveType::SpectrumMetadataProducts => FileEntry::new(value.tag_file_suffix().into(), EntityType::Spectrum, DataKind::Products),
             super::MzPeakArchiveType::ChromatogramMetadataPrecursors => FileEntry::new(value.tag_file_suffix().into(), EntityType::Chromatogram, DataKind::Precursors),
             super::MzPeakArchiveType::ChromatogramMetadataSelectedIons => FileEntry::new(value.tag_file_suffix().into(), EntityType::Chromatogram, DataKind::SelectedIons),
             super::MzPeakArchiveType::ChromatogramMetadataProducts => FileEntry::new(value.tag_file_suffix().into(), EntityType::Chromatogram, DataKind::Products),

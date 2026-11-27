@@ -311,7 +311,7 @@ impl Header {
 }
 
 /// An attribute's value as mzdata reads it (entities resolved, whitespace normalised).
-fn value(e: &BytesStart, key: &[u8]) -> Option<String> {
+pub(crate) fn value(e: &BytesStart, key: &[u8]) -> Option<String> {
     e.attributes().flatten().find(|a| a.key.as_ref() == key).map(|a| {
         a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
             .map(|v| v.into_owned())

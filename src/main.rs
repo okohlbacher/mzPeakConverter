@@ -86,6 +86,7 @@ mod mis_registration;
 mod mzml_header;
 mod mzml_index;
 mod mzml_isolation;
+mod mzml_products;
 mod mzml_refs;
 mod mzml_unstated;
 mod mzml_wavelength;
@@ -2889,7 +2890,10 @@ fn convert_to_mzml(
     let source_cvs = scan_lane.then(|| mzml_refs::Header::read(&read_path).ok()).flatten().into_iter()
         .flat_map(mzml_refs::Header::extra_vocabularies)
         .map(mzml_header::Cv::from);
-    let mut w = mzdata::io::mzml::MzMLWriter::new(mzml_sink(&tmp, ims.then(mzml_header::Cv::ims).into_iter().chain(source_cvs), &run, contacts)?);
+    let mut products = if scan_lane { mzml_products::read(&read_path)? } else { Default::default() };
+    let queue = mzml_products::Queue::default();
+    let sink = mzml_sink(&tmp, ims.then(mzml_header::Cv::ims).into_iter().chain(source_cvs), &run, contacts)?;
+    let mut w = mzdata::io::mzml::MzMLWriter::new(Box::new(mzml_products::Splice::new(sink, queue.clone())) as Box<dyn Write>);
     w.copy_metadata_from(&reader);
     // The source's scan settings (an imaging run's grid and pixel size, an inclusion list): the
     // writer holds the list, but its metadata trait does not reach it, so `copy_metadata_from`
@@ -3001,6 +3005,9 @@ fn convert_to_mzml(
         }
         // By the type's axis, not `!is_mass_spectrum()`: mzdata tests a type's direct parents only,
         // so MS:1000789 and MS:1000790, which ARE mass spectra, would count as something else.
+        if let Some(p) = products.take(i, spec.id())? {
+            queue.borrow_mut().push_back((written, mzml_products::xml(&p)));
+        }
         let zeros = stated_by(spec.id());
         if spec.spectrum_type().is_some_and(|t| t.default_main_axis() == ArrayType::WavelengthArray) {
             mzml_unstated::mark_start_times(spec.description_mut(), zeros);
@@ -3013,6 +3020,7 @@ fn convert_to_mzml(
     if let (true, Some(a)) = (ran_out, tdf_points.as_mut()) {
         a.finish(None);
     }
+    product_report(&products, !ran_out)?;
     // The archive lane declares this as `bruker:out-of-window-points-dropped`; an mzML has no
     // transformations list, and its header was written before the first frame was read.
     if let Some(msg) = tdf_points.as_ref().and_then(bruker_native::FramePointAccount::warning) {
@@ -3055,6 +3063,21 @@ fn convert_to_mzml(
     write_source_chromatograms_mzml(&mut w, source_chroms.into_iter().chain(traces.into_iter().map(|t| t.chromatogram)))?;
 
     finish_mzml(w, tmp_guard, output)
+}
+
+/// After a lane's spectra: the products not handed to any spectrum. With a `MZPC_MAX_SPECTRA` cap
+/// (`capped`) those of the spectra left out are left out with them; otherwise one is a spectrum
+/// the lane never reached, and is refused rather than dropped.
+fn product_report(products: &mzml_products::Captured, capped: bool) -> Result<()> {
+    let (spectra, n) = products.left();
+    if n == 0 && spectra == 0 {
+        return Ok(());
+    }
+    if capped {
+        log::info!("{n} spectrum products of {spectra} spectra after the spectrum cap are not written");
+        return Ok(());
+    }
+    bail!("{n} spectrum products of {spectra} spectra the reader did not hand over were not written: refused")
 }
 
 /// The archive lane's rules for an imzML's scan settings ([`convert_file`]: the pixel-size rule,
@@ -3217,6 +3240,34 @@ fn filter_mzpeak_to_mzml(input: &Path, output: &Path, opts: &filter::FilterOpts)
     });
     let contents = archived.file_description().contents.clone();
     let scan_settings = archived.scan_settings().cloned().unwrap_or_default();
+    // The spectra's SRM/MRM products (`spectra_metadata_products`), by the spectrum's index;
+    // whatever a row states beyond the window an mzML product holds is refused, not dropped.
+    let stored_products = reader.spectrum_products().with_context(|| format!("reading the spectrum products of {}", input.display()))?;
+    if !stored_products.uninterpreted.is_empty() {
+        bail!(
+            "{}: its spectrum products state {} beside the isolation window, which an mzML <product> cannot hold here: refused",
+            input.display(),
+            stored_products.uninterpreted.join(", ")
+        );
+    }
+    let mut products_by_spectrum: std::collections::BTreeMap<u64, Vec<mzml_products::Window>> = Default::default();
+    for r in &stored_products.rows {
+        if let Some(parent) = r.precursor_index {
+            bail!(
+                "{}: a product of spectrum {} names precursor {parent}; an mzML <product> belongs to its spectrum and \
+                 cannot name one: refused",
+                input.display(),
+                r.source_index
+            );
+        }
+        let target = r.target.ok_or_else(|| anyhow!("{}: a product of spectrum {} has no isolation window target: refused", input.display(), r.source_index))?;
+        let offsets = match (r.lower_offset, r.upper_offset) {
+            (Some(l), Some(u)) => Some((l, u)),
+            (None, None) => None,
+            _ => bail!("{}: a product of spectrum {} has one isolation window offset without the other: refused", input.display(), r.source_index),
+        };
+        products_by_spectrum.entry(r.source_index).or_default().push(mzml_products::Window { target, offsets });
+    }
     // The imaging vocabulary as the archive declares it; an archive that states imaging terms
     // without declaring it — in its file content, in its scan settings, or as the pixel positions
     // of an archive marked as imaging (`metadata.imaging`), which the reader hands over as
@@ -3238,7 +3289,9 @@ fn filter_mzpeak_to_mzml(input: &Path, output: &Path, opts: &filter::FilterOpts)
         .filter_map(|cv| cv["id"].as_str())
         .filter(|id| !matches!(*id, "MS" | "UO" | "IMS" | "MZP"))
         .filter_map(|id| mzml_header::Cv::from_cv_list(cv_list, id));
-    let mut w = mzdata::io::mzml::MzMLWriter::new(mzml_sink(&tmp, ims.into_iter().chain(extra_cvs), &run, contacts)?);
+    let queue = mzml_products::Queue::default();
+    let sink = mzml_sink(&tmp, ims.into_iter().chain(extra_cvs), &run, contacts)?;
+    let mut w = mzdata::io::mzml::MzMLWriter::new(Box::new(mzml_products::Splice::new(sink, queue.clone())) as Box<dyn Write>);
     w.copy_metadata_from(&archived);
     w.scan_settings = scan_settings;
     // The archive itself is a source of this file too: listed after the files it lists, with its
@@ -3312,9 +3365,12 @@ fn filter_mzpeak_to_mzml(input: &Path, output: &Path, opts: &filter::FilterOpts)
     // there no spectrum gets a `scan start time` nobody stated (all 1,196 of the Thaliana run's).
     let untimed = reader.file_index().metadata.get("imaging").is_some_and(imaging::states_no_time);
     let stated = if untimed { mzml_unstated::Zeros::NONE } else { mzml_unstated::Zeros::TIME };
-    for item in &items {
+    for (position, item) in items.iter().enumerate() {
         match *item {
             ExportItem::Mass(i) => {
+                if let Some(p) = products_by_spectrum.get(&(i as u64)) {
+                    queue.borrow_mut().push_back((position, mzml_products::xml(p)));
+                }
                 let mut spec = reader
                     .get_spectrum_by_index(i)
                     .ok_or_else(|| anyhow!("spectrum {i} vanished between metadata and data passes"))?;
@@ -5963,6 +6019,8 @@ fn convert_file(
 
     let mut n = 0usize;
     let cap = max_spectra();
+    // The spectra's SRM/MRM products, which mzdata reads and drops ([`mzml_products`]).
+    let mut products = if scan_lane { mzml_products::read(read_path)? } else { Default::default() };
     let mut ms1 = Ms1Chroms::default();
     // The fidelity block's source side: points and, for mzML and imzML (whose arrays arrive at
     // their declared binary types), the numeric types.
@@ -6096,10 +6154,16 @@ fn convert_file(
         if let Some(a) = tdf_points.as_mut() {
             source_tally.add_not_handed_over(a.observe(entry.id(), counted));
         }
+        let own_products = products.take(n, entry.id())?;
         writer.write_spectrum(&entry)?;
+        if let Some(p) = own_products {
+            let p: Vec<_> = p.iter().map(mzml_products::Window::product).collect();
+            writer.spectrum_entry_buffer_mut().append_products(&p);
+        }
         n += 1;
     }
     log::debug!("wrote {n} spectra");
+    product_report(&products, cap.is_some() && !ran_out)?;
     if ms_level_raised > 0 {
         log::warn!(
             "{ms_level_raised} spectra typed MS1 spectrum (MS:1000579) state ms level 0; written with ms_level 1, declared \

@@ -1419,6 +1419,97 @@ impl<
         MzPeakMassSpectrumFacet(self, CacheBuffer::with_max_size(0)).get_metadata(index)
     }
 
+    /// VENDORED PATCH (mzPeakConverter, Draft 6): the spectrum SRM/MRM products
+    /// (`spectra_metadata_products.parquet`) row by row, in table order; empty when the archive has
+    /// none. mzdata's `SpectrumDescription` has no products, so they are handed over beside the
+    /// spectra. The window is read as stored (target and offsets, no bounds arithmetic). Whatever a
+    /// row states that these fields do not hold — a non-empty `parameters` list, a column this
+    /// reader does not know with a value in it — is named in `uninterpreted`, for the caller to
+    /// refuse rather than drop.
+    pub fn spectrum_products(&mut self) -> io::Result<SpectrumProducts> {
+        use arrow::array::{Array, AsArray, ListArray, LargeListArray, StructArray};
+        use arrow::datatypes::{DataType, Float64Type, UInt64Type};
+        let mut out = SpectrumProducts::default();
+        let builder = match self.handle.spectra_metadata_products() {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(e),
+        };
+        let u64s = |c: Option<&arrow::array::ArrayRef>| -> io::Result<Option<arrow::array::UInt64Array>> {
+            c.map(|c| arrow::compute::cast(c, &DataType::UInt64).map(|a| a.as_primitive::<UInt64Type>().clone()))
+                .transpose()
+                .map_err(io::Error::other)
+        };
+        let f64s = |c: Option<&arrow::array::ArrayRef>| -> io::Result<Option<arrow::array::Float64Array>> {
+            c.map(|c| arrow::compute::cast(c, &DataType::Float64).map(|a| a.as_primitive::<Float64Type>().clone()))
+                .transpose()
+                .map_err(io::Error::other)
+        };
+        let mut note = |name: String| {
+            if !out.uninterpreted.contains(&name) {
+                out.uninterpreted.push(name);
+            }
+        };
+        let mut rows = Vec::new();
+        for batch in builder.build()? {
+            let batch = batch.map_err(io::Error::other)?;
+            let source = u64s(batch.column_by_name("source_index"))?
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "spectrum products: no source_index column"))?;
+            let precursor = u64s(batch.column_by_name("precursor_index"))?;
+            let product = u64s(batch.column_by_name("product_index"))?;
+            let window: Option<&StructArray> = batch.column_by_name("isolation_window").and_then(|c| c.as_struct_opt());
+            let child = |n: &str| window.and_then(|w| w.column_by_name(n)).cloned();
+            let target = f64s(child("isolation_window_target").as_ref())?;
+            let lower = f64s(child("isolation_window_lower_offset").as_ref())?;
+            let upper = f64s(child("isolation_window_upper_offset").as_ref())?;
+            let non_empty = |c: &arrow::array::ArrayRef, r: usize| -> bool {
+                if c.is_null(r) {
+                    return false;
+                }
+                if let Some(l) = c.as_any().downcast_ref::<ListArray>() {
+                    l.value_length(r) > 0
+                } else if let Some(l) = c.as_any().downcast_ref::<LargeListArray>() {
+                    l.value_length(r) > 0
+                } else {
+                    true
+                }
+            };
+            for (name, col) in batch.schema().fields().iter().zip(batch.columns()) {
+                if !matches!(name.name().as_str(), "source_index" | "precursor_index" | "product_index" | "isolation_window") {
+                    if (0..col.len()).any(|r| non_empty(col, r)) {
+                        note(name.name().clone());
+                    }
+                }
+            }
+            if let Some(w) = window {
+                for (f, col) in w.fields().iter().zip(w.columns()) {
+                    if !matches!(f.name().as_str(), "isolation_window_target" | "isolation_window_lower_offset" | "isolation_window_upper_offset")
+                        && (0..col.len()).any(|r| w.is_valid(r) && non_empty(col, r))
+                    {
+                        note(format!("isolation_window.{}", f.name()));
+                    }
+                }
+            }
+            let opt = |a: &Option<arrow::array::Float64Array>, r: usize| a.as_ref().filter(|a| a.is_valid(r)).map(|a| a.value(r));
+            for r in 0..batch.num_rows() {
+                if source.is_null(r) {
+                    note("source_index (null)".into());
+                    continue;
+                }
+                rows.push(SpectrumProduct {
+                    source_index: source.value(r),
+                    precursor_index: precursor.as_ref().filter(|a| a.is_valid(r)).map(|a| a.value(r)),
+                    product_index: product.as_ref().filter(|a| a.is_valid(r)).map(|a| a.value(r)),
+                    target: opt(&target, r),
+                    lower_offset: opt(&lower, r),
+                    upper_offset: opt(&upper, r),
+                });
+            }
+        }
+        out.rows = rows;
+        Ok(out)
+    }
+
     /// Read load descriptive metadata for the chromatogram trace at `index`
     pub fn get_chromatogram_metadata(
         &mut self,
@@ -3062,4 +3153,24 @@ fn restore_processing_references(
             array.set_data_processing_reference(Some(reference));
         }
     }
+}
+
+/// VENDORED PATCH (mzPeakConverter, Draft 6): one row of `spectra_metadata_products.parquet`, as
+/// stored ([`MzPeakReader::spectrum_products`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpectrumProduct {
+    pub source_index: u64,
+    pub precursor_index: Option<u64>,
+    pub product_index: Option<u64>,
+    pub target: Option<f64>,
+    pub lower_offset: Option<f64>,
+    pub upper_offset: Option<f64>,
+}
+
+/// The spectrum products of an archive, and what its rows state that [`SpectrumProduct`] does not
+/// hold.
+#[derive(Debug, Clone, Default)]
+pub struct SpectrumProducts {
+    pub rows: Vec<SpectrumProduct>,
+    pub uninterpreted: Vec<String>,
 }
