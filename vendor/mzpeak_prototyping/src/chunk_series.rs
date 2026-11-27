@@ -164,13 +164,12 @@ impl ChunkingStrategy {
     /// Given the name of the main axis for this chunk, generate all extra [`arrow::datatypes::Field`]
     /// instances needed to populate the schema to include this chunk type.
     pub fn extra_arrays(&self, main_axis_name: &BufferName) -> Vec<Field> {
+        let name = main_axis_name.clone().with_sorting_rank(None);
         match self {
             ChunkingStrategy::Basic { chunk_size: _ } => vec![],
             ChunkingStrategy::Delta { chunk_size: _ } => vec![],
             ChunkingStrategy::NumpressLinear { chunk_size: _ } => {
-                let name = main_axis_name
-                    .clone()
-                    .with_format(BufferFormat::ChunkTransform)
+                let name = name.with_format(BufferFormat::ChunkTransform)
                     .with_transform(Some(BufferTransform::NumpressLinear));
 
                 let bytes = Field::new(
@@ -187,7 +186,7 @@ impl ChunkingStrategy {
             } => {
                 vec![
                     BufferTransformEncoder(BufferTransform::GridEncoding, None)
-                        .to_field(main_axis_name),
+                        .to_field(&name),
                 ]
             }
         }
@@ -365,24 +364,34 @@ impl ChunkingStrategy {
                 Arc::new(array.slice(1, array.len().saturating_sub(1)).clone()),
             ),
             ChunkingStrategy::Delta { chunk_size: _ } => {
-                (start, end, Arc::new(null_delta_encode(array)))
+                let deltas = null_delta_encode(array);
+                let start_value = <T::Native as NumCast>::from(start).unwrap();
+                let mut previous = start_value;
+                let mut decoded_end = start_value;
+                for delta in deltas.iter() {
+                    if let Some(delta) = delta {
+                        previous = delta + previous;
+                        decoded_end = previous;
+                    } else {
+                        previous = <T::Native as num_traits::Zero>::zero();
+                    }
+                }
+                (start, decoded_end.to_f64().unwrap(), Arc::new(deltas))
             }
             ChunkingStrategy::NumpressLinear { chunk_size: _ } => {
-                let bytes_of = if matches!(array.data_type(), DataType::Float64) {
-                    let array: &PrimitiveArray<Float64Type> =
-                        array.as_any().downcast_ref().unwrap();
-                    let fp = numpress_rs::optimal_scaling(array.values());
-                    numpress_rs::numpress_compress(array.values(), fp).unwrap()
+                let converted;
+                let values = if let Some(array) = array.as_any().downcast_ref::<Float64Array>() {
+                    array.values().as_ref()
                 } else {
-                    let values: Vec<_> = array
-                        .iter()
-                        .map(|v| v.and_then(|v| v.to_f64()).unwrap_or_default())
-                        .collect();
-                    let fp = numpress_rs::optimal_scaling(&values);
-                    numpress_rs::numpress_compress(&values, fp).unwrap()
+                    converted = array.values().iter().map(|v| v.to_f64().unwrap()).collect::<Vec<_>>();
+                    &converted
                 };
-                let array = Arc::new(UInt8Array::from(bytes_of));
-                (start, end, array)
+                let scaling = numpress_rs::optimal_scaling(values);
+                let scaling = if scaling.is_finite() && scaling > 0.0 { scaling } else { 1.0 };
+                let bytes = numpress_rs::numpress_compress(values, scaling).unwrap();
+                let decoded = numpress_rs::numpress_decompress(&bytes).unwrap();
+                let stored = |v| <T::Native as NumCast>::from(v).unwrap().to_f64().unwrap();
+                (stored(decoded[0]), stored(decoded[decoded.len() - 1]), Arc::new(UInt8Array::from(bytes)))
             }
             ChunkingStrategy::Grid {
                 chunk_size: _,
@@ -391,7 +400,8 @@ impl ChunkingStrategy {
                 let grid = grid.as_ref().unwrap();
                 let part =
                     BufferTransformEncoder::encode_grid::<T>(array, grid, DataType::UInt32, true);
-                (start, end, part)
+                let stored = |v| <T::Native as NumCast>::from(grid.from_index(grid.to_index(v))).unwrap().to_f64().unwrap();
+                (stored(start), stored(end), part)
             }
         }
     }
@@ -518,30 +528,26 @@ impl ChunkingStrategy {
                 DataType::UInt8 => {
                     let it = array.as_primitive::<UInt8Type>();
                     let buf = it.values();
-                    let data: Float64Array = numpress_rs::numpress_decompress(buf)
-                        .unwrap()
-                        .into_iter()
-                        .map(|v| if v == 0.0 { None } else { Some(v) })
-                        .collect();
-                    if let Some(delta_model) = delta_model {
-                        if data.null_count() > 0 {
-                            let data = fill_nulls_for(&data, delta_model);
-                            match accumulator.dtype() {
-                                BinaryDataArrayType::Float64 => {
-                                    accumulator.extend(&data).unwrap();
-                                }
-                                BinaryDataArrayType::Float32 => {
-                                    for v in data {
-                                        accumulator.push(v as f32).unwrap();
-                                    }
-                                }
-                                _ => unimplemented!(),
-                            }
-                        } else {
-                            accumulator.extend(data.values()).unwrap();
-                        }
+                    let raw = numpress_rs::numpress_decompress(buf).unwrap();
+                    // Older writers could use zeros as null markers inside Numpress payloads.
+                    let data = if let Some(model) = delta_model
+                        && raw.iter().skip(1).take(raw.len().saturating_sub(2)).any(|v| *v == 0.0)
+                    {
+                        let marked: Float64Array = raw.iter().enumerate().map(|(i, &v)| {
+                            (v != 0.0 || i == 0 || i + 1 == raw.len()).then_some(v)
+                        }).collect();
+                        fill_nulls_for(&marked, model)
                     } else {
-                        accumulator.extend(data.values()).unwrap();
+                        raw
+                    };
+                    match accumulator.dtype() {
+                        BinaryDataArrayType::Float64 => accumulator.extend(&data).unwrap(),
+                        BinaryDataArrayType::Float32 => {
+                            for &v in &data {
+                                accumulator.push(v as f32).unwrap();
+                            }
+                        }
+                        _ => unimplemented!(),
                     }
                     data.len()
                 }
@@ -1373,33 +1379,25 @@ impl ArrowArrayChunk {
             b.append_value(chunk.series_index);
             visited.insert(field_i);
             field_i += 1;
-            let b = this_builder
-                .field_builder::<Float64Builder>(field_i)
-                .unwrap();
-            b.append_value(chunk.chunk_start);
-            visited.insert(field_i);
-            field_i += 1;
-            let b = this_builder
-                .field_builder::<Float64Builder>(field_i)
-                .unwrap();
-            b.append_value(chunk.chunk_end);
-            visited.insert(field_i);
-            field_i += 1;
+            for bound in [chunk.chunk_start, chunk.chunk_end] {
+                match this_schema.field(field_i).data_type() {
+                    DataType::Int32 => this_builder.field_builder::<Int32Builder>(field_i).unwrap().append_value(bound as i32),
+                    DataType::Float32 => this_builder.field_builder::<Float32Builder>(field_i).unwrap().append_value(bound as f32),
+                    DataType::Float64 => this_builder.field_builder::<Float64Builder>(field_i).unwrap().append_value(bound),
+                    dtype => unreachable!("unsupported chunk bound type {dtype}"),
+                }
+                visited.insert(field_i);
+                field_i += 1;
+            }
 
             let b: &mut LargeListBuilder<Box<dyn ArrayBuilder>> =
                 this_builder.field_builder(field_i).unwrap();
 
-            // These encodings aren't written into the `chunk_values` array
-            if matches!(
+            // Grid and Numpress store their payload in the transform column.
+            if !matches!(
                 chunk.chunk_encoding,
-                ChunkingStrategy::NumpressLinear { chunk_size: _ }
-                    | ChunkingStrategy::Grid {
-                        chunk_size: _,
-                        grid: _
-                    }
+                ChunkingStrategy::NumpressLinear { .. } | ChunkingStrategy::Grid { .. }
             ) {
-                b.append_null();
-            } else {
                 macro_rules! primitive_builder {
                     ($builder:ty) => {
                         let inner = b.values().as_any_mut().downcast_mut::<$builder>().unwrap();
@@ -1427,8 +1425,8 @@ impl ArrowArrayChunk {
                         )
                     }
                 }
-                b.append(true);
             }
+            b.append(true);
 
             visited.insert(field_i);
             field_i += 1;
@@ -1537,13 +1535,12 @@ impl ArrowArrayChunk {
         include_time: bool,
     ) -> Schema {
         let base_name = self.chunk_axis.clone();
-        let mut bounds_name = base_name.clone();
-        bounds_name.dtype = BinaryDataArrayType::Float64;
-        let (start, end) = bounds_name.make_bounds_fields().unwrap();
+        let (start, end) = base_name.make_bounds_fields().unwrap();
         let field_meta = base_name.as_field_metadata();
         let chunk_encoding_meta = base_name
             .clone()
             .with_format(BufferFormat::ChunkEncoding)
+            .with_sorting_rank(None)
             .as_field_metadata();
         let mut fields_of = vec![
             buffer_context.index_field(),
@@ -1623,7 +1620,7 @@ impl ArrowArrayChunk {
             .map(&main_axis)
             .with_format(BufferFormat::Chunk)
             .with_priority(Some(BufferPriority::Primary))
-            .with_sorting_rank(Some(0));
+            .with_sorting_rank(Some(1));
 
         // Ensure that non-hashing properties of [`BufferName`] propagate from the
         // schema down to physical arrays constructed. Also propagate any transformations
@@ -1680,18 +1677,17 @@ impl ArrowArrayChunk {
             }
         }
 
-        let empty_main_axis = match arrays.get(&main_axis.array_type) {
-            Some(v) => v.raw_len() == 0,
-            None => true,
-        };
+        let main_axis_len = arrays
+            .get(&main_axis.array_type)
+            .map(|axis| axis.data_len())
+            .transpose()?
+            .unwrap_or_default();
 
-        if empty_main_axis {
-            for arr in arrays
-                .iter()
-                .filter_map(|(_, arr)| (arr.raw_len() > 0).then(|| arr))
-            {
-                guard_not_signal_array(&arr.name);
-                auxiliary_arrays.push(AuxiliaryArray::from_data_array(arr)?);
+        if main_axis_len == 0 {
+            for (_, arr) in arrays.iter() {
+                if arr.data_len()? != 0 {
+                    auxiliary_arrays.push(AuxiliaryArray::from_data_array(arr)?);
+                }
             }
             return Ok((Vec::new(), auxiliary_arrays, 0));
         }
@@ -1706,6 +1702,10 @@ impl ArrowArrayChunk {
             .flatten();
 
         for (_, arr) in arrays.iter() {
+            if arr.data_len()? != main_axis_len {
+                auxiliary_arrays.push(AuxiliaryArray::from_data_array(arr)?);
+                continue;
+            }
             let name = BufferName::from_data_array(main_axis.context, arr);
             let buffer_name0 = if name.array_type == main_axis.array_type {
                 main_axis.clone().with_format(BufferFormat::Chunk)
@@ -1902,62 +1902,49 @@ impl ArrowArrayChunk {
             _ => unimplemented!("{}", main_axis),
         };
 
+        let axis_at = |index| {
+            if index >= main_axis_array.len() || main_axis_array.is_null(index) {
+                return None;
+            }
+            Some(match main_axis_array.data_type() {
+                DataType::Float32 => main_axis_array.as_primitive::<Float32Type>().value(index) as f64,
+                DataType::Float64 => main_axis_array.as_primitive::<Float64Type>().value(index),
+                _ => unreachable!(),
+            })
+        };
         for step in steps {
             let slice = main_axis_array.slice(step.start, step.end - step.start);
-            let ((chunk_start, chunk_end, chunk_values), chunk_encoding) =
-                match array_to_arrow_type(main_axis.dtype) {
-                    DataType::Float32 => {
-                        if chunk_encoding.is_grid() {
-                            let grid = chunk_encoding.grid().or(main_axis_grid.as_ref()).cloned();
-                            if grid.is_some() {
-                                let chunk_encoding = chunk_encoding.with_grid(grid);
-                                (
-                                    chunk_encoding
-                                        .encode_arrow(slice.as_primitive::<Float32Type>()),
-                                    chunk_encoding,
-                                )
-                            } else {
-                                let chunk_encoding = chunk_encoding.basic();
-                                (
-                                    chunk_encoding
-                                        .encode_arrow(slice.as_primitive::<Float32Type>()),
-                                    chunk_encoding,
-                                )
-                            }
-                        } else {
-                            (
-                                chunk_encoding.encode_arrow(slice.as_primitive::<Float32Type>()),
-                                chunk_encoding.clone(),
-                            )
-                        }
-                    }
-                    DataType::Float64 => {
-                        if chunk_encoding.is_grid() {
-                            let grid = chunk_encoding.grid().or(main_axis_grid.as_ref()).cloned();
-                            if grid.is_some() {
-                                let chunk_encoding = chunk_encoding.with_grid(grid);
-                                (
-                                    chunk_encoding
-                                        .encode_arrow(slice.as_primitive::<Float64Type>()),
-                                    chunk_encoding,
-                                )
-                            } else {
-                                let chunk_encoding = chunk_encoding.basic();
-                                (
-                                    chunk_encoding
-                                        .encode_arrow(slice.as_primitive::<Float64Type>()),
-                                    chunk_encoding,
-                                )
-                            }
-                        } else {
-                            (
-                                chunk_encoding.encode_arrow(slice.as_primitive::<Float64Type>()),
-                                chunk_encoding.clone(),
-                            )
-                        }
-                    }
-                    _ => unimplemented!("{}", main_axis),
-                };
+            let encode = |strategy: &ChunkingStrategy| match slice.data_type() {
+                DataType::Float32 => strategy.encode_arrow(slice.as_primitive::<Float32Type>()),
+                DataType::Float64 => strategy.encode_arrow(slice.as_primitive::<Float64Type>()),
+                _ => unreachable!(),
+            };
+            let mut encoding = if slice.null_count() > 0
+                && matches!(chunk_encoding, ChunkingStrategy::Grid { .. } | ChunkingStrategy::NumpressLinear { .. })
+            {
+                chunk_encoding.as_delta()
+            } else if chunk_encoding.is_grid() {
+                match chunk_encoding.grid().or(main_axis_grid.as_ref()) {
+                    Some(grid) => chunk_encoding.with_grid(Some(grid.clone())),
+                    None => chunk_encoding.basic(),
+                }
+            } else {
+                chunk_encoding.clone()
+            };
+            let mut encoded = encode(&encoding);
+            // Adjacent Numpress chunks have independent scaling factors. A narrow gap
+            // can vanish or reverse after rounding, so keep such boundary chunks exact.
+            if matches!(encoding, ChunkingStrategy::NumpressLinear { .. }) {
+                let lower = step.start.checked_sub(1).and_then(axis_at).zip(axis_at(step.start));
+                let upper = axis_at(step.end - 1).zip(axis_at(step.end));
+                if lower.is_some_and(|(prev, first)| encoded.0 < prev.midpoint(first))
+                    || upper.is_some_and(|(last, next)| encoded.1 > last.midpoint(next))
+                {
+                    encoding = encoding.basic();
+                    encoded = encode(&encoding);
+                }
+            }
+            let (chunk_start, chunk_end, chunk_values) = encoded;
 
             let mut chunk_arrays: HashMap<BufferName, ArrayRef> = Default::default();
             for (k, v) in arrow_arrays
@@ -1997,7 +1984,7 @@ impl ArrowArrayChunk {
                 chunk_end,
                 main_axis.clone(),
                 chunk_values,
-                chunk_encoding,
+                encoding,
                 chunk_arrays,
             ));
         }
@@ -2510,11 +2497,11 @@ mod test {
         let starts = rendered
             .column_by_name("mz_chunk_start")
             .unwrap()
-            .as_primitive::<Float64Type>();
+            .as_primitive::<Float32Type>();
         let ends = rendered
             .column_by_name("mz_chunk_end")
             .unwrap()
-            .as_primitive::<Float64Type>();
+            .as_primitive::<Float32Type>();
         let bytes_array_list = rendered
             .column_by_name("mz_numpress_linear_bytes")
             .unwrap()
@@ -2524,7 +2511,7 @@ mod test {
         let mut acc =
             DataArray::from_name_and_type(&ArrayType::MZArray, BinaryDataArrayType::Float64);
 
-        strategy.decode_arrow(&block, starts.value(0), ends.value(0), &mut acc, None);
+        strategy.decode_arrow(&block, starts.value(0) as f64, ends.value(0) as f64, &mut acc, None);
 
         assert_eq!(acc.data_len().unwrap(), 1054);
         Ok(())

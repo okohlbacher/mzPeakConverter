@@ -119,7 +119,7 @@ fn an_archive_export_states_the_lists_the_archive_holds() {
         methods.iter().map(|meth| (meth.software_ref.clone(), meth.order)).collect()
     };
     assert_eq!(steps(&d), [("pwiz".to_string(), Some(2)), ("mzpeak-convert".to_string(), Some(3))]);
-    assert_eq!(steps(&a), [("pwiz".to_string(), Some(2)), ("mzpeak-convert".to_string(), Some(3)), ("mzpeak-convert".to_string(), Some(4))]);
+    assert_eq!(steps(&a), [("pwiz".to_string(), Some(1)), ("mzpeak-convert".to_string(), Some(2)), ("mzpeak-convert".to_string(), Some(3))]);
     let listed: Vec<&str> = a.data_processings.iter().map(|(id, _)| id.as_str()).collect();
     assert_eq!(listed, ["mzpeak_convert_to_mzml", "CompassXtract_x0020_processing", "pwiz_processing", "mzpeak_convert_conversion"]);
     // cvParams before userParams in every method, as the schema orders them.
@@ -268,7 +268,7 @@ fn a_direct_mzml_export_drops_the_references_that_name_nothing() {
     assert!(!log.contains("dropped references"), "the archive holds no reference that dangles: {log}");
     let a = read(&exported, "dangling_refs → mzPeak → mzML");
     assert_eq!(a.scan_configurations, m.scan_configurations);
-    assert_eq!(a.configurations[0].software_ref, None);
+    assert_eq!(a.configurations[0].software_ref.as_deref(), Some("software_not_stated"));
     assert_eq!(a.run["defaultSourceFileRef"], "sf1");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -366,7 +366,7 @@ fn a_step_repeated_with_the_same_options_is_in_the_chain_each_time() {
         assert_eq!(chain.len(), 5, "pwiz, conversion, filter, filter, export: {chain:?}");
         chain.iter().filter(|meth| meth.accessions.contains(&"MS:1001486".to_string())).map(|meth| meth.order).collect()
     };
-    assert_eq!(filters(&read(&p("f2.mzML"), "filtered twice alike → mzML")), [Some(4), Some(5)]);
+    assert_eq!(filters(&read(&p("f2.mzML"), "filtered twice alike → mzML")), [Some(3), Some(4)]);
     // Converted back and exported again, the chain's steps are not added a second time: the default
     // holds conversion, filter, filter and export, and each answers for one of the list's steps.
     convert(&p("f2.mzML"), &p("b.mzpeak"), &[]);
@@ -408,7 +408,7 @@ fn software_and_processing_ids_stay_unique_across_round_trips() {
     let default = m.spectrum_list_default.clone().flatten().unwrap();
     assert_eq!(default, "mzpeak_convert_to_mzml_2");
     let chain: Vec<Option<i64>> = m.data_processings.iter().find(|(id, _)| *id == default).unwrap().1.iter().map(|meth| meth.order).collect();
-    assert_eq!(chain, [Some(2), Some(3), Some(4), Some(5), Some(6)], "pwiz, conversion, export, conversion, export");
+    assert_eq!(chain, [Some(1), Some(2), Some(3), Some(4), Some(5)], "pwiz, conversion, export, conversion, export");
     assert_eq!(m.softwares.iter().filter(|(id, _)| id.starts_with("mzpeak-convert")).count(), 1, "{:?}", m.softwares);
 
     // A filter of a filter.
@@ -430,5 +430,75 @@ fn software_and_processing_ids_stay_unique_across_round_trips() {
     let chain = &m.data_processings.iter().find(|(id, _)| *id == default).unwrap().1;
     assert_eq!(chain.len(), 5, "pwiz, conversion, filter, filter, export: {chain:?}");
     assert!(chain[2].accessions.contains(&"MS:1001486".to_string()) && chain[3].accessions.contains(&"MS:1001486".to_string()), "{chain:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn draft6_processing_scopes_resolve_from_chromatogram_arrays_to_their_pipeline() {
+    use mzdata::params::ParamDescribed;
+    use mzdata::spectrum::ArrayType;
+    use mzpeak_prototyping::MzPeakReader;
+
+    let dir = scratch("processing-scopes");
+    let archive = dir.join("tiny.mzpeak");
+    convert(Path::new(TINY), &archive, &["--no-chromatograms"]);
+    let meta = index_metadata(&archive);
+    assert_eq!(meta["run"]["default_data_processing_id"], "pwiz_processing");
+    assert!(meta["run"].get("default_instrument_id").is_none());
+    assert_eq!(meta["run"]["default_instrument_configuration_id"], 0);
+
+    let mut reader = MzPeakReader::open(&archive).unwrap();
+    let tic = reader.get_chromatogram(0).unwrap();
+    assert!(tic.params().iter().any(|p| p.name == mzpeak_prototyping::param::ENTITY_PROCESSING_PARAM && p.value == "CompassXtract_x0020_processing"));
+    for kind in [ArrayType::TimeArray, ArrayType::IntensityArray] {
+        let entry = reader.metadata.chromatogram_array_indices().get(&kind).unwrap();
+        assert_eq!(entry.data_processing_id.as_deref(), Some("pwiz_processing"));
+        assert_eq!(tic.arrays.get(&kind).unwrap().data_processing_reference(), Some("pwiz_processing"));
+    }
+    for id in ["pwiz_processing", "CompassXtract_x0020_processing"] {
+        let methods = meta["data_processing_method_list"].as_array().unwrap()
+            .iter().find(|pipeline| pipeline["id"] == id).unwrap()["methods"].as_array().unwrap();
+        let orders: Vec<_> = methods.iter().map(|method| method["order"].as_u64().unwrap()).collect();
+        assert_eq!(orders, [1, 2]);
+        assert_eq!(methods[1]["software_reference"], "mzpeak-convert");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn extra_sample_vocabularies_keep_their_prefix_and_declaration() {
+    let dir = scratch("sample-vocabularies");
+    let source = dir.join("sample.mzML");
+    let archive = dir.join("sample.mzpeak");
+    let exported = dir.join("sample-back.mzML");
+    let xml = std::fs::read_to_string(DANGLING).unwrap()
+        .replace("<cvList count=\"2\">", "<cvList count=\"4\">")
+        .replace("</cvList>", concat!(
+            "<cv id=\"EFO\" fullName=\"Experimental Factor Ontology\" version=\"3.90.0\" URI=\"http://www.ebi.ac.uk/efo/releases/v3.90.0/efo.obo\"/>",
+            "<cv id=\"BTO\" fullName=\"BRENDA Tissue Ontology\" version=\"2021-10-26\" URI=\"http://purl.obolibrary.org/obo/bto/releases/2021-10-26/bto.owl\"/>",
+            "</cvList>"
+        ))
+        .replace("</fileDescription>", concat!(
+            "</fileDescription><sampleList count=\"1\"><sample id=\"S1\">",
+            "<cvParam cvRef=\"EFO\" accession=\"EFO:0000042\" name=\"experimental factor\" value=\"\"/>",
+            "<cvParam cvRef=\"BTO\" accession=\"BTO:0000759\" name=\"liver\" value=\"\"/>",
+            "</sample></sampleList>"
+        ));
+    std::fs::write(&source, xml).unwrap();
+    convert(&source, &archive, &[]);
+    let meta = index_metadata(&archive);
+    assert_eq!(meta["sample_list"][0]["parameters"][0]["accession"], "EFO:0000042");
+    assert_eq!(meta["sample_list"][0]["parameters"][1]["accession"], "BTO:0000759");
+    for (prefix, version) in [("EFO", "3.90.0"), ("BTO", "2021-10-26")] {
+        let cv = meta["cv_list"].as_array().unwrap().iter().find(|cv| cv["id"] == prefix).unwrap();
+        assert_eq!(cv["version"], version);
+        assert!(cv["uri"].as_str().unwrap().contains(version));
+    }
+    convert(&archive, &exported, &[]);
+    let mzml = header(&exported);
+    for prefix in ["EFO", "BTO"] {
+        assert!(mzml.contains(&format!("cv id=\"{prefix}\"")));
+        assert!(mzml.contains(&format!("cvRef=\"{prefix}\"")));
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

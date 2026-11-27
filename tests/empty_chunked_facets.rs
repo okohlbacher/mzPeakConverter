@@ -72,8 +72,8 @@ fn empty_spectrum_facets_of_a_chunked_archive_are_chunk_facets() {
         assert_eq!(rows, 0, "{name}: no signal, no rows");
         assert_eq!(index["prefix"], "chunk", "{name}");
         let formats: Vec<&str> = index["entries"].as_array().unwrap().iter().map(|e| e["buffer_format"].as_str().unwrap()).collect();
-        assert!(formats.iter().all(|f| f.starts_with("chunk_")), "{name}: a chunked file with {formats:?}");
-        for required in ["chunk_start", "chunk_end", "chunk_encoding", "chunk_values"] {
+        assert!(formats.iter().all(|f| *f == "index" || f.starts_with("chunk_")), "{name}: a chunked file with {formats:?}");
+        for required in ["index", "chunk_start", "chunk_end", "chunk_encoding", "chunk_values"] {
             assert_eq!(formats.iter().filter(|f| **f == required).count(), 1, "{name}: {required} in {formats:?}");
         }
         // Every entry names a column of the `chunk` struct, and every array column has an entry.
@@ -82,7 +82,12 @@ fn empty_spectrum_facets_of_a_chunked_archive_are_chunk_facets() {
         };
         let mut paths: Vec<String> = index["entries"].as_array().unwrap().iter().map(|e| e["path"].as_str().unwrap().to_string()).collect();
         let mut children: Vec<String> =
-            columns.iter().filter(|c| c.name() != "spectrum_index").map(|c| format!("chunk.{}", c.name())).collect();
+            columns.iter().map(|c| format!("chunk.{}", c.name())).collect();
+        assert_eq!(columns[0].name(), "spectrum_index");
+        let entity = index["entries"].as_array().unwrap().iter()
+            .find(|e| e["path"] == "chunk.spectrum_index").unwrap();
+        assert_eq!(entity["buffer_format"], "index");
+        assert_eq!(entity["sorting_rank"], 0);
         paths.sort();
         children.sort();
         assert_eq!(paths, children, "{name}");

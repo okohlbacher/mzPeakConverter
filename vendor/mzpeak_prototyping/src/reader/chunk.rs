@@ -145,7 +145,7 @@ impl ChunkDataCacheBlock {
             }
             _ => {
                 let mut bin_map = HashMap::new();
-                for v in self.array_indices.iter() {
+                for v in self.array_indices.iter().filter(|v| chunk_signal(v.buffer_format)) {
                     bin_map.insert(&v.name, v.as_buffer_name().as_data_array(0));
                 }
                 let mut out = BinaryArrayMap::new();
@@ -224,7 +224,7 @@ trait ChunkQuerySource {
 
         for entry in array_indices.iter() {
             match entry.buffer_format {
-                BufferFormat::Point => {}
+                BufferFormat::Point | BufferFormat::Index => {}
                 BufferFormat::ChunkBoundsStart => start_entry = Some(entry),
                 BufferFormat::ChunkBoundsEnd => end_entry = Some(entry),
                 BufferFormat::Chunk => values_entry = Some(entry),
@@ -506,10 +506,16 @@ fn coerce_bounds_array(arr: &ArrayRef) -> Vec<Option<f64>> {
     if let Some(arr) = arr.as_primitive_opt::<Float64Type>() {
         arr.iter().collect()
     } else if let Some(arr) = arr.as_primitive_opt::<Float32Type>() {
-        arr.iter().map(|v| v.map(|v| v as f64)).collect()
+        arr.iter().map(|v| v.map(f64::from)).collect()
+    } else if let Some(arr) = arr.as_primitive_opt::<Int32Type>() {
+        arr.iter().map(|v| v.map(f64::from)).collect()
     } else {
         unimplemented!("Bounds array of type {:?} not implemented", arr.data_type());
     }
+}
+
+fn chunk_signal(format: BufferFormat) -> bool {
+    matches!(format, BufferFormat::Chunk | BufferFormat::ChunkSecondary | BufferFormat::Point)
 }
 
 struct BufferNameCache<'a> {
@@ -804,18 +810,19 @@ impl<'a> ChunkDecoder<'a> {
         for (f, arr) in root.fields().iter().zip(root.columns()).skip(1) {
             let name = self.buffer_name_cache.get(f.name());
             match f.name().as_str() {
-                "chunk_encoding" => {
+                "chunk_encoding" if name.is_none() => {
                     chunk_encodings = AnyCURIEArray::try_from(arr).unwrap().to_vec();
                 }
-                s if s.ends_with("chunk_start") => {
+                s if name.is_none() && s.ends_with("chunk_start") => {
                     chunk_starts = coerce_bounds_array(arr);
                 }
-                s if s.ends_with("chunk_end") => {
+                s if name.is_none() && s.ends_with("chunk_end") => {
                     chunk_ends = coerce_bounds_array(arr);
                 }
                 _ => {
                     if let Some(name) = name {
                         match name.buffer_format {
+                            BufferFormat::Index => {}
                             BufferFormat::Chunk => {
                                 log::trace!(
                                     "Storing {name} with {:?} and {} entries",
@@ -1060,18 +1067,19 @@ impl<'a> ChunkScanDecoder<'a> {
             let name = self.buffer_name_cache.get(f.name());
 
             match f.name().as_str() {
-                "chunk_encoding" => {
+                "chunk_encoding" if name.is_none() => {
                     chunk_encodings = AnyCURIEArray::try_from(arr).unwrap().to_vec();
                 }
-                s if s.ends_with("chunk_start") => {
+                s if name.is_none() && s.ends_with("chunk_start") => {
                     chunk_starts = Some(coerce_bounds_array(arr));
                 }
-                s if s.ends_with("chunk_end") => {
+                s if name.is_none() && s.ends_with("chunk_end") => {
                     chunk_ends = Some(coerce_bounds_array(arr));
                 }
                 _ => {
                     if let Some(name) = name {
                         match name.buffer_format {
+                            BufferFormat::Index => {}
                             BufferFormat::Chunk => {
                                 log::trace!(
                                     "Storing {name} with {:?} and {} entries",
@@ -1530,7 +1538,7 @@ impl<T: ChunkReader + 'static> ChunkDataReader<T> {
             Self::decode_chunks(reader.flatten(), array_indices, delta_model)
         } else {
             let mut bin_map = BinaryArrayMap::new();
-            for k in array_indices.iter() {
+            for k in array_indices.iter().filter(|k| chunk_signal(k.buffer_format)) {
                 bin_map.add(k.as_buffer_name().as_data_array(0));
             }
             Ok(bin_map)
@@ -1622,7 +1630,7 @@ mod async_impl {
                 // Self::decode_chunks(reader.flatten(), spectrum_array_indices, delta_model)
             } else {
                 let mut bin_map = BinaryArrayMap::new();
-                for k in array_indices.iter() {
+                for k in array_indices.iter().filter(|k| chunk_signal(k.buffer_format)) {
                     bin_map.add(k.as_buffer_name().as_data_array(0));
                 }
                 Ok(bin_map)

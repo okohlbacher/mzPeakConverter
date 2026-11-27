@@ -412,7 +412,14 @@ impl FileIndex {
                     }
                 }
                 MS_RUN_KEY => {
-                    let run: MassSpectrometryRun = serde_json::from_value(val.clone())?;
+                    let mut wire = val.clone();
+                    if let Some(run) = wire.as_object_mut() {
+                        if let Some(id) = run.remove("default_instrument_configuration_id") {
+                            run.insert("default_instrument_id".into(), id);
+                        }
+
+                    }
+                    let run: MassSpectrometryRun = serde_json::from_value(wire)?;
                     *mz_metadata.run_description_mut().unwrap() = run;
                 }
                 _ => {}

@@ -507,7 +507,7 @@ impl ParquetIndexExtractor {
                         self.chromatograms.selected_ion_metadata_map =
                             Some(f.column_mapping.clone().into())
                     }
-                    crate::archive::DataKind::Products => todo!(),
+                    crate::archive::DataKind::Products => {},
                 },
                 crate::archive::EntityType::WavelengthSpectrum => {
                     let v = self.wavelength_spectra.get_or_insert_default();
@@ -664,21 +664,25 @@ pub(crate) fn load_indices_from<T: ArchiveSource>(
     handle: &mut ArchiveReader<T>,
 ) -> io::Result<(ReaderMetadata, QueryIndex)> {
     log::trace!("Loading indices");
-    let spectrum_data_reader = handle.spectrum_data()?;
-
     let mut this = ParquetIndexExtractor::default();
     this.load_metadata_mapping_from_index(handle.file_index());
 
-    log::trace!("Loading spectrum metadata indices");
-    let spectrum_metadata_reader = handle.spectrum_metadata()?;
-    this.load_spectrum_metadata_indices(&spectrum_metadata_reader);
-    let spectrum_id_index = build_id_index::<T>(spectrum_metadata_reader, SPECTRUM)?;
-    this.load_spectrum_metadata_scan_indices(&handle.spectrum_metadata_scans()?);
-    this.load_spectrum_metadata_precursor_indices(&handle.spectrum_metadata_precursors()?);
-    this.load_spectrum_metadata_selected_ion_indices(&handle.spectrum_metadata_selected_ions()?);
-
-    log::trace!("Loading spectrum data indices");
-    this.visit_spectrum_data_reader(spectrum_data_reader)?;
+    if let Ok(reader) = handle.spectrum_metadata() {
+        this.load_spectrum_metadata_indices(&reader);
+        this.spectra.id_index = build_id_index::<T>(reader, SPECTRUM)?;
+    }
+    if let Ok(reader) = handle.spectrum_metadata_scans() {
+        this.load_spectrum_metadata_scan_indices(&reader);
+    }
+    if let Ok(reader) = handle.spectrum_metadata_precursors() {
+        this.load_spectrum_metadata_precursor_indices(&reader);
+    }
+    if let Ok(reader) = handle.spectrum_metadata_selected_ions() {
+        this.load_spectrum_metadata_selected_ion_indices(&reader);
+    }
+    if let Ok(reader) = handle.spectrum_data() {
+        this.visit_spectrum_data_reader(reader)?;
+    }
 
     if let Ok(chromatogram_metadata_reader) = handle.chromatograms_metadata() {
         log::trace!("Loading chromatogram metadata indices");
@@ -721,8 +725,6 @@ pub(crate) fn load_indices_from<T: ArchiveSource>(
     if let Some(Ok(scans)) = handle.wavelength_spectrum_metadata_scans() {
         this.visit_wavelength_spectrum_metadata_scans_reader(scans)?;
     }
-
-    this.spectra.id_index = spectrum_id_index;
 
     if let Some(Ok(dat)) = handle.wavelength_spectrum_metadata() {
         let id_index = build_id_index::<T>(dat, "wavelength_spectrum")?;

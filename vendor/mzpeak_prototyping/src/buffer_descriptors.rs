@@ -252,6 +252,8 @@ impl BufferContextMethods for CustomBufferContext {
 /// is tied to how values are explicitly ordered elsewhere in the source code.
 #[derive(Default, Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub enum BufferFormat {
+    /// The unsigned entity index, shared by all layouts.
+    Index,
     /// A series of contiguous points
     #[default]
     Point,
@@ -277,6 +279,7 @@ impl BufferFormat {
     pub const fn prefix(&self) -> &'static str {
         match self {
             Self::Point => "point",
+            Self::Index => "",
             Self::Chunk
             | Self::ChunkSecondary
             | Self::ChunkBoundsStart
@@ -293,6 +296,7 @@ impl FromStr for BufferFormat {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_lowercase().as_str() {
             "point" => Ok(Self::Point),
+            "index" => Ok(Self::Index),
             "chunk_values" => Ok(Self::Chunk),
             "secondary_chunk" | "chunk_secondary" => Ok(Self::ChunkSecondary),
             "chunk_start" => Ok(Self::ChunkBoundsStart),
@@ -308,6 +312,7 @@ impl Display for BufferFormat {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             BufferFormat::Point => f.write_str("point"),
+            BufferFormat::Index => f.write_str("index"),
             BufferFormat::Chunk => f.write_str("chunk_values"),
             BufferFormat::ChunkSecondary => f.write_str("chunk_secondary"),
             BufferFormat::ChunkBoundsStart => f.write_str("chunk_start"),
@@ -933,10 +938,12 @@ impl BufferName {
         let start = self
             .clone()
             .with_format(BufferFormat::ChunkBoundsStart)
+            .with_sorting_rank(None)
             .to_field();
         let end = self
             .clone()
             .with_format(BufferFormat::ChunkBoundsEnd)
+            .with_sorting_rank(None)
             .to_field();
         Some((start, end))
     }
@@ -957,6 +964,9 @@ impl BufferName {
 
 impl Display for BufferName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.buffer_format == BufferFormat::Index {
+            return f.write_str(self.context.index_name());
+        }
         let tp_name = match &self.array_type {
             ArrayType::Unknown => Cow::Borrowed("unknown"),
             ArrayType::IndexArray => Cow::Borrowed("index"),
@@ -1003,6 +1013,7 @@ impl Display for BufferName {
         }
         if self.buffer_priority == Some(BufferPriority::Primary) {
             return match self.buffer_format {
+                BufferFormat::Index => unreachable!(),
                 BufferFormat::Point | BufferFormat::ChunkSecondary => {
                     write!(f, "{tp_name}")
                 }
@@ -1123,7 +1134,8 @@ pub struct SerializedArrayIndexEntry {
 
     #[serde(
         serialize_with = "opt_curie_serialize",
-        deserialize_with = "opt_curie_deserialize"
+        deserialize_with = "opt_curie_deserialize",
+        default
     )]
     pub unit: Option<CURIE>,
     #[serde(default)]
@@ -1169,7 +1181,7 @@ impl From<ArrayIndexEntry> for SerializedArrayIndexEntry {
             data_type: match value.data_type {
                 DataType::LargeBinary => BinaryDataArrayType::ASCII.curie().unwrap(),
                 DataType::Int32 => BinaryDataArrayType::Int32.curie().unwrap(),
-                DataType::Int64 => BinaryDataArrayType::Int64.curie().unwrap(),
+                DataType::Int64 | DataType::UInt64 => BinaryDataArrayType::Int64.curie().unwrap(),
                 DataType::Float32 => BinaryDataArrayType::Float32.curie().unwrap(),
                 DataType::Float64 => BinaryDataArrayType::Float64.curie().unwrap(),
                 _ => todo!("Cannot translate {:?} into CURIE", value.data_type),
@@ -1207,6 +1219,12 @@ impl From<SerializedArrayIndexEntry> for ArrayIndexEntry {
             .buffer_format
             .parse::<BufferFormat>()
             .unwrap_or(BufferFormat::Point);
+
+        let data_type = if buffer_format == BufferFormat::Index && data_type == DataType::Int64 {
+            DataType::UInt64
+        } else {
+            data_type
+        };
 
         let transform = value.transform.and_then(|t| {
             BufferTransform::from_curie(t).or_else(|| {
@@ -1392,14 +1410,14 @@ impl ArrayIndex {
     pub fn get(&self, key: &ArrayType) -> Option<&ArrayIndexEntry> {
         self.entries
             .iter()
-            .filter(|v| matches!(v.buffer_format, BufferFormat::Chunk | BufferFormat::Point))
+            .filter(|v| matches!(v.buffer_format, BufferFormat::Chunk | BufferFormat::Point | BufferFormat::Index))
             .find(|v| v.array_type == *key)
     }
 
     pub fn get_all(&self, key: &ArrayType) -> impl Iterator<Item = &ArrayIndexEntry> {
         self.entries
             .iter()
-            .filter(|v| matches!(v.buffer_format, BufferFormat::Chunk | BufferFormat::Point))
+            .filter(|v| matches!(v.buffer_format, BufferFormat::Chunk | BufferFormat::Point | BufferFormat::Index))
             .filter(|v| v.array_type == *key)
     }
 
@@ -1425,6 +1443,16 @@ impl ArrayIndex {
 
     pub fn push(&mut self, v: ArrayIndexEntry) {
         self.entries.push(v);
+    }
+
+    /// Apply constant processing references to the array columns that share them.
+    pub(crate) fn with_processing_references(mut self, references: &HashMap<ArrayType, Box<str>>) -> Self {
+        for entry in &mut self.entries {
+            if let Some(id) = references.get(&entry.array_type) {
+                entry.data_processing_id = Some(id.clone());
+            }
+        }
+        self
     }
 
     pub fn has_ion_mobility(&self) -> bool {

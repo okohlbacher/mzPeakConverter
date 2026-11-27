@@ -1533,7 +1533,7 @@ mod tests {
         let chunked = layout == "chunk";
         let meta = [("array_accession", INTENSITY_ARRAY), ("buffer_format", if chunked { "chunk_secondary" } else { "point" })];
         let dtype = if chunked { DataType::LargeList(std::sync::Arc::new(Field::new("item", dtype, true))) } else { dtype };
-        let intensity = Field::new("intensity", dtype, true).with_metadata(meta.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect());
+        let intensity = Field::new("intensity", dtype, true).with_metadata(meta.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<std::collections::HashMap<_, _>>());
         Schema::new(vec![Field::new(layout, DataType::Struct(vec![intensity].into()), true)])
     }
 

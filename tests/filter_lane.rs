@@ -373,6 +373,10 @@ fn the_rewrite_does_not_carry_an_mz_range_that_is_not_its_archives() {
     let stderr = String::from_utf8_lossy(&r.stderr);
     assert!(stderr.contains(&format!("{NOT_CARRIED}: spectra were filtered out")), "{stderr}");
 
+    let empty = dir.join("empty.mzpeak");
+    ok(&mzpc(&src, &empty, &["--ms-level", "3"]));
+    assert!(metadata(&empty).get("imaging").is_none());
+
     // A 0.17.0 archive: the array over every spectrum of the run. It is not reshaped.
     let legacy = dir.join("legacy.mzpeak");
     with_index(&src, &legacy, |index| index["metadata"]["imaging"]["mz_range"] = serde_json::json!([201.1, 208.3]));
@@ -384,6 +388,67 @@ fn the_rewrite_does_not_carry_an_mz_range_that_is_not_its_archives() {
     assert_eq!(m["filter"]["dropped_index_blocks"], serde_json::json!(["imaging.mz_range"]));
     let stderr = String::from_utf8_lossy(&r.stderr);
     assert!(stderr.contains(&format!("{NOT_CARRIED}: it is not the object")), "{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn manifest_resolves_unpacked_members_and_preserves_extensions() {
+    let dir = scratch("manifest");
+    let archive = convert(PDA_UV, &dir);
+    let unpacked = dir.join("unpacked");
+    std::fs::create_dir_all(unpacked.join("extensions")).unwrap();
+    let mut manifest: serde_json::Value = serde_json::from_slice(&member(&archive, "mzpeak_index.json")).unwrap();
+    let files = manifest["files"].as_array_mut().unwrap();
+    for entry in files.iter_mut() {
+        let name = entry["name"].as_str().unwrap();
+        let renamed = match name {
+            "spectra_metadata.parquet" => "chromatogram-shaped-name",
+            "chromatograms_data.parquet" => "trace",
+            "wavelength_spectra_metadata.parquet" => "uv",
+            "wavelength_spectra_metadata_scans.parquet" => "uv-scans",
+            "wavelength_spectra_data.parquet" => "uv-signal",
+            _ => name,
+        };
+        std::fs::write(unpacked.join(renamed), member(&archive, name)).unwrap();
+        entry["name"] = renamed.into();
+    }
+    let extension = "extensions/example.parquet";
+    std::fs::write(unpacked.join(extension), b"opaque").unwrap();
+    files.push(serde_json::json!({"name": extension, "entity_type": "future_entity", "data_kind": "future_kind", "custom": [1, 2],
+        "parameters": [{"name": "extension data", "accession": "EXT:archive-parameter"}]
+    }));
+    manifest["top_extension"] = serde_json::json!({"preserved": true});
+    manifest["metadata"]["meta_extension"] = serde_json::json!([1, 2, 3]);
+    let index_path = unpacked.join("mzpeak_index.json");
+    std::fs::write(&index_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+    let inspected = Command::new(env!("CARGO_BIN_EXE_mzpeak-convert")).arg(&unpacked).output().unwrap();
+    ok(&inspected);
+    assert!(String::from_utf8_lossy(&inspected.stdout).contains("spectra:       2"));
+    let output = dir.join("filtered.mzpeak");
+    ok(&mzpc(&unpacked, &output, &["--rt", "0.003-0.0055"]));
+    assert_eq!(table(&output, "uv").num_rows(), 3);
+    assert_eq!(table(&output, "chromatogram-shaped-name").num_rows(), 1);
+    let chromatogram_counts = column::<UInt64Array>(&table(&output, "chromatograms_metadata.parquet"), "number_of_data_points");
+    assert_eq!(chromatogram_counts.iter().flatten().sum::<u64>(), table(&output, "trace").num_rows() as u64);
+    assert_eq!(member(&output, extension), b"opaque");
+    let result: serde_json::Value = serde_json::from_slice(&member(&output, "mzpeak_index.json")).unwrap();
+    assert_eq!(result["top_extension"], manifest["top_extension"]);
+    assert_eq!(result["metadata"]["meta_extension"], manifest["metadata"]["meta_extension"]);
+    let entry = result["files"].as_array().unwrap().iter().find(|e| e["name"] == extension).unwrap();
+    assert_eq!(entry["entity_type"], "future_entity");
+    assert_eq!(entry["data_kind"], "future_kind");
+    assert_eq!(entry["custom"], serde_json::json!([1, 2]));
+    assert_eq!(entry["parameters"][0]["accession"], "EXT:archive-parameter");
+
+    let mzml = dir.join("filtered.mzML");
+    ok(&mzpc(&unpacked, &mzml, &["--rt", "0.003-0.0055"]));
+    assert_eq!(spectrum_ids(&mzml).len(), 4);
+    manifest["files"] = serde_json::json!([]);
+    std::fs::write(index_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    ok(&mzpc(&unpacked, &output, &["--ms-level", "1"]));
+    ok(&mzpc(&unpacked, &mzml, &["--ms-level", "1"]));
+    assert!(spectrum_ids(&mzml).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -404,49 +469,49 @@ fn a_per_scan_delta_archive_is_refused_on_both_lanes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A chromatogram's precursor names the spectrum it was selected from (`precursor_id`, the spectrum
-/// precursor's schema), and a spectrum filter that drops that spectrum drops the reference: the
-/// rewrite nulls it and the mzML export writes no `spectrumRef` to it. Both copied it as it was, and the
-/// export named a spectrum the file did not hold. tiny's `sic` trace is given a precursor naming
-/// `scan=21`, which has no time: `--rt 0.2-100` drops it, `--ms-level 1` keeps it and the reference.
+/// A Draft 6 chromatogram precursor points to another chromatogram.
 #[test]
-fn a_chromatogram_precursor_follows_the_spectrum_filter() {
+fn a_chromatogram_precursor_keeps_its_chromatogram_reference() {
+    use std::io::Write;
     let dir = scratch("chromatogram-ref");
-    // Inside the `sic` chromatogram, after every indexed offset but the index's own.
-    let text = String::from_utf8(std::fs::read(TINY).unwrap()).expect("tiny is ASCII, its offsets bytes");
-    let reference = " spectrumRef=\"scan=21\"";
-    assert_eq!(text.matches("<precursor>").count(), 1, "tiny's `sic` precursor is its only bare one");
-    let edited = text
-        .replace("<precursor>", &format!("<precursor{reference}>"))
-        .replace("<indexListOffset>24498<", &format!("<indexListOffset>{}<", 24498 + reference.len()));
-    let mzml = dir.join("tiny-chromatogram-ref.mzML");
-    std::fs::write(&mzml, edited).unwrap();
-    let src = dir.join("src.mzpeak");
-    ok(&mzpc(&mzml, &src, &[]));
-    let precursor_ids = |archive: &Path| -> Vec<Option<String>> {
-        let t = table(archive, "chromatograms_metadata_precursors.parquet");
-        column::<LargeStringArray>(&t, "precursor_id").iter().map(|v| v.map(str::to_string)).collect()
-    };
-    let chromatogram_refs = |mzml: &Path| -> Vec<String> {
-        let xml = std::fs::read_to_string(mzml).unwrap();
-        let list = &xml[xml.find("<chromatogramList").unwrap()..];
-        list.split("spectrumRef=\"").skip(1).map(|s| s.split('"').next().unwrap().to_string()).collect()
-    };
-    assert_eq!(precursor_ids(&src), [Some("scan=21".to_string())], "the source names scan=21");
-    for (tag, args, kept) in [("rt", ["--rt", "0.2-100"], false), ("ms1", ["--ms-level", "1"], true)] {
-        let archive = dir.join(format!("{tag}.mzpeak"));
-        ok(&mzpc(&src, &archive, &args));
-        assert_eq!(spectra_ids(&archive).contains(&"scan=21".to_string()), kept, "{tag}");
-        let want: Vec<Option<String>> = vec![kept.then(|| "scan=21".to_string())];
-        assert_eq!(precursor_ids(&archive), want, "{tag}: the rewrite");
-        let want: Vec<String> = want.into_iter().flatten().collect();
-        let direct = dir.join(format!("{tag}.mzML"));
-        ok(&mzpc(&src, &direct, &args));
-        assert_eq!(chromatogram_refs(&direct), want, "{tag}: the direct export");
-        let two_step = dir.join(format!("{tag}.two-step.mzML"));
-        ok(&mzpc(&archive, &two_step, &[]));
-        assert_eq!(chromatogram_refs(&two_step), want, "{tag}: the rewrite, exported");
+    let source = convert(TINY, &dir);
+    let chroms = column::<LargeStringArray>(&table(&source, "chromatograms_metadata.parquet"), "id");
+    let parent = chroms.value(1);
+    let name = "chromatograms_metadata_precursors.parquet";
+    let original = table(&source, name);
+    assert_eq!(original.num_rows(), 1);
+    let schema = original.schema();
+    let mut columns = original.columns().to_vec();
+    columns[schema.index_of("source_index").unwrap()] = std::sync::Arc::new(UInt64Array::from(vec![0u64]));
+    columns[schema.index_of("precursor_index").unwrap()] = std::sync::Arc::new(UInt64Array::from(vec![1u64]));
+    columns[schema.index_of("precursor_id").unwrap()] = std::sync::Arc::new(LargeStringArray::from(vec![parent]));
+    let replacement = RecordBatch::try_new(schema.clone(), columns).unwrap();
+    let mut bytes = Vec::new();
+    let mut parquet = parquet::arrow::ArrowWriter::try_new(&mut bytes, schema, None).unwrap();
+    parquet.write(&replacement).unwrap();
+    parquet.close().unwrap();
+
+    let edited = dir.join("chrom-refs.mzpeak");
+    let mut input = zip::ZipArchive::new(File::open(source).unwrap()).unwrap();
+    let mut output = zip::ZipWriter::new(File::create(&edited).unwrap());
+    for i in 0..input.len() {
+        let entry = input.by_index(i).unwrap();
+        if entry.name() == name {
+            output.start_file(name, zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)).unwrap();
+            output.write_all(&bytes).unwrap();
+        } else {
+            output.raw_copy_file(entry).unwrap();
+        }
     }
+    output.finish().unwrap();
+
+    let filtered = dir.join("filtered.mzpeak");
+    ok(&mzpc(&edited, &filtered, &["--ms-level", "1"]));
+    assert_ne!(spectra_ids(&edited), spectra_ids(&filtered));
+    let result = table(&filtered, name);
+    assert_eq!(indices(&result, "source_index"), [Some(0)]);
+    assert_eq!(indices(&result, "precursor_index"), [Some(1)]);
+    assert_eq!(column::<LargeStringArray>(&result, "precursor_id").value(0), parent);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -970,8 +1035,7 @@ fn an_archive_without_its_wavelength_arrays_still_exports() {
     let out = dir.join("f.mzML");
     let r = mzpc(&stripped, &out, &[]);
     ok(&r);
-    assert_eq!(spectrum_ids(&out), ["function=1 process=0 scan=1", "function=2 process=0 scan=1"]);
-    assert!(String::from_utf8_lossy(&r.stderr).contains("no wavelength_spectra_data.parquet"), "{}", String::from_utf8_lossy(&r.stderr));
+    assert_eq!(spectrum_ids(&out).len(), 10, "wavelength metadata can be exported without signal");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1311,7 +1375,7 @@ fn with_dictionary_columns(archive: &Path, dst: &Path, dictionary: &[(&str, &[&s
         drop(entry);
         let bytes = member(archive, &name);
         let builder = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes)).unwrap();
-        let schema = std::sync::Arc::new(builder.schema().as_ref().clone().with_metadata(Default::default()));
+        let schema = std::sync::Arc::new(builder.schema().as_ref().clone().with_metadata(std::collections::HashMap::new()));
         let kv: Vec<_> = builder
             .metadata()
             .file_metadata()

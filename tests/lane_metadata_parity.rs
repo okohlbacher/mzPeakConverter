@@ -494,7 +494,7 @@ fn surface(archive: &Path, dir: &Path) -> Surface {
 
     // --- run ----------------------------------------------------------------------------------
     if let Some(run) = meta.get("run") {
-        for f in ["default_instrument_id", "default_source_file_id", "default_data_processing_id"] {
+        for f in ["default_instrument_configuration_id", "default_source_file_id", "default_data_processing_id"] {
             s.insert(format!("run.{f}"), run.get(f).map(|v| v.to_string()).unwrap_or_else(|| "absent".into()));
         }
         // The INSTANT, in UTC, so a vendor-stated offset and ProteoWizard's host-zone shift are

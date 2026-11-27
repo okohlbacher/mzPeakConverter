@@ -15,3 +15,14 @@ Baseline: mzPeakConverter 0.18.0 (c4db6fc). Target: [HUPO-PSI mzPeak 0.9 Draft 6
 | Release | Run local regression tests and independent Draft 6 checks. Stage a representative multi-accession PXD corpus on IBMI and compare source and outputs, including rewrites and round trips. Record versions, accessions, command modes, failures and untested paths. Repeat independent adversarial review on the integrated candidate and rerun affected tests. |
 
 Track unresolved draft conflicts explicitly. In particular the contact rules disagree on dedicated fields and duplicate parameters. Treat optional provenance and SDRF conventions separately from Core requirements. A full-compliance claim requires demonstrated closure of the applicable mandatory requirements.
+
+## Contact metadata
+
+The file description schema requires writers to use `contact_name` and
+`contact_affiliation` instead of MS:1000586 and MS:1000590 parameters. The
+Draft 6 `contact_must` rule requires both accessions in
+`contacts[].parameters[]`. Both requirements cannot be met for the same
+contact. With `--keep-contact`, the converter writes stated names and
+affiliations in the dedicated fields, carries the remaining parameters,
+and uses the dedicated fields to restore mzML contact CV terms on export.
+A validator applying `contact_must` to these archives may reject the contact.

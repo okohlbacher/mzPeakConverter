@@ -122,7 +122,7 @@ fn an_archive_export_records_the_mzml_conversion() {
     assert_eq!(dp_ids(&m), [ours.as_str(), "CompassXtract_x0020_processing", "pwiz_processing", "mzpeak_convert_conversion"]);
     assert_eq!(
         methods(&m, &ours),
-        [("pwiz".to_string(), Some(2)), ("mzpeak-convert".to_string(), Some(3)), ("mzpeak-convert".to_string(), Some(4))]
+        [("pwiz".to_string(), Some(1)), ("mzpeak-convert".to_string(), Some(2)), ("mzpeak-convert".to_string(), Some(3))]
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

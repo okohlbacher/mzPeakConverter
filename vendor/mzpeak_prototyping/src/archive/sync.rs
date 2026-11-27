@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, prelude::*};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bytes::{Buf, Bytes};
@@ -145,7 +145,7 @@ fn file_options() -> SimpleFileOptions {
 /// A ZIP archive writer for writing mzPeak archives
 #[derive(Debug)]
 pub struct ZipArchiveWriter<W: Write + Send + Seek> {
-    archive_writer: ZipWriter<W>,
+    archive_writer: Option<ZipWriter<W>>,
     index: FileIndex,
     wrote_index: bool,
 }
@@ -160,19 +160,23 @@ impl<W: Write + Send + Seek> Drop for ZipArchiveWriter<W> {
 
 impl<W: Write + Send + Seek> Write for ZipArchiveWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.archive_writer.write(buf)
+        self.zip_mut().write(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.archive_writer.flush()
+        self.zip_mut().flush()
     }
 }
 
 impl<W: Write + Send + Seek> ZipArchiveWriter<W> {
+    fn zip_mut(&mut self) -> &mut ZipWriter<W> {
+        self.archive_writer.as_mut().expect("archive is open until finish consumes it")
+    }
+
     pub fn new(writer: W) -> Self {
         let archive_writer = ZipWriter::new(writer);
         Self {
-            archive_writer,
+            archive_writer: Some(archive_writer),
             index: Default::default(),
             wrote_index: false,
         }
@@ -180,7 +184,7 @@ impl<W: Write + Send + Seek> ZipArchiveWriter<W> {
 
     /// Start writing the file corresponding to [`MzPeakArchiveType::SpectrumDataArrays`].
     pub fn start_spectrum_data(&mut self) -> ZipResult<()> {
-        self.archive_writer.start_file(
+        self.zip_mut().start_file(
             MzPeakArchiveType::SpectrumDataArrays.tag_file_suffix(),
             file_options(),
         )?;
@@ -191,7 +195,7 @@ impl<W: Write + Send + Seek> ZipArchiveWriter<W> {
 
     /// Start writing the file corresponding to [`MzPeakArchiveType::SpectrumMetadata`].
     pub fn start_spectrum_metadata(&mut self) -> ZipResult<()> {
-        self.archive_writer.start_file(
+        self.zip_mut().start_file(
             MzPeakArchiveType::SpectrumMetadata.tag_file_suffix(),
             file_options(),
         )?;
@@ -202,7 +206,7 @@ impl<W: Write + Send + Seek> ZipArchiveWriter<W> {
 
     /// Start writing the file corresponding to [`MzPeakArchiveType::ChromatogramMetadata`].
     pub fn start_chromatogram_metadata(&mut self) -> ZipResult<()> {
-        self.archive_writer.start_file(
+        self.zip_mut().start_file(
             MzPeakArchiveType::ChromatogramMetadata.tag_file_suffix(),
             file_options(),
         )?;
@@ -213,7 +217,7 @@ impl<W: Write + Send + Seek> ZipArchiveWriter<W> {
 
     /// Start writing the file corresponding to [`MzPeakArchiveType::ChromatogramDataArrays`].
     pub fn start_chromatogram_data(&mut self) -> ZipResult<()> {
-        self.archive_writer.start_file(
+        self.zip_mut().start_file(
             MzPeakArchiveType::ChromatogramDataArrays.tag_file_suffix(),
             file_options(),
         )?;
@@ -225,7 +229,7 @@ impl<W: Write + Send + Seek> ZipArchiveWriter<W> {
     /// Start writing a specific [`FileEntry`]. The underlying state will be [`MzPeakArchiveType::Other`]
     /// but the file name and index metadata will come from the [`FileEntry`] fields.
     pub fn start_for_entry(&mut self, entry: FileEntry) -> ZipResult<()> {
-        self.archive_writer
+        self.zip_mut()
             .start_file(entry.name.clone(), file_options())?;
         self.index.push(entry);
         Ok(())
@@ -234,7 +238,7 @@ impl<W: Write + Send + Seek> ZipArchiveWriter<W> {
     /// Start writing any other kind of file by name.
     pub fn start_other<S: AsRef<str>>(&mut self, name: &S) -> ZipResult<()> {
         let name = name.as_ref();
-        self.archive_writer.start_file(name, file_options())?;
+        self.zip_mut().start_file(name, file_options())?;
         self.index.push(FileEntry::new(
             name.to_string(),
             super::EntityType::Other("other".into()),
@@ -284,9 +288,9 @@ archive, nor was one given via the file index entry"#,
 
     fn write_index(&mut self) -> ZipResult<()> {
         if !self.wrote_index {
-            self.archive_writer
+            self.zip_mut()
                 .start_file(FileIndex::index_file_name(), file_options())?;
-            serde_json::to_writer_pretty(&mut self.archive_writer, &self.index)
+            serde_json::to_writer_pretty(self.archive_writer.as_mut().unwrap(), &self.index)
                 .map_err(|e| -> io::Error { e.into() })?;
             self.wrote_index = true;
         }
@@ -295,6 +299,30 @@ archive, nor was one given via the file index entry"#,
 
     pub fn finish(mut self) -> ZipResult<()> {
         self.write_index()?;
+        self.archive_writer.take().unwrap().finish()?.flush()?;
+        Ok(())
+    }
+
+    /// Finish a rewrite, retaining extension properties from its original JSON manifest.
+    pub fn finish_preserving_index(mut self, mut source: serde_json::Value) -> ZipResult<()> {
+        let original = source["files"].as_array().map(|files| {
+            files.iter().filter_map(|entry| Some((entry["name"].as_str()?, entry))).collect::<HashMap<_, _>>()
+        }).unwrap_or_default();
+        let files = self.index.files.iter().map(|entry| {
+            if let Some(raw) = original.get(entry.name.as_str()) {
+                let mut raw = (*raw).clone();
+                raw["checksum"] = serde_json::to_value(&entry.checksum)?;
+                Ok(raw)
+            } else {
+                serde_json::to_value(entry)
+            }
+        }).collect::<Result<Vec<_>, _>>().map_err(io::Error::from)?;
+        source["files"] = files.into();
+        source["metadata"] = serde_json::to_value(&self.index.metadata).map_err(io::Error::from)?;
+        self.zip_mut().start_file(FileIndex::index_file_name(), file_options())?;
+        serde_json::to_writer_pretty(self.zip_mut(), &source).map_err(io::Error::from)?;
+        self.wrote_index = true;
+        self.archive_writer.take().unwrap().finish()?.flush()?;
         Ok(())
     }
 
@@ -662,7 +690,7 @@ impl ZipArchiveBytesSource {
             archive_file,
             archive_offset,
             file_names,
-            file_index: file_index.unwrap_or_default(),
+            file_index,
             decryption_properties: Default::default(),
         })
     }
@@ -725,18 +753,11 @@ impl ArchiveSource for ZipArchiveBytesSource {
 
 fn zip_archive_to_config<R: io::Read + io::Seek>(
     archive_file: R,
-) -> io::Result<(R, Vec<String>, Config, Option<FileIndex>)> {
+) -> io::Result<(R, Vec<String>, Config, FileIndex)> {
     let mut arch = ZipArchive::new(archive_file)?;
     let offset = arch.offset();
     let file_names: Vec<String> = arch.file_names().map(|s| s.to_string()).collect();
-    let index: Option<FileIndex> = if let Some(i) = file_names
-        .iter()
-        .position(|s| s == FileIndex::index_file_name())
-    {
-        serde_json::from_reader(arch.by_index(i)?).ok()
-    } else {
-        None
-    };
+    let index = serde_json::from_reader(arch.by_name(FileIndex::index_file_name())?)?;
     let archive_file = arch.into_inner();
     let archive_offset = Config {
         archive_offset: zip::read::ArchiveOffset::Known(offset),
@@ -792,7 +813,7 @@ fn zip_archive_open_entry_bytes(
 
 pub struct SplittingZipArchiveSource {
     archive_file: PathBuf,
-    archive_offset: Config,
+    archive_offset: Option<Config>,
     pub file_names: Vec<String>,
     pub file_index: FileIndex,
     decryption_properties: HashMap<String, Arc<FileDecryptionProperties>>,
@@ -800,20 +821,34 @@ pub struct SplittingZipArchiveSource {
 
 impl SplittingZipArchiveSource {
     pub fn new(archive_path: PathBuf) -> io::Result<Self> {
+        if archive_path.is_dir() {
+            let directory = DirectorySource::new(archive_path.clone())?;
+            return Ok(Self {
+                archive_file: archive_path,
+                archive_offset: None,
+                file_names: directory.file_names,
+                file_index: directory.file_index,
+                decryption_properties: Default::default(),
+            });
+        }
         let archive_file = fs::File::open(archive_path.as_path())?;
         let (_, file_names, archive_offset, file_index) = zip_archive_to_config(archive_file)?;
         Ok(Self {
             archive_file: archive_path,
-            archive_offset,
+            archive_offset: Some(archive_offset),
             file_names,
-            file_index: file_index.unwrap_or_default(),
+            file_index,
             decryption_properties: Default::default(),
         })
     }
 
     pub fn open_entry_by_index(&self, index: usize) -> io::Result<ArchiveFacetReader> {
-        let handle = fs::File::open(self.archive_file.as_path())?;
-        zip_archive_open_entry(handle, index, self.archive_offset)
+        if let Some(offset) = self.archive_offset {
+            let handle = fs::File::open(self.archive_file.as_path())?;
+            zip_archive_open_entry(handle, index, offset)
+        } else {
+            open_directory_member(&self.archive_file, &self.file_names, index)
+        }
     }
 }
 
@@ -1064,39 +1099,44 @@ pub struct DirectorySource {
 
 impl DirectorySource {
     pub fn new(archive_path: PathBuf) -> io::Result<Self> {
-        let read_dir = fs::read_dir(&archive_path)?;
-
-        let file_names = read_dir
-            .flatten()
-            .map(|p| p.file_name().to_string_lossy().to_string())
-            .collect();
-
         let index_path = archive_path.join(FileIndex::index_file_name());
-        let file_index = if index_path.exists() {
-            serde_json::from_reader(io::BufReader::new(fs::File::open(index_path)?)).ok()
-        } else {
-            None
-        };
-
+        let file_index: FileIndex = serde_json::from_reader(io::BufReader::new(fs::File::open(index_path)?))?;
+        let file_names = std::iter::once(FileIndex::index_file_name().to_owned())
+            .chain(file_index.files.iter().map(|entry| entry.name.clone())).collect();
         Ok(Self {
             archive_path,
             file_names,
-            file_index: file_index.unwrap_or_default(),
+            file_index,
             decryption_properties: Default::default(),
         })
     }
 
     pub fn open_entry_by_index(&self, index: usize) -> io::Result<ArchiveFacetReader> {
-        let name = self.file_names.get(index).ok_or(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("file at {index} not found in directory"),
-        ))?;
-        let path = self.archive_path.join(name);
-        let fh = fs::File::open(&path)?;
-        let meta = fs::metadata(&path)?;
-        let length = meta.len();
-        Ok(ArchiveFacetReader::new(fh, 0, length, 0))
+        open_directory_member(&self.archive_path, &self.file_names, index)
     }
+}
+
+/// Resolve an unpacked member inside its archive root, including after symlink resolution.
+pub fn directory_member_path(root: &Path, name: &str) -> io::Result<PathBuf> {
+    let relative = Path::new(name);
+    if relative.components().any(|part| !matches!(part, std::path::Component::Normal(_))) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("invalid archive member {name:?}")));
+    }
+    let root = root.canonicalize()?;
+    let member = root.join(relative).canonicalize()?;
+    if member == root || !member.starts_with(&root) || !member.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("invalid archive member {name:?}")));
+    }
+    Ok(member)
+}
+
+fn open_directory_member(root: &Path, names: &[String], index: usize) -> io::Result<ArchiveFacetReader> {
+    let name = names.get(index).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, format!("file at {index} not found in directory"))
+    })?;
+    let fh = fs::File::open(directory_member_path(root, name)?)?;
+    let length = fh.metadata()?.len();
+    Ok(ArchiveFacetReader::new(fh, 0, length, 0))
 }
 
 impl ArchiveSource for DirectorySource {
@@ -1147,28 +1187,12 @@ impl<T: ArchiveSource + 'static> ArchiveReader<T> {
     pub fn from_archive(archive: T) -> io::Result<Self> {
         let mut members = SchemaMetadataManager::default();
         for (i, name) in archive.file_names().iter().enumerate() {
-            let tp = archive
-                .file_index()
-                .iter()
-                .find(|s| s.name == *name)
-                .map(|s| s.archive_type());
-
-            let tp = tp.unwrap_or_else(|| MzPeakArchiveType::classify_from_suffix(&name));
-
-            let metadata = archive.metadata_for_index(i).ok();
-            if !matches!(
-                tp,
-                MzPeakArchiveType::Other | MzPeakArchiveType::Proprietary
-            ) && metadata.is_none()
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "{name} classified as {tp:?} was expected to be a Parquet file, but was not"
-                    ),
-                ));
+            let Some(tp) = archive.file_index().iter().find(|entry| entry.name == *name)
+                .map(|entry| entry.archive_type()) else { continue };
+            if matches!(tp, MzPeakArchiveType::Other | MzPeakArchiveType::Proprietary) {
+                continue;
             }
-
+            let metadata = Some(archive.metadata_for_index(i)?);
             let entry = MzPeakArchiveEntry {
                 entry_index: i,
                 metadata,
@@ -1434,6 +1458,10 @@ impl<T: ArchiveSource + 'static> ArchiveReader<T> {
             }
         }
         Ok((valid, failed))
+    }
+
+    pub(crate) fn has_entry(&self, entity: &EntityType, kind: &DataKind) -> bool {
+        self.members.find_entry_for(entity, kind).is_some()
     }
 
     pub fn read_entry(

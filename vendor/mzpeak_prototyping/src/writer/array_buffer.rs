@@ -30,7 +30,7 @@ use crate::{
     filter::{drop_where_column_is_zero_run_arrays, nullify_at_zero_pair_arrays},
     grid::{GridEncoding, GridPolicy, GridPolicyTable},
     peak_series::{
-        ArrayIndex, ArrayIndexEntry, INTENSITY_ARRAY, MZ_ARRAY, TIME_ARRAY, WAVELENGTH_ARRAY,
+        ArrayIndex, ArrayIndexEntry, BufferFormat, INTENSITY_ARRAY, MZ_ARRAY, TIME_ARRAY, WAVELENGTH_ARRAY,
     },
     spectrum::AuxiliaryArray,
 };
@@ -247,9 +247,21 @@ pub trait ArrayBufferWriter {
         if let Ok(sub) = self.schema().field_with_name(self.prefix()).cloned() {
             if let DataType::Struct(fields) = sub.data_type() {
                 for f in fields.iter() {
-                    if f.name() == BufferContext::Spectrum.index_field().name()
-                        || f.name() == BufferContext::Chromatogram.index_field().name()
-                    {
+                    let context = self.buffer_context();
+                    if f.name() == context.index_name() {
+                        array_index.push(ArrayIndexEntry::new(
+                            context,
+                            format!("{}.{}", self.prefix(), f.name()),
+                            f.name().clone(),
+                            DataType::UInt64,
+                            ArrayType::IndexArray,
+                            mzdata::params::Unit::Unknown,
+                            BufferFormat::Index,
+                            None,
+                            None,
+                            Some(BufferPriority::Primary),
+                            Some(0),
+                        ));
                         continue;
                     }
                     if let Some(buffer_name) =
@@ -888,11 +900,15 @@ impl ArrayBufferWriter for ChunkBuffers {
 
     fn add_arrays(&mut self, fields: Fields, arrays: Vec<ArrayRef>, size: usize, is_profile: bool) -> usize {
         let series_index = series_index_of(&fields, &arrays, self.buffer_context.index_name());
-        // VENDORED PATCH (mzPeakConverter D15): every chunked write lands here. The float m/z path
-        // encodes each chunk with this buffer's strategy; the ims-chunked `tof` boundary path is
-        // an integer axis and is never numpress.
-        if matches!(self.chunking_strategy, ChunkingStrategy::NumpressLinear { .. }) && self.mz_boundary.is_none() {
-            self.tally.numpress_chunks += arrays.first().map_or(0, |a| a.len()) as u64;
+        if matches!(self.chunking_strategy, ChunkingStrategy::NumpressLinear { .. })
+            && let Some((index, _)) = fields.find("chunk_encoding")
+        {
+            let numpress = crate::param::curie_to_string(&crate::chunk_series::NUMPRESS_LINEAR);
+            self.tally.numpress_chunks += arrays[index]
+                .as_string::<i32>()
+                .iter()
+                .filter(|value| *value == Some(numpress.as_str()))
+                .count() as u64;
         }
         // DELIBERATE DEVIATION (mzPeakConverter, fidelity declarations): delta rows that are not
         // exact by construction, counted from the rows themselves.

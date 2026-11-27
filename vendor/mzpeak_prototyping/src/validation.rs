@@ -103,11 +103,12 @@ impl<T> SHA512HashingStream<T> {
 
 impl<T: io::Write> io::Write for SHA512HashingStream<T> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.hasher.update(buf);
+        let written = self.stream.write(buf)?;
+        self.hasher.update(&buf[..written]);
         if let Some(s) = self.salted_hasher.as_mut() {
-            s.update(buf);
+            s.update(&buf[..written]);
         }
-        self.stream.write(buf)
+        Ok(written)
     }
 
     fn flush(&mut self) -> io::Result<()> {

@@ -314,73 +314,53 @@ macro_rules! read_numeric_page_index {
         let column_ix = parquet_column($pq_schema, $column_path)?;
 
         let rg_meta = $metadata.row_groups();
-        let (Some(column_offset_index), Some(column_index)) =
-            ($metadata.offset_index(), $metadata.column_index())
-        else {
-            // No Parquet page index — a writer other than parquet-rs (pyarrow by default) omits it.
-            // Returning `None` here made every lookup an EMPTY row selection, and the reader handed
-            // back empty spectra with exit 0 (2026-09-23, a pyarrow-written chunk facet). Fall back
-            // to one entry per ROW GROUP from the column-chunk statistics: every query stays correct,
-            // only the pruning is coarser. A chunk without statistics selects everything.
-            let mut total_rows: i64 = 0;
-            let mut pages = Vec::new();
-            for (i, rg) in rg_meta.iter().enumerate() {
-                use parquet::file::statistics::Statistics as S;
-                let (min, max) = match rg.column(column_ix).statistics() {
-                    Some(S::Int32(s)) if s.min_opt().is_some() && s.max_opt().is_some() => {
-                        (*s.min_opt().unwrap() as $type, *s.max_opt().unwrap() as $type)
-                    }
-                    Some(S::Int64(s)) if s.min_opt().is_some() && s.max_opt().is_some() => {
-                        (*s.min_opt().unwrap() as $type, *s.max_opt().unwrap() as $type)
-                    }
-                    Some(S::Float(s)) if s.min_opt().is_some() && s.max_opt().is_some() => {
-                        (*s.min_opt().unwrap() as $type, *s.max_opt().unwrap() as $type)
-                    }
-                    Some(S::Double(s)) if s.min_opt().is_some() && s.max_opt().is_some() => {
-                        (*s.min_opt().unwrap() as $type, *s.max_opt().unwrap() as $type)
-                    }
-                    _ => (<$type>::MIN, <$type>::MAX),
-                };
-                pages.push(PageIndexEntry::<$type> {
-                    row_group_i: i,
-                    page_i: 0,
-                    min,
-                    max,
-                    start_row: total_rows,
-                    end_row: total_rows + rg.num_rows(),
-                });
-                total_rows += rg.num_rows();
-            }
-            return Some(PageIndex(pages));
-        };
-
-        let mut total_rows = 0;
+        let mut total_rows: i64 = 0;
         let mut pages = Vec::new();
-        for (i, (rg, (offset_list, idx_list))) in rg_meta
-            .iter()
-            .zip(column_offset_index.iter().zip(column_index.iter()))
-            .enumerate()
-        {
-            let idx_list = &idx_list[column_ix];
-            let offset_list = &offset_list[column_ix];
-
-            match idx_list {
-                $crate::reader::index::ParquetTypedIndex::FLOAT(native_index) => {
-                    read_pages!(rg, i, native_index, $type, pages, total_rows, offset_list);
+        for (i, rg) in rg_meta.iter().enumerate() {
+            // Third-party files may omit either index for individual columns or row groups.
+            let indexes = $metadata.page_index_for_row_group(i);
+            let index_pair = indexes.column_index(column_ix).zip(indexes.offset_index(column_ix));
+            if let Some((idx_list, offset_list)) = index_pair {
+                macro_rules! add_pages {
+                    ($native:ident) => {{
+                        read_pages!(rg, i, $native, $type, pages, total_rows, offset_list);
+                        total_rows += rg.num_rows();
+                        continue;
+                    }};
                 }
-                $crate::reader::index::ParquetTypedIndex::DOUBLE(native_index) => {
-                    read_pages!(rg, i, native_index, $type, pages, total_rows, offset_list);
-                }
-                $crate::reader::index::ParquetTypedIndex::INT32(native_index) => {
-                    read_pages!(rg, i, native_index, $type, pages, total_rows, offset_list);
-                }
-                $crate::reader::index::ParquetTypedIndex::INT64(native_index) => {
-                    read_pages!(rg, i, native_index, $type, pages, total_rows, offset_list);
-                }
-                tp => {
-                    panic!("Wrong type of index! {tp:?}");
+                use $crate::reader::index::ParquetTypedIndex as I;
+                match idx_list {
+                    I::FLOAT(index) => add_pages!(index),
+                    I::DOUBLE(index) => add_pages!(index),
+                    I::INT32(index) => add_pages!(index),
+                    I::INT64(index) => add_pages!(index),
+                    _ => {}
                 }
             }
+            use parquet::file::statistics::Statistics as S;
+            let (min, max) = match rg.column(column_ix).statistics() {
+                Some(S::Int32(s)) if s.min_opt().is_some() && s.max_opt().is_some() => {
+                    (*s.min_opt().unwrap() as $type, *s.max_opt().unwrap() as $type)
+                }
+                Some(S::Int64(s)) if s.min_opt().is_some() && s.max_opt().is_some() => {
+                    (*s.min_opt().unwrap() as $type, *s.max_opt().unwrap() as $type)
+                }
+                Some(S::Float(s)) if s.min_opt().is_some() && s.max_opt().is_some() => {
+                    (*s.min_opt().unwrap() as $type, *s.max_opt().unwrap() as $type)
+                }
+                Some(S::Double(s)) if s.min_opt().is_some() && s.max_opt().is_some() => {
+                    (*s.min_opt().unwrap() as $type, *s.max_opt().unwrap() as $type)
+                }
+                _ => (<$type>::MIN, <$type>::MAX),
+            };
+            pages.push(PageIndexEntry::<$type> {
+                row_group_i: i,
+                page_i: 0,
+                min,
+                max,
+                start_row: total_rows,
+                end_row: total_rows + rg.num_rows(),
+            });
             total_rows += rg.num_rows();
         }
         Some(PageIndex(pages))

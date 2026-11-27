@@ -1309,7 +1309,8 @@ fn a_grid_facet_names_its_index_type_and_the_fit_tolerance_holds() {
         let batch = batch.unwrap();
         let chunk = batch.column_by_name("chunk").expect("the peaks facet is chunked").as_struct();
         let (values, grid) = (chunk.column_by_name("mz_chunk_values").unwrap(), chunk.column_by_name("mz_grid").unwrap());
-        assert_eq!((values.null_count(), grid.null_count()), (chunk.len(), 0), "a row holds m/z values, or no grid");
+        assert_eq!((values.null_count(), grid.null_count()), (0, 0), "each grid row needs a present, empty values list");
+        assert!(values.as_list::<i64>().iter().all(|row| row.unwrap().is_empty()));
         let DataType::Struct(parts) = grid.data_type() else { panic!("mz_grid is not a struct") };
         let DataType::LargeList(item) = parts.iter().find(|p| p.name() == "indices").unwrap().data_type() else { panic!("no index list") };
         assert_eq!(item.data_type(), &DataType::UInt32);

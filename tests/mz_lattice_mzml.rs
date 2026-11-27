@@ -290,7 +290,11 @@ fn layout_point_keeps_lattice_centroids_as_exact_points() {
         let index = kv.iter().find(|k| k.key == "spectrum_array_index").and_then(|k| k.value.clone()).unwrap();
         let index: serde_json::Value = serde_json::from_str(&index).unwrap();
         assert_eq!(index["prefix"], "point", "{name}: {index}");
-        assert!(index["entries"].as_array().unwrap().iter().all(|e| e["buffer_format"] == "point"), "{name}: {index}");
+        let entries = index["entries"].as_array().unwrap();
+        let key = entries.iter().find(|e| e["path"] == "point.spectrum_index").unwrap();
+        assert_eq!(key["buffer_format"], "index");
+        assert_eq!(key["sorting_rank"], 0);
+        assert!(entries.iter().filter(|e| e["path"] != "point.spectrum_index").all(|e| e["buffer_format"] == "point"), "{name}: {index}");
     }
     let index: serde_json::Value = serde_json::from_slice(&member(&out, "mzpeak_index.json")).unwrap();
     let applied = index["metadata"]["transformations"].to_string();

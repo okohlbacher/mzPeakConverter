@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+**Output change (Bruker `.d` grids, every archive's `cv_list`).** The timsTOF grid models are
+written under their PSI-MS terms: `MS:1004031` (m/z, `[c0, c1*, c2, c3, c4, a, b]`) and `MS:1004030`
+(1/K0, `[c6, c7, b, a]`), both first in PSI-MS 4.2.10. The coefficient order is the one 0.18.0
+already wrote, so only the accession changes. Through 0.18.0 the archives carried the placeholders
+`MS:9999002`/`MS:9999001`, which no PSI-MS release defines; they still decode, to the same model.
+`cv_list` declares PSI-MS 4.2.18 (the release checked) instead of mzdata's embedded 4.1.258, so the
+grid terms resolve against the declared release; later embedded releases still win.
+
 ## [0.18.0] — 2026-10-10
 
 **Output change (Thermo `.raw`).** A Thermo profile scan that stores the instrument's centroid list

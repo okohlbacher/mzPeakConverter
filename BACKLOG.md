@@ -23,7 +23,8 @@ the handful of items the ledger does not track. Decided by the owner in the 2026
     D8 auto-embed the `.mis` image with the teach-point affine (verified within 0.001 MS px on both
     MSV000088438 runs); D9 TSF archives are 96 % raw `analysis.tsf_bin`; D10 a documented TIC image
     and `mz_range`; A6 Waters mm positions claim the profile although PR #25 says they cannot;
-    A7 the timsTOF grid terms `MS:9999001/2`.
+    A7 the timsTOF grid terms (settled: PSI-MS 4.2.10 assigned `MS:1004030/31`, written after
+    0.18.0; the placeholders `MS:9999001/2` still decode).
   - **For spec PR #25, with the issue author:** `pixel_size_um` + `pixel_size_source`; that
     `spectrum.index` follows acquisition order; a shared-axis statement; zero-run stripping and L1,
     the form of the L2 bound, f32 → f64 widening; a region column; a second `registration_quality`

@@ -825,6 +825,7 @@ pub struct MzPeakWriterType<
     spectrum_peaks_writer: Option<MiniPeakWriterType<fs::File>>,
 
     chromatogram_data_buffers: ArrayBufferWriterVariants,
+    chromatogram_array_processing: HashMap<ArrayType, Box<str>>,
     wavelength_spectrum_data_buffers: Option<GenericDataArrayWriter>,
 
     spectrum_metadata_buffer: SpectrumBuilder,
@@ -1119,6 +1120,7 @@ impl<
             spectrum_data_buffers: spectrum_buffers,
             spectrum_data_row_groups,
             chromatogram_data_buffers: chromatogram_buffers,
+            chromatogram_array_processing: HashMap::new(),
             chromatogram_metadata_buffer: Default::default(),
             buffer_size,
             shuffle_mz,
@@ -1149,8 +1151,14 @@ impl<
         );
     }
 
+    /// Processing references shared by every chromatogram using each indexed array column.
+    pub fn set_chromatogram_array_processing(&mut self, references: HashMap<ArrayType, Box<str>>) {
+        self.chromatogram_array_processing = references;
+    }
+
     fn add_chromatogram_array_metadata(&mut self) {
-        let chromatogram_array_index: ArrayIndex = self.chromatogram_data_buffers.as_array_index();
+        let chromatogram_array_index = self.chromatogram_data_buffers.as_array_index()
+            .with_processing_references(&self.chromatogram_array_processing);
         self.append_key_value_metadata(
             CHROMATOGRAM_ARRAY_INDEX.into(),
             Some(chromatogram_array_index.to_json()),
@@ -1785,8 +1793,7 @@ impl<
     /// the Parquet entries are finished.
     ///
     /// # Note
-    /// It is the caller's responsibility to drop the returned [`ZipArchiveWriter`] to
-    /// finish writing the ZIP archive
+    /// Call [`ZipArchiveWriter::finish`] to write the central directory and observe I/O errors.
     pub fn finish_parquet(mut self) -> Result<ZipArchiveWriter<W>, parquet::errors::ParquetError> {
         self.finish_parquet_inner()
     }
@@ -1796,7 +1803,7 @@ impl<
     pub fn finish(&mut self) -> Result<(), parquet::errors::ParquetError> {
         if self.archive_writer.is_some() {
             let writer = self.finish_parquet_inner()?;
-            writer.finish().unwrap();
+            writer.finish().map_err(std::io::Error::from)?;
             Ok(())
         } else {
             Err(parquet::errors::ParquetError::EOF(
@@ -2057,7 +2064,7 @@ mod test {
 
         for s in new_reader.metadata.spectrum_array_indices().iter() {
             if matches!(s.array_type, ArrayType::MZArray) {
-                assert_eq!(s.sorting_rank, Some(0))
+                assert_eq!(s.sorting_rank, Some(1))
             }
         }
 
@@ -2137,7 +2144,7 @@ mod test {
             .array_indices
             .get(&ArrayType::WavelengthArray)
             .unwrap();
-        assert_eq!(entry.sorting_rank, Some(0));
+        assert_eq!(entry.sorting_rank, Some(1));
 
         let n = new_reader.len_wavelength_spectra();
         assert_eq!(n, 520);
@@ -2200,7 +2207,7 @@ mod test {
         assert!(new_reader.metadata.peak_array_indices().is_some());
         for s in new_reader.metadata.spectrum_array_indices().iter() {
             if matches!(s.array_type, ArrayType::MZArray) {
-                assert_eq!(s.sorting_rank, Some(0))
+                assert_eq!(s.sorting_rank, Some(1))
             }
         }
         reader.reset();
@@ -2287,7 +2294,7 @@ mod test {
                 assert!(matches!(arr.buffer_format, BufferFormat::ChunkTransform));
             } else if arr.path.ends_with("mz_chunk_values") {
                 assert!(matches!(arr.buffer_format, BufferFormat::Chunk));
-                assert_eq!(arr.sorting_rank, Some(0))
+                assert_eq!(arr.sorting_rank, Some(1))
             }
         }
         assert_eq!(reader.len(), new_reader.len());

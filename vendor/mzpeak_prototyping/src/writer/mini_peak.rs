@@ -193,6 +193,17 @@ impl<W: Write + Send + Seek + 'static> MiniPeakWriterType<W> {
             // than aborting the whole conversion on an `unimplemented!()`.
             RefPeakDataLevel::Missing => (Vec::new(), 0),
             RefPeakDataLevel::RawData(arrays) => {
+                let mut sorted = None;
+                let mz = mzdata::spectrum::ArrayType::MZArray;
+                if let Some(axis) = arrays.get(&mz)
+                    && !super::base::is_data_array_sorted(axis)?
+                {
+                    self.buffers.tally_mut().resorted += 1;
+                    let mut copy = arrays.clone();
+                    copy.sort_by_array(&mz)?;
+                    sorted = Some(copy);
+                }
+                let arrays = sorted.as_ref().unwrap_or(arrays);
                 // GATED ims-chunked (0.12.x TOF layout, retires with backlog item 2): a ChunkBuffers
                 // with an m/z boundary chunks the raw `tof`/intensity/mobility arrays on m/z bins.
                 // `None` for every other facet.

@@ -79,6 +79,8 @@ pub const COUNT_FROM_POSITIONS: &str = "imaging:pixel-count-from-positions";
 /// A declared pixel count did not bound the written positions — smaller than one, not a whole
 /// number, or stated for the other axis only: set to the largest position on its axis.
 pub const COUNT_RAISED: &str = "imaging:pixel-count-raised-to-positions";
+pub const DUPLICATE_GRID: &str = "imaging:duplicate-grid-consolidated";
+pub const INVALID_GRID_LENGTH: &str = "imaging:invalid-grid-length-omitted";
 /// A scan's position was not a pixel index the `UInt32` columns can hold (x or y missing, not
 /// integral, below 1, above `u32::MAX`): all its position params were removed.
 pub const INVALID_POSITION_DROPPED: &str = "imaging:invalid-position-dropped";
@@ -303,6 +305,57 @@ fn states(s: &ScanSettings, accessions: &[CURIE]) -> bool {
     s.params.iter().any(|p| p.curie().is_some_and(|c| accessions.contains(&c)))
 }
 
+const GRID_LENGTHS: [CURIE; 4] = [
+    mzdata::curie!(IMS:1000044), mzdata::curie!(IMS:1000045),
+    mzdata::curie!(IMS:1000046), mzdata::curie!(IMS:1000047),
+];
+
+/// The Imaging profile stores one grid. Keep matching declarations in one entry, and record
+/// grid terms removed from the source settings in an audit block.
+pub fn normalize_grid(list: &mut [ScanSettings]) -> Result<(Vec<serde_json::Value>, Vec<&'static str>)> {
+    let geometry = |p: &Param| p.curie().is_some_and(|c| COUNTS.contains(&c) || GRID_LENGTHS.contains(&c));
+    let signature = |settings: &ScanSettings| {
+        settings.params.iter().filter(|p| geometry(p)).map(|p| {
+            (p.curie().unwrap().to_string(), (p.value.to_f64().ok(), p.unit))
+        }).collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let unit_is_length = |p: &Param| {
+        matches!(p.unit, Unit::Micrometer | Unit::Nanometer | Unit::Millimeter | Unit::Centimeter)
+    };
+    let grid = list.iter().position(|s| states(s, &COUNTS))
+        .or_else(|| list.iter().position(|s| states(s, &GRID_LENGTHS)));
+    let Some(grid) = grid else { return Ok((Vec::new(), Vec::new())) };
+    let canonical = signature(&list[grid]);
+    let mut audit = Vec::new();
+    let mut transformations = Vec::new();
+    for (index, settings) in list.iter_mut().enumerate() {
+        let duplicate = index != grid && states(settings, &COUNTS);
+        if duplicate && signature(settings) != canonical {
+            bail!("imaging scan settings {:?} declare a different pixel grid; the Imaging profile supports one grid per archive", settings.id);
+        }
+        settings.params.retain(|p| {
+            let invalid_length = p.curie().is_some_and(|c| GRID_LENGTHS.contains(&c)) && !unit_is_length(p);
+            let reason = if duplicate && geometry(p) {
+                DUPLICATE_GRID
+            } else if invalid_length {
+                INVALID_GRID_LENGTH
+            } else {
+                return true;
+            };
+            if !transformations.contains(&reason) {
+                transformations.push(reason);
+            }
+            audit.push(serde_json::json!({
+                "scan_settings_id": settings.id,
+                "reason": reason,
+                "parameter": mzpeak_prototyping::param::MetaParam::from(p),
+            }));
+            false
+        });
+    }
+    Ok((audit, transformations))
+}
+
 /// The largest position written, per axis — what the pixel counts must at least be.
 #[derive(Debug, Default)]
 pub struct Extent(pub i64, pub i64);
@@ -321,11 +374,6 @@ impl Extent {
     /// bound the positions (below one, not a whole number, missing beside the other axis') is set
     /// to the largest position ([`COUNT_RAISED`]). The transformation applied, if any.
     pub fn bound(&self, list: &mut Vec<ScanSettings>) -> Option<&'static str> {
-        let grids = list.iter().filter(|s| states(s, &COUNTS)).count();
-        if grids > 1 {
-            // The profile wants exactly one grid entry; which one to keep is an owner decision.
-            log::warn!("{grids} scan settings state pixel counts (IMS:1000042/43); the imaging profile describes one grid — the first is the one checked");
-        }
         let (i, counted) = match list.iter().position(|s| states(s, &COUNTS)) {
             Some(i) => (i, false),
             None => {
@@ -2911,6 +2959,29 @@ mod tests {
         }
         assert_eq!(user(10.0, 10.0, false).text(), "10 µm");
         assert_eq!(user(10.0, 20.0, false).text(), "10 × 20 µm");
+    }
+
+    #[test]
+    fn imaging_grid_normalization_consolidates_equal_grids_and_preserves_omitted_parameters() {
+        let mut a = ScanSettings { id: "a".into(), ..Default::default() };
+        let param = |curie, value, unit| Param::builder().curie(curie).value(value).unit(unit).build();
+        a.params.push(param(COUNTS[0], 10, Unit::Unknown));
+        a.params.push(param(COUNTS[1], 20, Unit::Unknown));
+        a.params.push(param(GRID_LENGTHS[0], 30, Unit::Second));
+        let mut b = a.clone();
+        b.id = "b".into();
+        b.params.push(Param::builder().name("additional setting").value(1).build());
+        let mut conflict = b.clone();
+        conflict.params[0].value = 11.into();
+        assert!(normalize_grid(&mut [a.clone(), conflict]).is_err());
+
+        let mut list = [a, b];
+        let (audit, steps) = normalize_grid(&mut list).unwrap();
+        assert_eq!(list[0].params.len(), 2);
+        assert_eq!(list[1].params.len(), 1);
+        assert_eq!(steps, [INVALID_GRID_LENGTH, DUPLICATE_GRID]);
+        assert_eq!(audit[0]["parameter"]["unit"], "UO:0000010");
+        assert_eq!(audit.len(), 4);
     }
 
     /// The obsolete integer type terms become the PSI-MS ones, `cvRef` with them, in place: the

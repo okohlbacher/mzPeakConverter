@@ -56,7 +56,7 @@ fn strip_page_index(parquet: &[u8]) -> Vec<u8> {
     w.close().unwrap();
     let meta = SerializedFileReader::new(bytes::Bytes::from(out.clone())).unwrap();
     let meta = meta.metadata();
-    assert!(meta.offset_index().is_none() && meta.column_index().is_none(), "the rewrite still carries a page index");
+    assert!(meta.row_groups().iter().flat_map(|group| group.columns()).all(|col| col.offset_index_offset().is_none() && col.column_index_offset().is_none()), "the rewrite still carries a page index");
     assert_eq!(meta.num_row_groups(), batches.iter().map(|b| b.num_rows()).sum::<usize>(), "one row per row group");
     out
 }

@@ -96,6 +96,9 @@ pub fn parse_rt(s: &str) -> Result<(f64, f64)> {
 /// True when `input` should be treated as a mzPeak archive: a `.mzpeak` extension, or any ZIP whose
 /// members include `mzpeak_index.json`.
 pub fn is_mzpeak_input(input: &Path) -> bool {
+    if input.is_dir() {
+        return input.join("mzpeak_index.json").is_file();
+    }
     if !input.is_file() {
         return false;
     }
@@ -117,22 +120,21 @@ pub fn is_mzpeak_input(input: &Path) -> bool {
 /// Inspection report for a mzPeak input: member list + spectrum / chromatogram counts. Used on the
 /// no-`--output` path (and `-v`) in place of the mzdata-reader report, which cannot open a `.mzpeak`.
 pub fn report_inspect(input: &Path) -> Result<()> {
-    let f = File::open(input).with_context(|| format!("opening {}", input.display()))?;
-    let mut zip = zip::ZipArchive::new(BufReader::new(f))
-        .with_context(|| format!("reading {} as a ZIP", input.display()))?;
+    let (mut archive, index) = RewriteInput::open(input)?;
+    let files = index_file_entries(&index)?;
     println!("input:         {}", input.display());
     println!("format:        mzPeak archive");
-    let names: Vec<String> = zip.file_names().map(str::to_string).collect();
+    let names = archive.names(&files);
     println!("members:       {}", names.len());
     for n in &names {
         println!("  - {n}");
     }
-    if names.iter().any(|n| n == "spectra_metadata.parquet") {
-        let bytes = read_member(&mut zip, "spectra_metadata.parquet")?;
+    if let Some(entry) = find_member(&files, EntityType::Spectrum, DataKind::Metadata) {
+        let bytes = archive.read(&entry.name)?;
         println!("spectra:       {}", parquet_row_count(&bytes)?);
     }
-    if names.iter().any(|n| n == "chromatograms_metadata.parquet") {
-        let bytes = read_member(&mut zip, "chromatograms_metadata.parquet")?;
+    if let Some(entry) = find_member(&files, EntityType::Chromatogram, DataKind::Metadata) {
+        let bytes = archive.read(&entry.name)?;
         let rows = parquet_row_count(&bytes)?;
         // The one row of a run without a chromatogram is the writer's placeholder (`write_empty_chromatogram`), not one.
         if rows == 1 && single_row_is_placeholder(&bytes).unwrap_or(false) {
@@ -165,24 +167,22 @@ fn single_row_is_placeholder(bytes: &[u8]) -> Result<bool> {
 
 /// Filter `input` (a `.mzpeak`) into `output` (a new `.mzpeak`) per `opts`.
 pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
-    let f = File::open(input).with_context(|| format!("opening {}", input.display()))?;
-    let mut zip = zip::ZipArchive::new(BufReader::new(f))
-        .with_context(|| format!("reading {} as a mzPeak ZIP", input.display()))?;
-
-    // Parse the original index so we can carry its metadata blocks + per-member FileEntry classes.
-    let index_json = read_member(&mut zip, "mzpeak_index.json")
-        .context("reading mzpeak_index.json")?;
-    let mut index: serde_json::Value = serde_json::from_slice(&index_json)
-        .context("parsing mzpeak_index.json")?;
+    let (mut archive, mut index) = RewriteInput::open(input)?;
     crate::reject_legacy_tof_delta(input, index.pointer("/metadata/ims_calibration"))?;
     // `--pixel-size` on the archive's own grid, before anything is re-encoded: a contradiction with
     // a stated size is refused here.
     if let Some(user) = &opts.pixel_size {
         apply_user_pixel_size(&mut index, user, input)?;
     }
-    let orig_files = index_file_entries(&index);
+    let orig_files = index_file_entries(&index)?;
 
-    let member_names: Vec<String> = zip.file_names().map(str::to_string).collect();
+    let member_names = archive.names(&orig_files);
+    for name in orig_files.keys() {
+        if !member_names.contains(name) {
+            bail!("manifest member {name:?} is missing");
+        }
+    }
+
 
     // A drop glob must not take a core facet (`is_core_facet`) with it. Globs match every member, so
     // `*.parquet`, or naming `spectra_peaks.parquet` or a precursor sub-facet, wrote an unreadable
@@ -202,32 +202,17 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
     // Read spectra_metadata once: compute the surviving spectrum-index set + the dangling-precursor
     // count. Metadata is one row per spectrum, so it is small relative to the peak facets.
     let filtering_spectra = opts.rt.is_some() || !opts.ms_levels.is_empty();
-    let meta_name = spectrum_metadata_member(&orig_files);
-    let meta_bytes =
-        read_member(&mut zip, &meta_name).with_context(|| format!("reading {meta_name}"))?;
-
-    // A pre-0.7 PACKED archive cannot be spectrum-filtered correctly. Its `spectrum`, `scan`,
-    // `precursor` and `selected_ion` columns are parallel but INDEPENDENTLY packed — precursor slot
-    // j holds the j-th precursor in the run, not the precursor of spectrum j, with the tail
-    // null-padded. Masking rows by `spectrum.index` therefore keeps the wrong slots: measured on a
-    // real 4,880-spectrum packed archive, `--ms-level 2` left 3,904 MS2 spectra of which 782 lost
-    // their precursor entirely and 3,082 got SOMEONE ELSE'S — only 40 were right, silently.
-    //
-    // Repacking each nested column against its own `source_index` is possible but untestable going
-    // forward (nothing writes this layout any more), so refuse, matching what the mzPeak→mzML lane
-    // already does. A pure aux drop/inject is still allowed: it copies facets verbatim.
-    if filtering_spectra && parquet_schema(&meta_bytes)?.column_with_name("spectrum").is_some() {
-        bail!(
-            "{} uses the pre-0.7.0 packed metadata layout, whose spectrum/scan/precursor columns are \
-             packed independently; filtering it by RT or MS level would silently attach the wrong \
-             precursors to surviving spectra. Reconvert from the source with this version, then \
-             filter. (Aux drop/inject without --rt/--ms-level still works on this archive.)",
-            input.display()
-        );
+    let mut survivors = Survivors::default();
+    if filtering_spectra {
+        if let Some(entry) = find_member(&orig_files, EntityType::Spectrum, DataKind::Metadata) {
+            let bytes = archive.read(&entry.name)?;
+            let facet = ParquetRecordBatchReaderBuilder::try_new(bytes_of(&bytes))?;
+            if facet.schema().column_with_name("spectrum").is_some() {
+                bail!("{} uses the pre-0.7.0 packed metadata layout; reconvert the source before filtering by RT or MS level", input.display());
+            }
+            survivors = compute_survivors(facet, opts).context("computing surviving spectra")?;
+        }
     }
-
-    let survivors = compute_survivors(ParquetRecordBatchReaderBuilder::try_new(bytes_of(&meta_bytes))?, opts)
-        .context("computing surviving spectra")?;
     if filtering_spectra {
         log::info!("filter: keeping {}/{} spectra", survivors.kept.len(), survivors.total);
         if survivors.dangling > 0 {
@@ -241,11 +226,11 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
     // main.rs), so filtering into an archive and exporting that writes the spectra a filtered export
     // does: `--ms-level` leaves them all out, since they have no MS level, and `--rt` keeps those inside
     // the window. `None` copies their facets as they are.
-    const WAVELENGTH_METADATA: &str = "wavelength_spectra_metadata.parquet";
-    let has_wavelength = orig_files.values().any(|fe| matches!(fe.entity_type, EntityType::WavelengthSpectrum));
-    let wavelength_rows = if has_wavelength && filtering_spectra && member_names.iter().any(|n| n == WAVELENGTH_METADATA) {
-        let bytes = read_member(&mut zip, WAVELENGTH_METADATA).with_context(|| format!("reading {WAVELENGTH_METADATA}"))?;
-        Some(index_times(ParquetRecordBatchReaderBuilder::try_new(bytes_of(&bytes))?, WAVELENGTH_METADATA)?)
+    let wavelength_meta = find_member(&orig_files, EntityType::WavelengthSpectrum, DataKind::Metadata);
+    let has_wavelength = wavelength_meta.is_some();
+    let wavelength_rows = if let Some(entry) = wavelength_meta.filter(|_| filtering_spectra) {
+        let bytes = archive.read(&entry.name)?;
+        Some(index_times(ParquetRecordBatchReaderBuilder::try_new(bytes_of(&bytes))?, &entry.name)?)
     } else {
         None
     };
@@ -263,7 +248,7 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
         log::info!("filter: keeping {}/{} wavelength spectra", kept.len(), rows.len());
         Some(kept)
     } else {
-        log::warn!("--rt: without {WAVELENGTH_METADATA} the wavelength spectra have no times to filter by; their facets are copied as they are");
+        log::warn!("--rt: wavelength spectra have no metadata times to filter by; their facets are copied as they are");
         None
     };
 
@@ -271,14 +256,24 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
     // Under --rt, learn which of each chromatogram's points survive, so chromatograms_metadata can
     // follow the truncation: its number_of_data_points, and its auxiliary arrays (the value arrays
     // with no data-facet column, one value per point).
-    let chrom_kept: Option<HashMap<u64, Vec<bool>>> = if opts.rt.is_some()
-        && member_names.iter().any(|n| n == "chromatograms_data.parquet")
-    {
-        let cd = read_member(&mut zip, "chromatograms_data.parquet")?;
-        chromatogram_kept_points(&cd, opts.rt.unwrap())?
-    } else {
-        None
+    let chrom_kept = match (opts.rt, find_member(&orig_files, EntityType::Chromatogram, DataKind::DataArray)) {
+        (Some(rt), Some(entry)) => chromatogram_kept_points(&archive.read(&entry.name)?, rt)?,
+        _ => None,
     };
+
+    let mut imaging_removed = false;
+    if index.pointer("/metadata/imaging/is_imaging").is_some_and(|v| v == true) {
+        let scans = find_member(&orig_files, EntityType::Spectrum, DataKind::Scans);
+        let positioned = match scans {
+            Some(entry) => has_positioned_scan(&archive.read(&entry.name)?, spectra.map(|s| &s.kept))?,
+            None => false,
+        };
+        if !positioned {
+            log::info!("removing the Imaging marker because the output contains no positioned scans");
+            index["metadata"].as_object_mut().unwrap().remove("imaging");
+            imaging_removed = true;
+        }
+    }
 
     // ── write the output archive ────────────────────────────────────────────────────────────────
     if let Some(parent) = output.parent() {
@@ -318,8 +313,22 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
             continue;
         }
 
-        if name.ends_with(".parquet") {
-            let bytes = read_member(&mut zip, name)?;
+        let known_table = !matches!(fe.entity_type, EntityType::Other(_))
+            && !matches!(&fe.data_kind, DataKind::Proprietary | DataKind::Other(_));
+        let possible_table = spectra.is_some() && matches!(fe.entity_type, EntityType::Spectrum)
+            && (matches!(&fe.data_kind, DataKind::Other(kind) if kind != "other")
+                || (fe.data_kind == DataKind::Proprietary
+                    && matches!(name.as_str(), "vendor_scan_trailers.parquet" | "vendor_scan_trailers_wide.parquet")));
+        let mut src = archive.open_member(name)?;
+        let mut prefix = Vec::new();
+        if possible_table {
+            src.by_ref().take(4).read_to_end(&mut prefix)?;
+        }
+        let parquet = known_table || prefix == b"PAR1";
+        let mut src = std::io::Cursor::new(prefix).chain(src);
+        if parquet && (filtering_spectra || chrom_kept.is_some()) {
+            let mut bytes = Vec::new();
+            src.read_to_end(&mut bytes)?;
             let class = classify_facet(&bytes, &fe)
                 .with_context(|| format!("classifying facet {name}"))?;
             let out_bytes = process_parquet(name, &bytes, class, spectra, opts, chrom_kept.as_ref(), wavelength_survivors.as_ref())
@@ -331,9 +340,6 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
                 .with_context(|| format!("writing member {name}"))?;
         } else {
             // Non-Parquet member (vendor side-file, image, sdrf, …): copy verbatim, streamed.
-            let mut src = zip
-                .by_name(name)
-                .with_context(|| format!("opening member {name}"))?;
             w.add_file_from_read(&mut src, None::<&String>, Some(fe))
                 .with_context(|| format!("copying member {name}"))?;
         }
@@ -360,7 +366,7 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
     if wavelength_survivors.as_ref().is_some_and(|w| !w.is_identity()) {
         renumbered.push("wavelength_spectrum");
     }
-    carry_index_metadata(&mut w, &index, opts, input, &dropped, &injected, spectra, &renumbered)?;
+    carry_index_metadata(&mut w, &index, opts, input, &dropped, &injected, spectra, &renumbered, imaging_removed)?;
 
     // ── injection (Phase 1) ─────────────────────────────────────────────────────────────────────
     // Reuse the forward-path verbatim embed. --image needs the carried marker's pixel grid, so it
@@ -370,7 +376,10 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
             .context("injecting aux members")?;
     }
 
-    w.finish().map_err(|e| anyhow!("finalizing {}: {e}", output.display()))?;
+    if let Some(entries) = index["files"].as_array_mut() {
+        entries.retain(|entry| !entry["name"].as_str().is_some_and(|name| dropped.iter().any(|d| d == name)));
+    }
+    w.finish_preserving_index(index).map_err(|e| anyhow!("finalizing {}: {e}", output.display()))?;
     tmp_guard.finish(output)?;
     Ok(())
 }
@@ -391,25 +400,12 @@ fn is_core_facet(fe: &FileEntry) -> bool {
 // Survivors + dangling precursors
 // ══════════════════════════════════════════════════════════════════════════════════════════════
 
-/// The primary spectrum metadata member, taken from the index rather than assumed: the name is
-/// conventional, not normative, and an archive is free to call it something else.
-fn spectrum_metadata_member(files: &HashMap<String, FileEntry>) -> String {
-    files
-        .values()
-        .find(|fe| {
-            matches!(fe.entity_type, EntityType::Spectrum) && matches!(fe.data_kind, DataKind::Metadata)
-        })
-        .map(|fe| fe.name.clone())
-        .unwrap_or_else(|| "spectra_metadata.parquet".to_string())
+fn find_member(files: &HashMap<String, FileEntry>, entity: EntityType, kind: DataKind) -> Option<&FileEntry> {
+    files.values().find(|entry| entry.entity_type == entity && entry.data_kind == kind)
 }
 
-/// The spectrum metadata member of the archive `reader` opened, as [`spectrum_metadata_member`] finds
-/// it, from the index the reader has already parsed.
-fn reader_metadata_member(reader: &MzPeakReader) -> String {
-    reader
-        .file_index()
-        .find_entry(&EntityType::Spectrum, &DataKind::Metadata)
-        .map_or_else(|| "spectra_metadata.parquet".to_string(), |fe| fe.name.clone())
+fn spectrum_entity(wavelength: bool) -> EntityType {
+    if wavelength { EntityType::WavelengthSpectrum } else { EntityType::Spectrum }
 }
 
 /// `(index, time)` of every row of an archive's spectrum metadata facet (`wavelength` false) or its
@@ -418,12 +414,11 @@ fn reader_metadata_member(reader: &MzPeakReader) -> String {
 /// comes from the scans facet and is 0.0, a real time, where that facet has no row. Read through the
 /// archive `reader` opened, whose index is not parsed a second time.
 pub(crate) fn metadata_index_times(reader: &MzPeakReader, wavelength: bool) -> Result<Option<Vec<(u64, Option<f64>)>>> {
-    let member = if wavelength { "wavelength_spectra_metadata.parquet".to_string() } else { reader_metadata_member(reader) };
-    if !archive_has_member(reader, &member) {
+    let Some(entry) = reader.file_index().find_entry(&spectrum_entity(wavelength), &DataKind::Metadata) else {
         return Ok(None);
-    }
-    let facet = reader.open_parquet(&member).with_context(|| format!("opening {member}"))?;
-    Ok(Some(index_times(facet, &member)?))
+    };
+    let facet = reader.open_parquet(&entry.name).with_context(|| format!("opening {}", entry.name))?;
+    Ok(Some(index_times(facet, &entry.name)?))
 }
 
 /// `(index, time)` of every row of a metadata facet, in stored order ([`metadata_index_times`]).
@@ -458,16 +453,14 @@ fn index_times<T: ChunkReader + 'static>(facet: ParquetRecordBatchReaderBuilder<
 /// split layout's; the reader refuses the packed one of pre-0.7.0 archives): two columns, and a
 /// second time only when one is null. A facet without the column states nothing, and stays as read.
 pub(crate) fn scans_without_configuration(reader: &MzPeakReader, wavelength: bool) -> Result<HashMap<u64, Vec<usize>>> {
-    let member = if wavelength {
-        Some("wavelength_spectra_metadata_scans.parquet".to_string())
-    } else {
-        reader.file_index().find_entry(&EntityType::Spectrum, &DataKind::Scans).map(|fe| fe.name.clone())
+    let Some(entry) = reader.file_index().find_entry(&spectrum_entity(wavelength), &DataKind::Scans) else {
+        return Ok(HashMap::new());
     };
-    let Some(member) = member.filter(|m| archive_has_member(reader, m)) else { return Ok(HashMap::new()) };
+    let member = &entry.name;
     // Each scan row as (spectrum index, whether its configuration is null), in stored order; a
     // batch without a null is not walked unless `all` asks for every row.
     let rows = |all: bool, visit: &mut dyn FnMut(u64, bool)| -> Result<()> {
-        let facet = reader.open_parquet(&member).with_context(|| format!("opening {member}"))?;
+        let facet = reader.open_parquet(member).with_context(|| format!("opening {member}"))?;
         let schema = facet.schema().clone();
         let column = ["instrument_configuration_id", "instrument_configuration_ref"].into_iter().find(|c| schema.column_with_name(c).is_some());
         let (Ok(source), Some(column)) = (schema.index_of("source_index"), column) else { return Ok(()) };
@@ -510,18 +503,15 @@ pub(crate) fn scans_without_configuration(reader: &MzPeakReader, wavelength: boo
     Ok(without)
 }
 
-/// Whether the archive `reader` opened holds a member called `name`.
-pub(crate) fn archive_has_member(reader: &MzPeakReader, name: &str) -> bool {
-    reader.list_all_files_in_archive().iter().any(|n| n == name)
-}
-
 /// The spectra `opts` keeps in the archive `reader` opened, from one scan of its spectrum metadata —
 /// what [`run`] filters by, for the `.mzpeak` → mzML export. The export used to open the archive a
 /// second time for this and parse its index again, every warning of that parse (one per vendor
 /// member of a timsTOF archive) printed twice.
 pub fn surviving_spectra(reader: &MzPeakReader, opts: &FilterOpts) -> Result<Survivors> {
-    let member = reader_metadata_member(reader);
-    let facet = reader.open_parquet(&member).with_context(|| format!("opening {member}"))?;
+    let Some(entry) = reader.file_index().find_entry(&EntityType::Spectrum, &DataKind::Metadata) else {
+        return Ok(Survivors::default());
+    };
+    let facet = reader.open_parquet(&entry.name).with_context(|| format!("opening {}", entry.name))?;
     compute_survivors(facet, opts).context("computing surviving spectra")
 }
 
@@ -569,6 +559,7 @@ impl Renumber {
 
 /// What a spectrum filter keeps, read from the spectrum metadata ([`compute_survivors`]).
 #[derive(Debug)]
+#[derive(Default)]
 pub struct Survivors {
     /// The kept spectra and their new indices.
     pub kept: Renumber,
@@ -740,16 +731,6 @@ fn classify_facet(bytes: &[u8], fe: &FileEntry) -> Result<Facet> {
     // `precursors` facet from a chromatogram's — they have the same columns — and getting it wrong
     // filters the wrong table.
     //
-    // "Trust" is bounded: an index entry that contradicts the member name is a malformed manifest,
-    // and acting on it would filter a chromatogram table against spectrum survivors. Refuse instead.
-    let named_chromatogram = fe.name.rsplit('/').next().unwrap_or(&fe.name).starts_with("chromatogram");
-    if matches!(fe.entity_type, EntityType::Spectrum) && named_chromatogram {
-        bail!(
-            "index entry for {} claims entity_type=spectrum but the member is named as a \
-             chromatogram facet — the archive's index is inconsistent, refusing to filter it",
-            fe.name
-        );
-    }
     if matches!(fe.entity_type, EntityType::Spectrum) {
         if has_top_level(bytes, "index")? && matches!(fe.data_kind, DataKind::Metadata) {
             return Ok(Facet::SpectrumMetaFlat);
@@ -891,11 +872,9 @@ fn process_parquet(
             let f = field.clone();
             (Box::new(move |b| filter_by_struct_key(b, &f, "wavelength_spectrum_index", kept, false)), CountMode::WavelengthData(field))
         }
-        (Facet::ChromatogramSecondary, None, _) => (copy(), CountMode::Vendor),
-        // A chromatogram's precursor has the spectrum precursor's schema: its `precursor_index` and
-        // `precursor_id` name the spectrum it was selected from. Copied as they were, one naming a
-        // filtered-out spectrum survived the rewrite, and the mzML export wrote it as a spectrumRef.
-        (Facet::ChromatogramSecondary, Some(s), _) => (Box::new(move |b| Ok(Some(remap_references(b, s, nulled)?))), CountMode::Vendor),
+        // Chromatogram precursor references target chromatograms; RT trims points without
+        // removing or renumbering their parent chromatograms.
+        (Facet::ChromatogramSecondary, _, _) => (copy(), CountMode::Vendor),
         (Facet::SpectrumMeta | Facet::SpectrumMetaFlat, None, _) => (copy(), CountMode::SpectrumMeta),
         (Facet::SpectrumData(field), None, _) => (copy(), CountMode::SpectrumData(field)),
         (Facet::SpectrumSecondary | Facet::VendorOrdinal, None, _) => (copy(), CountMode::Vendor),
@@ -915,9 +894,12 @@ fn process_parquet(
         (Facet::VendorOrdinal, Some(s), _) => (Box::new(move |b| filter_by_top_key(b, "ordinal", &s.kept)), CountMode::Vendor),
         (Facet::ChromatogramData(field), _, _) => {
             let (rt, f) = (opts.rt, field.clone());
-            let map: BatchMap = Box::new(move |b| match rt {
-                Some((lo, hi)) => filter_chromatogram_time(b, &f, lo, hi),
-                None => Ok(Some(b.clone())),
+            let axis = ChromTimeAxis::from_facet(&ParquetRecordBatchReaderBuilder::try_new(bytes_of(bytes))?, &field)?;
+            let map: BatchMap = Box::new(move |batch| {
+                let Some(rt) = rt else { return Ok(Some(batch.clone())) };
+                let data = struct_col(batch, &f).ok_or_else(|| anyhow!("expected {f} struct column"))?;
+                let Some(mask) = axis.mask(data, rt) else { return Ok(Some(batch.clone())) };
+                Ok(Some(filter_record_batch(batch, &mask)?))
             });
             (map, CountMode::ChromatogramData(field))
         }
@@ -985,7 +967,7 @@ where
     // key-value pairs into `builder.schema()`, and ArrowWriter serialises that schema into
     // ARROW:schema, where Arrow C++ and pyarrow read the pre-filter counts back as the schema metadata.
     // The key-value list preserved below carries everything else.
-    let schema: SchemaRef = Arc::new(builder.schema().as_ref().clone().with_metadata(Default::default()));
+    let schema: SchemaRef = Arc::new(builder.schema().as_ref().clone().with_metadata(arrow::datatypes::Metadata::default()));
     let orig_kv: Vec<KeyValue> = builder
         .metadata()
         .file_metadata()
@@ -993,6 +975,16 @@ where
         .map(|v| v.clone())
         .unwrap_or_default();
     let source = builder.metadata().clone();
+    let signal_key = match mode {
+        CountMode::SpectrumData(field) => Some((mzpeak_prototyping::constants::SPECTRUM_ARRAY_INDEX, field)),
+        CountMode::ChromatogramData(field) => Some((mzpeak_prototyping::constants::CHROMATOGRAM_ARRAY_INDEX, field)),
+        CountMode::WavelengthData(field) => Some((mzpeak_prototyping::constants::WAVELENGTH_SPECTRUM_ARRAY_INDEX, field)),
+        _ => None,
+    };
+    let signal_index = signal_key.map(|(key, _)| axis_index(&source, key)).transpose()?.flatten();
+    let intensity = signal_key.zip(signal_index.as_ref())
+        .and_then(|((_, field), index)| axis_buffer(index, field, "MS:1000515", "chunk_secondary"))
+        .map_or("intensity", |(name, _)| name);
     let reader = builder.build()?;
 
     // Preserve original KV except ARROW:schema (regenerated) and the count keys we recompute.
@@ -1033,7 +1025,7 @@ where
             if out.num_rows() == 0 {
                 continue;
             }
-            accumulate_counts(&out, mode, &mut rows, &mut points, &mut keys);
+            accumulate_counts(&out, mode, intensity, &mut rows, &mut points, &mut keys);
             write_row_groups(&mut writer, &mut row_groups, out, None)?;
         }
         // Append the recomputed counts as footer KV.
@@ -1049,6 +1041,7 @@ where
 fn accumulate_counts(
     batch: &RecordBatch,
     mode: &CountMode,
+    intensity: &str,
     rows: &mut u64,
     points: &mut u64,
     keys: &mut BTreeSet<u64>,
@@ -1072,7 +1065,7 @@ fn accumulate_counts(
                     }
                 }
                 // point layout: one row per data point; chunk layout: sum the intensity-list items.
-                match intensity_list_len(s) {
+                match intensity_list_len(s, intensity) {
                     Some(n) => *points += n,
                     None => *points += batch.num_rows() as u64,
                 }
@@ -1086,7 +1079,7 @@ fn accumulate_counts(
                     }
                 }
                 // point layout → one point per row; chunk layout → sum of the intensity list lengths.
-                match intensity_list_len(s) {
+                match intensity_list_len(s, intensity) {
                     Some(n) => *points += n,
                     None => *points += batch.num_rows() as u64,
                 }
@@ -1104,7 +1097,7 @@ fn accumulate_counts(
                         keys.insert(idx.value(r));
                     }
                 }
-                match intensity_list_len(s) {
+                match intensity_list_len(s, intensity) {
                     Some(n) => *points += n,
                     None => *points += batch.num_rows() as u64,
                 }
@@ -1118,8 +1111,8 @@ fn accumulate_counts(
 /// a chunk-layout facet). `intensity` is always a populated plain list, unlike the m/z/time value list
 /// which may be empty when a numpress transform is active. Returns None for point-layout structs
 /// (scalar `intensity`), where the data-point count is the row count.
-fn intensity_list_len(s: &StructArray) -> Option<u64> {
-    let col = s.column_by_name("intensity")?;
+fn intensity_list_len(s: &StructArray, name: &str) -> Option<u64> {
+    let col = s.column_by_name(name)?;
     match col.data_type() {
         DataType::LargeList(_) => {
             let l = col.as_any().downcast_ref::<arrow::array::LargeListArray>()?;
@@ -1136,8 +1129,8 @@ fn intensity_list_len(s: &StructArray) -> Option<u64> {
 }
 
 /// The `intensity`-list length of a single chunk row (chunk-layout point count for that chunk).
-fn intensity_row_len(s: &StructArray, row: usize) -> u64 {
-    let Some(col) = s.column_by_name("intensity") else { return 1 };
+fn intensity_row_len(s: &StructArray, name: &str, row: usize) -> u64 {
+    let Some(col) = s.column_by_name(name) else { return 1 };
     if let Some(l) = col.as_any().downcast_ref::<arrow::array::LargeListArray>() {
         (l.value_offsets()[row + 1] - l.value_offsets()[row]) as u64
     } else if let Some(l) = col.as_any().downcast_ref::<arrow::array::ListArray>() {
@@ -1328,98 +1321,101 @@ fn map_indices(col: &ArrayRef, new: impl Fn(u64) -> Option<u64>) -> Result<Array
     Ok(arrow::compute::cast_with_options(&mapped, col.data_type(), &opts)?)
 }
 
-/// `--rt` is in minutes, the unit of `spectrum.time`, but a chromatogram time axis declares its own
-/// unit. The converter stores minutes on every lane, while an mzML-lane archive built by 0.11.5 or
-/// earlier declares ProteoWizard's seconds (and holds its synthesized TIC/BPC in minutes under that
-/// label, which this cannot tell apart). The factor that takes a window in minutes into the unit of
-/// `child`.
-fn minutes_in_axis(s: &StructArray, child: &str) -> f64 {
-    let DataType::Struct(fields) = s.data_type() else { return 1.0 };
-    match fields.iter().find(|f| f.name() == child).and_then(|f| f.metadata().get("unit")).map(String::as_str) {
-        Some("UO:0000010") => 60.0,
-        Some("UO:0000028") => 60_000.0,
+/// Find an array by CV accession and buffer role in the Parquet footer, independent of its name.
+fn axis_index(footer: &ParquetMetaData, key: &str) -> Result<Option<serde_json::Value>> {
+    footer.file_metadata().key_value_metadata().into_iter().flatten()
+        .find(|kv| kv.key == key).and_then(|kv| kv.value.as_deref())
+        .map(|json| serde_json::from_str(json).with_context(|| format!("reading {key}")))
+        .transpose()
+}
+
+fn axis_buffer<'a>(index: &'a serde_json::Value, field: &str, accession: &str, role: &str) -> Option<(&'a str, Option<&'a str>)> {
+    index["entries"].as_array()?.iter().find_map(|entry| {
+        if entry["array_type"] != accession || entry["buffer_format"] != role {
+            return None;
+        }
+        let (root, child) = entry["path"].as_str()?.split_once('.')?;
+        (root == field).then(|| (child, entry["unit"].as_str()))
+    })
+}
+
+struct ChromTimeAxis {
+    point: Option<String>,
+    bounds: Option<(String, String)>,
+    intensity: String,
+    scale: Option<f64>,
+}
+
+impl ChromTimeAxis {
+    fn from_facet<T: ChunkReader + 'static>(facet: &ParquetRecordBatchReaderBuilder<T>, field: &str) -> Result<Self> {
+        const INDEX: &str = mzpeak_prototyping::constants::CHROMATOGRAM_ARRAY_INDEX;
+        let Some(index) = axis_index(facet.metadata(), INDEX)? else {
+            // Prior archives without the footer used the conventional column names.
+            return Ok(Self {
+                point: Some("time".into()),
+                bounds: Some(("time_chunk_start".into(), "time_chunk_end".into())),
+                intensity: "intensity".into(),
+                scale: None,
+            });
+        };
+        let time = |role| axis_buffer(&index, field, "MS:1000595", role);
+        let point = time("point");
+        let bounds = time("chunk_start").zip(time("chunk_end"));
+        Ok(Self {
+            point: point.map(|(name, _)| name.into()),
+            bounds: bounds.map(|((start, _), (end, _))| (start.into(), end.into())),
+            intensity: axis_buffer(&index, field, "MS:1000515", "chunk_secondary")
+                .map_or_else(|| "intensity".into(), |(name, _)| name.into()),
+            scale: point.or_else(|| bounds.map(|(start, _)| start)).and_then(|(_, unit)| unit).map(minutes_scale),
+        })
+    }
+
+    fn mask(&self, data: &StructArray, (lo, hi): (f64, f64)) -> Option<BooleanArray> {
+        let scale = |name| self.scale.unwrap_or_else(|| {
+            let DataType::Struct(fields) = data.data_type() else { return 1.0 };
+            fields.iter().find(|f| f.name() == name).and_then(|f| f.metadata().get("unit"))
+                .map_or(1.0, |unit| minutes_scale(unit))
+        });
+        if let Some((name, axis)) = self.point.as_deref().and_then(|name| Some((name, float_child(data, name)?))) {
+            let k = scale(name);
+            return Some(axis.iter().map(|t| Some(t.is_some_and(|t| t >= lo * k && t <= hi * k))).collect());
+        }
+        let (start, end) = self.bounds.as_ref()?;
+        let k = scale(start.as_str());
+        let (start, end) = (float_child(data, start)?, float_child(data, end)?);
+        Some(start.iter().zip(end.iter()).map(|(start, end)| {
+            Some(start.zip(end).is_some_and(|(start, end)| end >= lo * k && start <= hi * k))
+        }).collect())
+    }
+}
+
+fn minutes_scale(unit: &str) -> f64 {
+    match unit {
+        "UO:0000010" => 60.0,
+        "UO:0000028" => 60_000.0,
+        "UO:0000032" => 1.0 / 60.0,
         _ => 1.0,
     }
 }
 
-/// Truncate chromatogram data to the RT window [lo, hi] (minutes, see [`minutes_in_axis`]). Two layouts,
-/// with times of any float width ([`float_child`]):
-///   * **point** (`<field>.time`): keep rows whose time is in the window.
-///   * **chunk** (`<field>.time_chunk_start`/`_end`): keep whole chunk rows that OVERLAP the window
-///     (chunk-granularity truncation — we never edit chunk list contents, mirroring the whole-spectrum
-///     peak policy). A layout with neither is copied unchanged (cannot locate a time axis).
-fn filter_chromatogram_time(
-    batch: &RecordBatch,
-    field: &str,
-    lo: f64,
-    hi: f64,
-) -> Result<Option<RecordBatch>> {
-    let s = struct_col(batch, field)
-        .ok_or_else(|| anyhow!("expected `{field}` struct column"))?;
-    if let Some(time) = float_child(s, "time") {
-        let k = minutes_in_axis(s, "time");
-        let (lo, hi) = (lo * k, hi * k);
-        let mask: BooleanArray = (0..time.len())
-            .map(|r| Some(!time.is_null(r) && time.value(r) >= lo && time.value(r) <= hi))
-            .collect();
-        return Ok(Some(filter_record_batch(batch, &mask)?));
-    }
-    if let (Some(start), Some(end)) = (float_child(s, "time_chunk_start"), float_child(s, "time_chunk_end")) {
-        let k = minutes_in_axis(s, "time_chunk_start");
-        let (lo, hi) = (lo * k, hi * k);
-        let mask: BooleanArray = (0..start.len())
-            .map(|r| Some(end.value(r) >= lo && start.value(r) <= hi))
-            .collect();
-        return Ok(Some(filter_record_batch(batch, &mask)?));
-    }
-    log::warn!("chromatograms: no recognizable time axis in `{field}`; copying unchanged");
-    Ok(Some(batch.clone()))
-}
-
-// ══════════════════════════════════════════════════════════════════════════════════════════════
-// Chromatogram per-chromatogram point-count refresh
-// ══════════════════════════════════════════════════════════════════════════════════════════════
-
-/// Which of each chromatogram's points survive the RT window truncation: chromatogram_index → one
-/// flag per point, in stored order, decided as [`filter_chromatogram_time`] decides. Reads
-/// `chromatograms_data` once. `None` when the facet has no time axis to cut on: the data are then
-/// copied unchanged, and so is the metadata.
-fn chromatogram_kept_points(bytes: &[u8], (lo, hi): (f64, f64)) -> Result<Option<HashMap<u64, Vec<bool>>>> {
+/// The same mask as the output pass, expanded to one flag per chromatogram point for auxiliary arrays.
+fn chromatogram_kept_points(bytes: &[u8], rt: (f64, f64)) -> Result<Option<HashMap<u64, Vec<bool>>>> {
     let builder = ParquetRecordBatchReaderBuilder::try_new(bytes_of(bytes))?;
-    let field = {
-        let sch = builder.schema();
-        sch.fields()
-            .iter()
-            .find(|f| matches!(f.data_type(), DataType::Struct(c) if c.iter().any(|x| x.name()=="chromatogram_index")))
-            .map(|f| f.name().clone())
-            .ok_or_else(|| anyhow!("chromatograms_data has no chromatogram_index struct"))?
-    };
-    let reader = builder.build()?;
+    let field = struct_with_child(bytes, "chromatogram_index")?
+        .ok_or_else(|| anyhow!("chromatogram signal has no chromatogram_index struct"))?;
+    let axis = ChromTimeAxis::from_facet(&builder, &field)?;
     let mut kept: HashMap<u64, Vec<bool>> = HashMap::new();
-    for batch in reader {
+    for batch in builder.build()? {
         let batch = batch?;
-        let s = struct_col(&batch, &field).unwrap();
-        let idx = u64_child(s, "chromatogram_index").unwrap();
-        if let Some(time) = float_child(s, "time") {
-            // Point layout: one point per row.
-            let k = minutes_in_axis(s, "time");
-            let (lo, hi) = (lo * k, hi * k);
-            for r in 0..idx.len() {
-                let keep = !time.is_null(r) && time.value(r) >= lo && time.value(r) <= hi;
-                kept.entry(idx.value(r)).or_default().push(keep);
-            }
-        } else if let (Some(start), Some(end)) =
-            (float_child(s, "time_chunk_start"), float_child(s, "time_chunk_end"))
-        {
-            // Chunk layout: a kept (overlapping) chunk keeps its whole intensity list.
-            let k = minutes_in_axis(s, "time_chunk_start");
-            let (lo, hi) = (lo * k, hi * k);
-            for r in 0..idx.len() {
-                let keep = end.value(r) >= lo && start.value(r) <= hi;
-                kept.entry(idx.value(r)).or_default().extend(std::iter::repeat_n(keep, intensity_row_len(s, r) as usize));
-            }
-        } else {
+        let data = struct_col(&batch, &field).ok_or_else(|| anyhow!("expected {field} struct column"))?;
+        let idx = u64_child(data, "chromatogram_index").ok_or_else(|| anyhow!("chromatogram_index is not an integer column"))?;
+        let Some(mask) = axis.mask(data, rt) else {
+            log::warn!("chromatogram signal has no time axis; copying its points");
             return Ok(None);
+        };
+        for (row, keep) in mask.values().iter().enumerate() {
+            let n = intensity_row_len(data, &axis.intensity, row) as usize;
+            kept.entry(idx.value(row)).or_default().extend(std::iter::repeat_n(keep, n));
         }
     }
     Ok(Some(kept))
@@ -1716,29 +1712,40 @@ fn carry_index_metadata(
     injected: &[String],
     spectra: Option<&Survivors>,
     renumbered: &[&str],
+    imaging_removed: bool,
 ) -> Result<()> {
     // Signal rows left the archive: a block that counts them no longer describes it.
     let signal_rewritten = spectra.is_some_and(|s| s.kept.len() != s.total);
-    let mut dropped_blocks: Vec<&str> = Vec::new();
+    let mut dropped_blocks = if imaging_removed { vec!["imaging"] } else { Vec::new() };
     let empty = serde_json::Map::new();
     let meta = index.get("metadata").and_then(|m| m.as_object()).unwrap_or(&empty);
     let step = FilterStep::plan(meta, opts);
-    // The step's two lists: the source's, with the step's entries appended (written where the source
-    // index holds none, too).
-    for (k, entry) in [("data_processing_method_list", Some(&step.processing)), ("software_list", step.software.as_ref())] {
-        let mut list = meta.get(k).cloned().unwrap_or_else(|| serde_json::json!([]));
-        if let (Some(arr), Some(entry)) = (list.as_array_mut(), entry) {
-            arr.push(entry.clone());
+    let mut meta = meta.clone();
+    let filter_method = &step.processing["methods"][0];
+    let processing = meta.entry("data_processing_method_list").or_insert_with(|| serde_json::json!([]));
+    if let Some(entries) = processing.as_array_mut() {
+        for entry in entries.iter_mut() {
+            if let Some(methods) = entry.get_mut("methods").and_then(serde_json::Value::as_array_mut) {
+                let mut method = filter_method.clone();
+                method["order"] = serde_json::json!(methods.iter().filter_map(|m| m["order"].as_i64()).max().unwrap_or(0).saturating_add(1));
+                methods.push(method);
+            }
         }
-        if meta.contains_key(k) || entry.is_some() {
-            w.add_index_metadata(k, &list).map_err(|e| anyhow!("index metadata {k}: {e}"))?;
+        entries.push(step.processing);
+    }
+    if let Some(software) = step.software {
+        if let Some(entries) = meta.entry("software_list").or_insert_with(|| serde_json::json!([])).as_array_mut() {
+            entries.push(software);
         }
     }
-    for (k, v) in meta {
-        // Everything else verbatim.
-        if k == "data_processing_method_list" || k == "software_list" {
-            continue;
+    let cv_list = meta.entry("cv_list").or_insert_with(|| serde_json::json!([]));
+    if let Some(cvs) = cv_list.as_array_mut() {
+        if !cvs.iter().any(|cv| cv["id"] == "MS") {
+            cvs.push(serde_json::to_value(mzpeak_prototyping::param::ms_cv_entry())?);
         }
+    }
+    mzpeak_prototyping::param::normalize_wire_metadata(&mut meta);
+    for (k, v) in &meta {
         if k == crate::fidelity::BLOCK && signal_rewritten {
             dropped_blocks.push(crate::fidelity::BLOCK);
         } else if k == "imaging" {
@@ -1933,25 +1940,79 @@ fn filter_processing_entry(opts: &FilterOpts, id: &str, software: &str) -> serde
 }
 
 /// Map member name → FileEntry from the original index `files` list.
-fn index_file_entries(index: &serde_json::Value) -> HashMap<String, FileEntry> {
-    let mut map = HashMap::new();
-    if let Some(files) = index.get("files").and_then(|f| f.as_array()) {
-        for f in files {
-            if let Ok(entry) = serde_json::from_value::<FileEntry>(f.clone()) {
-                map.insert(entry.name.clone(), entry);
+fn index_file_entries(index: &serde_json::Value) -> Result<HashMap<String, FileEntry>> {
+    let files: Vec<FileEntry> = serde_json::from_value(index["files"].clone()).context("parsing the manifest's files list")?;
+    Ok(files.into_iter().map(|entry| (entry.name.clone(), entry)).collect())
+}
+
+enum RewriteInput {
+    Zip(zip::ZipArchive<BufReader<File>>),
+    Directory(PathBuf),
+}
+
+impl RewriteInput {
+    fn open(path: &Path) -> Result<(Self, serde_json::Value)> {
+        let mut input = if path.is_dir() {
+            Self::Directory(path.to_path_buf())
+        } else {
+            Self::Zip(zip::ZipArchive::new(BufReader::new(File::open(path)?))?)
+        };
+        let index = serde_json::from_slice(&input.read("mzpeak_index.json")?)
+            .context("parsing mzpeak_index.json")?;
+        Ok((input, index))
+    }
+
+    fn open_member(&mut self, name: &str) -> Result<Box<dyn Read + '_>> {
+        match self {
+            Self::Zip(zip) => Ok(Box::new(zip.by_name(name).with_context(|| format!("opening member {name}"))?)),
+            Self::Directory(path) => {
+                let member = mzpeak_prototyping::archive::directory_member_path(path, name)?;
+                Ok(Box::new(BufReader::new(File::open(member)?)))
             }
         }
     }
-    map
+
+    fn read(&mut self, name: &str) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.open_member(name)?.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn names(&self, files: &HashMap<String, FileEntry>) -> Vec<String> {
+        match self {
+            Self::Zip(zip) => zip.file_names().filter(|name| !name.ends_with('/')).map(str::to_owned).collect(),
+            Self::Directory(_) => {
+                let mut names = files.keys().cloned().collect::<Vec<_>>();
+                names.sort_unstable();
+                names.push("mzpeak_index.json".to_owned());
+                names
+            }
+        }
+    }
+}
+
+fn has_positioned_scan(bytes: &[u8], kept: Option<&Renumber>) -> Result<bool> {
+    let facet = ParquetRecordBatchReaderBuilder::try_new(bytes_of(bytes))?;
+    let columns = ["source_index", "position_x", "position_y"];
+    let roots = columns.map(|name| facet.schema().index_of(name));
+    let [Ok(source), Ok(x), Ok(y)] = roots else { return Ok(false) };
+    let projection = ProjectionMask::roots(facet.parquet_schema(), [source, x, y]);
+    for batch in facet.with_projection(projection).build()? {
+        let batch = batch?;
+        let Some(source) = batch.column_by_name("source_index").and_then(to_u64) else { return Ok(false) };
+        let (x, y) = (batch.column_by_name("position_x").unwrap(), batch.column_by_name("position_y").unwrap());
+        if (0..batch.num_rows()).any(|row| x.is_valid(row) && y.is_valid(row)
+            && kept.is_none_or(|k| source.is_valid(row) && k.contains(source.value(row))))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Synthesize a FileEntry for a member absent from the original index files list.
 fn synthesize_entry(name: &str) -> FileEntry {
-    if name.ends_with(".parquet") {
-        FileEntry::new(name.to_string(), EntityType::Other("other".into()), DataKind::Other("other".into()))
-    } else {
-        FileEntry::new(name.to_string(), EntityType::Other("other".into()), DataKind::Proprietary)
-    }
+    FileEntry::new(name.to_string(), EntityType::Other("other".into()), DataKind::Other("other".into()))
 }
 
 // ── glob ────────────────────────────────────────────────────────────────────────────────────────
@@ -1975,15 +2036,6 @@ fn glob_match(pat: &str, text: &str) -> bool {
 
 fn bytes_of(b: &[u8]) -> bytes::Bytes {
     bytes::Bytes::copy_from_slice(b)
-}
-
-fn read_member<R: Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>, name: &str) -> Result<Vec<u8>> {
-    let mut f = zip
-        .by_name(name)
-        .with_context(|| format!("member {name} not found"))?;
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf)?;
-    Ok(buf)
 }
 
 fn parquet_schema(bytes: &[u8]) -> Result<SchemaRef> {
@@ -2194,11 +2246,9 @@ mod tests {
         assert_eq!(strs("spectrum_reference"), [None, None, Some("other run".into()), None]);
     }
 
-    /// A chromatogram's precursors keep every row and their own `source_index`, while their references
-    /// to spectra follow the spectrum filter: a kept parent's new index, null (index and id) for a
-    /// parent that was filtered out, and an id naming a filtered-out spectrum nulled.
+    /// Mass spectrum filtering leaves chromatogram parent references intact.
     #[test]
-    fn a_chromatogram_precursor_follows_the_spectra() {
+    fn a_chromatogram_precursor_keeps_its_chromatogram_reference() {
         let bytes = parquet(
             vec![
                 ("source_index", Arc::new(UInt64Array::from(vec![0u64, 1, 2])) as ArrayRef),
@@ -2214,8 +2264,8 @@ mod tests {
         let u64s = |name: &str| to_u64(t.column_by_name(name).unwrap()).unwrap().iter().collect::<Vec<_>>();
         let ids = t.column_by_name("precursor_id").unwrap().as_any().downcast_ref::<arrow::array::LargeStringArray>().unwrap().clone();
         assert_eq!(u64s("source_index"), [Some(0), Some(1), Some(2)]);
-        assert_eq!(u64s("precursor_index"), [None, Some(1), None]);
-        assert_eq!(ids.iter().collect::<Vec<_>>(), [None, Some("s5"), None]);
+        assert_eq!(u64s("precursor_index"), [Some(2), Some(5), None]);
+        assert_eq!(ids.iter().collect::<Vec<_>>(), [Some("s2"), Some("s5"), Some("s6")]);
     }
 
     /// The `encoding_prescan` block names the spectrum that ended the int32 intensities by its new
@@ -2230,6 +2280,26 @@ mod tests {
         assert_eq!(fallback(None), serde_json::json!(70));
         let without = serde_json::json!({"chosen": {"intensity": "int32"}});
         assert_eq!(renumber_prescan_block(&without, Some(&survivors(&[1]))), without, "a block with no fallback is carried as it is");
+    }
+
+    #[test]
+    fn chromatogram_filter_uses_the_array_index_path_and_unit() {
+        let data = StructArray::from(vec![
+            (Arc::new(Field::new("chromatogram_index", DataType::UInt64, false)), Arc::new(UInt64Array::from(vec![0, 0])) as ArrayRef),
+            (Arc::new(Field::new("time", DataType::Float64, false)), Arc::new(Float64Array::from(vec![600.0, 605.0])) as ArrayRef),
+            (Arc::new(Field::new("acquisition_time", DataType::Float64, false)), Arc::new(Float64Array::from(vec![10.0, 60.0])) as ArrayRef),
+        ]);
+        let index = serde_json::json!({"prefix": "point", "entries": [{
+            "path": "point.acquisition_time", "array_type": "MS:1000595",
+            "buffer_format": "point", "unit": "UO:0000010"
+        }]}).to_string();
+        let bytes = parquet(vec![("point", Arc::new(data))], &[("chromatogram_array_index", &index)]);
+        let rt = (0.9, 1.1);
+        let kept = chromatogram_kept_points(&bytes, rt).unwrap().unwrap();
+        assert_eq!(kept[&0], [false, true]);
+        let trimmed = process_parquet("trace", &bytes, Facet::ChromatogramData("point".into()), None,
+            &FilterOpts { rt: Some(rt), ..Default::default() }, Some(&kept), None).unwrap();
+        assert_eq!(parquet_row_count(&trimmed).unwrap(), 1);
     }
 
     /// #20 review: the refreshed `number_of_data_points` keeps the column's type; a UInt64 array under

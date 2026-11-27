@@ -591,7 +591,7 @@ impl<'a> MzSpectrumVisitor<'a> {
                     "parameters" => {
                         self.visit_parameters(spec_arr, &SKIP_PARAMS);
                     }
-                    "data_processing_ref" | "data_processing_id" => {} // TODO: Add a slot for this in the `mzdata` data model
+                    "data_processing_ref" | "data_processing_id" => self.visit_processing_id(spec_arr, index),
                     _ => {
                         log::trace!("Visited unspecified column {colname}");
                         // let metacol = MetadataColumn::new(
@@ -1232,6 +1232,20 @@ pub trait VisitorBuilderBase<'a, T> {
             }
             _ => {
                 todo!("Unsupported data type {:?}", arr.data_type())
+            }
+        }
+    }
+
+    fn visit_processing_id(&mut self, entries: &StructArray, index: usize) where T: ParamDescribed {
+        let column = entries.column(index);
+        for (row, description) in self.iter_instances() {
+            let value = column.as_string_opt::<i64>().and_then(|strings| strings.is_valid(row).then(|| strings.value(row)))
+                .or_else(|| column.as_string_opt::<i32>().and_then(|strings| strings.is_valid(row).then(|| strings.value(row))));
+            if let Some(id) = value {
+                description.add_param(mzdata::Param::new_key_value(
+                    crate::param::ENTITY_PROCESSING_PARAM,
+                    mzdata::params::Value::String(id.into()),
+                ));
             }
         }
     }
@@ -2597,7 +2611,7 @@ impl<'a> MzChromatogramBuilder<'a> {
                     "number_of_auxiliary_arrays" | "auxiliary_arrays" => {}
                     "polarity" => self.visit_polarity(chrom_arr, index),
                     "chromatogram_type" => self.visit_chromatogram_type(chrom_arr, index),
-                    "data_processing_ref" | "data_processing_id" => {}
+                    "data_processing_ref" | "data_processing_id" => self.visit_processing_id(chrom_arr, index),
                     "parameters" => {
                         self.visit_parameters(chrom_arr, &[]);
                     }

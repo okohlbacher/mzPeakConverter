@@ -43,84 +43,45 @@ use crate::{
     },
 };
 
+pub(crate) fn wire_run_metadata(
+    metadata: &FileMetadataConfig,
+    vocabularies: &[ControlledVocabularyEntry],
+) -> serde_json::Map<String, serde_json::Value> {
+    use crate::param;
+    use serde_json::json;
+
+    let mut instruments: Vec<_> = metadata.instrument_configurations().values().map(param::InstrumentConfiguration::from).collect();
+    instruments.sort_by_key(|ic| ic.id);
+    let run = metadata.run_description().unwrap();
+    let run = json!({
+        "id": run.id,
+        "default_instrument_configuration_id": run.default_instrument_id,
+        "default_data_processing_id": run.default_data_processing_id,
+        "default_source_file_id": run.default_source_file_id,
+        "start_time": run.start_time,
+    });
+    let mut wire = serde_json::Map::from_iter([
+        (FILE_DESCRIPTION_KEY.into(), json!(param::FileDescription::from(metadata.file_description()))),
+        (INSTRUMENT_CONFIGURATION_LIST_KEY.into(), json!(instruments)),
+        (DATA_PROCESSING_METHOD_LIST_KEY.into(), json!(metadata.data_processings().iter().map(param::DataProcessing::from).collect::<Vec<_>>())),
+        (SOFTWARE_LIST_KEY.into(), json!(metadata.softwares().iter().map(param::Software::from).collect::<Vec<_>>())),
+        (SAMPLE_LIST_KEY.into(), json!(metadata.samples().iter().map(param::Sample::from).collect::<Vec<_>>())),
+        (SCAN_SETTINGS_LIST_KEY.into(), json!(metadata.scan_settings().into_iter().flatten().map(param::ScanSettings::from).collect::<Vec<_>>())),
+        (MS_RUN_KEY.into(), run),
+        (CV_LIST_KEY.into(), json!(vocabularies)),
+    ]);
+    param::normalize_wire_metadata(&mut wire);
+    wire
+}
+
 macro_rules! implement_mz_metadata {
     () => {
         pub(crate) fn append_metadata(&mut self) {
-            self.append_key_value_metadata(
-                "file_description".to_string(),
-                Some(
-                    serde_json::to_string_pretty(&$crate::param::FileDescription::from(
-                        self.mz_metadata.file_description(),
-                    ))
-                    .unwrap(),
-                ),
-            );
-            let tmp: Vec<_> = self
-                .mz_metadata
-                .instrument_configurations()
-                .values()
-                .map(|v| $crate::param::InstrumentConfiguration::from(v))
-                .collect();
-            self.append_key_value_metadata(
-                "instrument_configuration_list".to_string(),
-                Some(serde_json::to_string_pretty(&tmp).unwrap()),
-            );
-
-            let tmp: Vec<_> = self
-                .mz_metadata
-                .data_processings()
-                .iter()
-                .map(|v| $crate::param::DataProcessing::from(v))
-                .collect();
-            self.append_key_value_metadata(
-                "data_processing_method_list".to_string(),
-                Some(serde_json::to_string_pretty(&tmp).unwrap()),
-            );
-
-            let tmp: Vec<_> = self
-                .mz_metadata
-                .softwares()
-                .iter()
-                .map(|v| $crate::param::Software::from(v))
-                .collect();
-            self.append_key_value_metadata(
-                "software_list".to_string(),
-                Some(serde_json::to_string_pretty(&tmp).unwrap()),
-            );
-
-            let tmp: Vec<_> = self
-                .mz_metadata
-                .samples()
-                .iter()
-                .map(|v| $crate::param::Sample::from(v))
-                .collect();
-
-            self.append_key_value_metadata(
-                "sample_list".to_string(),
-                Some(serde_json::to_string_pretty(&tmp).unwrap()),
-            );
-
-            let tmp: Vec<_> = self
-                .mz_metadata
-                .scan_settings()
-                .map(|vs| {
-                    vs.iter()
-                        .map(|v| $crate::param::ScanSettings::from(v))
-                        .collect()
-                })
-                .unwrap_or_default();
-            self.append_key_value_metadata(
-                "scan_settings_list".to_string(),
-                Some(serde_json::to_string_pretty(&tmp).unwrap()),
-            );
-
-            self.append_key_value_metadata(
-                "run".to_string(),
-                Some(
-                    serde_json::to_string_pretty(self.mz_metadata.run_description().unwrap())
-                        .unwrap(),
-                ),
-            );
+            let cvs = $crate::writer::base::AbstractMzPeakWriter::controlled_vocabularies(self);
+            let metadata = $crate::writer::base::wire_run_metadata(&self.mz_metadata, cvs);
+            for (key, value) in metadata {
+                self.append_key_value_metadata(key, Some(serde_json::to_string_pretty(&value).unwrap()));
+            }
         }
     };
 }
@@ -463,62 +424,9 @@ pub trait AbstractMzPeakWriter {
 
     /// Copy all run-level metadata to the file index
     fn copy_metadata_to_index(&mut self) -> Result<(), serde_json::Error> {
-        self.add_index_metadata(
-            FILE_DESCRIPTION_KEY,
-            &crate::param::FileDescription::from(self.mz_metadata().file_description()),
-        )?;
-
-        let tmp: Vec<_> = self
-            .mz_metadata()
-            .instrument_configurations()
-            .values()
-            .map(|v| crate::param::InstrumentConfiguration::from(v))
-            .collect();
-        self.add_index_metadata(INSTRUMENT_CONFIGURATION_LIST_KEY, &tmp)?;
-
-        let tmp: Vec<_> = self
-            .mz_metadata()
-            .data_processings()
-            .iter()
-            .map(|v| crate::param::DataProcessing::from(v))
-            .collect();
-        self.add_index_metadata(DATA_PROCESSING_METHOD_LIST_KEY, &tmp)?;
-
-        // NOTE: the converter already registers itself (id "mzpeak-convert", MS:1000799) + a
-        // referencing data-processing method in src/main.rs — that IS the provenance entry ("M3"),
-        // so we don't add another here.
-        let tmp: Vec<_> = self
-            .mz_metadata()
-            .softwares()
-            .iter()
-            .map(|v| crate::param::Software::from(v))
-            .collect();
-        self.add_index_metadata(SOFTWARE_LIST_KEY, &tmp)?;
-
-        let tmp: Vec<_> = self
-            .mz_metadata()
-            .samples()
-            .iter()
-            .map(|v| crate::param::Sample::from(v))
-            .collect();
-        self.add_index_metadata(SAMPLE_LIST_KEY, &tmp)?;
-
-        let tmp: Vec<_> = self
-            .mz_metadata()
-            .scan_settings()
-            .map(|vs| {
-                vs.iter()
-                    .map(|v| crate::param::ScanSettings::from(v))
-                    .collect()
-            })
-            .unwrap_or_default();
-        self.add_index_metadata(SCAN_SETTINGS_LIST_KEY, &tmp)?;
-
-        // We always build the run data structure
-        let tmp = self.mz_metadata().run_description().unwrap().clone();
-        self.add_index_metadata(MS_RUN_KEY, &tmp)?;
-
-        self.add_index_metadata(CV_LIST_KEY, &self.controlled_vocabularies().to_vec())?;
+        for (key, value) in wire_run_metadata(self.mz_metadata(), self.controlled_vocabularies()) {
+            self.add_index_metadata(&key, &value)?;
+        }
 
         // Add the version to the index to make sure that it is present
         self.add_index_metadata(VERSION_KEY, &MZPEAK_VERSION)?;

@@ -227,6 +227,29 @@ fn ims_compact_carries_the_exact_vendor_model_on_every_grid_row() {
     assert_eq!(cal["ion_mobility_grid"]["column"], "chunk.mean_inverse_reduced_ion_mobility_grid", "{cal}");
     assert!(cal.get("per_spectrum").is_none() && cal.get("lossless").is_none(), "0.13 keys are gone: {cal}");
     assert_eq!(cal["chunk_width_th"], 50.0, "{cal}");
+    // The grid rows carry the PSI-MS terms (MS:1004031 m/z, MS:1004030 1/K0; 0.18.0 wrote the
+    // placeholders MS:9999002/1), and cv_list declares a release that defines them (4.2.10+).
+    assert_eq!((&cal["mz_grid"]["model"], &cal["ion_mobility_grid"]["model"]), (&"MS:1004031".into(), &"MS:1004030".into()), "{cal}");
+    let (mut mz_rows, mut im_rows) = (0usize, 0usize);
+    for b in member_batches(&archive, "spectra_peaks.parquet", &tmp) {
+        let chunk = b.column_by_name("chunk").expect("chunk facet").as_struct();
+        for (col, want, n) in [("mz_grid", "MS:1004031", &mut mz_rows), ("mean_inverse_reduced_ion_mobility_grid", "MS:1004030", &mut im_rows)] {
+            let grid = chunk.column_by_name(col).unwrap_or_else(|| panic!("no chunk.{col}")).as_struct();
+            let kind = arrow::compute::cast(grid.column_by_name("grid_type").unwrap(), &arrow::datatypes::DataType::Utf8).unwrap();
+            let kind = kind.as_string::<i32>();
+            for i in (0..b.num_rows()).filter(|&i| grid.is_valid(i) && kind.is_valid(i)) {
+                assert_eq!(kind.value(i), want, "chunk.{col} row {i}");
+                *n += 1;
+            }
+        }
+    }
+    assert!(mz_rows > 0 && im_rows > 0, "no grid rows checked ({mz_rows} m/z, {im_rows} 1/K0)");
+    let idx: serde_json::Value = {
+        let mut z = zip::ZipArchive::new(std::fs::File::open(&archive).unwrap()).unwrap();
+        serde_json::from_reader(z.by_name("mzpeak_index.json").unwrap()).unwrap()
+    };
+    let ms = idx["metadata"]["cv_list"].as_array().unwrap().iter().find(|c| c["id"] == "MS").cloned().unwrap();
+    assert_eq!(ms["version"], "4.2.18", "{ms}");
     // Invariant 2/3 at the ARCHIVE level: every MS1 row must carry a real TIC and base-peak
     // intensity — the published corpus once shipped `total_ion_current = 0` on every gridded spectrum.
     let ms1 = ms1_summary_columns(&archive, &tmp);

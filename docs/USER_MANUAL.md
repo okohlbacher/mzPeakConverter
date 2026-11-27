@@ -703,7 +703,9 @@ Contents:
   empty configuration `0` to point at (the spec requires the integer; 0.10.0 briefly wrote `null`,
   which the validator's schema check refuses — fixed in 0.10.2). `cv_list` declares for `MS` the
   `data-version` of the PSI-MS vocabulary mzdata embeds, which every CURIE resolves against, read from
-  that copy (4.1.258 with mzdata 0.67.1; archives through 0.16.0 declared 4.1.249); `UO` and `IMS`,
+  that copy (4.1.258 with mzdata 0.67.1; archives through 0.16.0 declared 4.1.249), but never older
+  than 4.2.18, the release the Bruker grid terms `MS:1004030/31` were checked against (archives
+  through 0.18.0 declared 4.1.258); `UO` and `IMS`,
   which mzdata holds no copy of, stay pinned to one release or commit each.
 - `spectra_metadata.parquet` — per-spectrum descriptors (id, index, MS level,
   polarity, scan time, precursor info, …).
@@ -1796,8 +1798,10 @@ into dedicated `vendor_scan_trailers` (tall + wide) and `vendor_status_log` face
     0.13.0 rewrote its chunked facet into the grid in a second pass (`--ims-grid`, `--no-ims-grid`,
     `--grid-encoding`). All of that is gone in 0.14; archives written by 0.12.x and 0.13.0 still
     read. (A per-scan-delta variant up to v0.7.2 was removed in v0.7.3: no reader decoded it
-    correctly. Reconvert those, and never use one as a size baseline.) The models' placeholder
-    terms `MS:9999001/2` are the reference implementation's until PSI-MS assigns them.
+    correctly. Reconvert those, and never use one as a size baseline.) The models are the PSI-MS
+    terms `MS:1004031` (m/z, `[c0, c1*, c2, c3, c4, timebase, delay]`) and `MS:1004030` (1/K0,
+    `[c6, c7, offset, slope]`), assigned in PSI-MS 4.2.10. Archives through 0.18.0 carry the
+    placeholders `MS:9999002`/`MS:9999001` with the same parameters; they still read.
 - **Shimadzu `.lcd` (two grids, one per facet)** — the native lane stores each facet on the
   reference implementation's chunk grid:
   - **Profile → per-spectrum sqrt grid** in `spectra_data`: one chunk-grid row per spectrum under

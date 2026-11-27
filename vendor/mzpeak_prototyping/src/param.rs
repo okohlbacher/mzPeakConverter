@@ -94,6 +94,20 @@ pub fn parse_curie(v: &str) -> Result<CURIE, String> {
             .parse::<u32>()
             .map(|acc| CURIE::new(mzdata::params::ControlledVocabulary::Unknown, acc))
             .map_err(|e| format!("invalid MZP accession '{rest}': {e}"))
+    } else if let Some((prefix, accession)) = v.split_once(':') {
+        use mzdata::params::ControlledVocabulary as CV;
+        // mzdata's CURIE FromStr does not currently recognize these supported namespaces.
+        let cv = match prefix {
+            "BTO" => Some(CV::BTO),
+            "NCIT" => Some(CV::NCIT),
+            "PRIDE" => Some(CV::PRIDE),
+            _ => None,
+        };
+        if let Some(cv) = cv {
+            accession.parse::<u32>().map(|accession| cv.curie(accession)).map_err(|e| e.to_string())
+        } else {
+            v.parse::<CURIE>().map_err(|e| e.to_string())
+        }
     } else {
         v.parse::<CURIE>().map_err(|e| e.to_string())
     }
@@ -155,7 +169,7 @@ where
         fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
             match parse_curie(v) {
                 Ok(v) => Ok(PathOrCURIE::CURIE(v)),
-                Err(e) => Err(E::custom(e)),
+                Err(_) => Ok(PathOrCURIE::None),
             }
         }
 
@@ -212,7 +226,7 @@ where
         fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
             match parse_curie(v) {
                 Ok(v) => Ok(Some(v)),
-                Err(e) => Err(E::custom(e)),
+                Err(_) => Ok(None),
             }
         }
 
@@ -262,14 +276,16 @@ pub struct MetaParam {
     pub name: Option<String>,
     #[serde(
         serialize_with = "opt_curie_serialize",
-        deserialize_with = "opt_curie_deserialize"
+        deserialize_with = "opt_curie_deserialize",
+        default
     )]
     pub accession: Option<CURIE>,
     #[serde(default)]
     pub value: serde_json::Value,
     #[serde(
         serialize_with = "opt_curie_serialize",
-        deserialize_with = "opt_curie_deserialize"
+        deserialize_with = "opt_curie_deserialize",
+        default
     )]
     pub unit: Option<CURIE>,
 }
@@ -341,9 +357,15 @@ impl ControlledVocabularyEntry {
 /// 2026-09-30). The URI is that release's tagged GitHub raw file, which resolves for every release
 /// (the versioned purl form, `obo/ms/<v>/ms.obo`, 404s). A vocabulary stating no `data-version` is
 /// named by its `date` behind the unversioned purl, since `cv_list` requires a version.
+///
+/// The declared release is never older than [`MIN_PSI_MS_RELEASE`]: the Bruker grid terms
+/// `MS:1004030/31` the writer emits are first in PSI-MS 4.2.10, past the 4.1.258 mzdata 0.67.1
+/// embeds. PSI-MS obsoletes terms and never removes them (284 obsolete in 4.1.258 and in 4.2.18
+/// alike), so every CURIE the embedded copy resolves also resolves in the newer release.
 pub fn ms_cv_entry() -> ControlledVocabularyEntry {
     let v = mzdata::params::MSVocabulary::init_static().version();
-    let uri = match &v.version {
+    let version = v.version.as_deref().map(|e| newer_release(e, MIN_PSI_MS_RELEASE).to_string());
+    let uri = match &version {
         Some(data_version) => format!("https://raw.githubusercontent.com/HUPO-PSI/psi-ms-CV/v{data_version}/psi-ms.obo"),
         None => "http://purl.obolibrary.org/obo/ms.obo".to_string(),
     };
@@ -351,8 +373,18 @@ pub fn ms_cv_entry() -> ControlledVocabularyEntry {
         "MS",
         "Proteomics Standards Initiative Mass Spectrometry Ontology",
         uri,
-        v.version.clone().or_else(|| v.last_updated()),
+        version.or_else(|| v.last_updated()),
     )
+}
+
+/// The PSI-MS release `cv_list` declares at least: the one the grid term definitions
+/// (`MS:1004030/31`, coefficient order included) were checked against.
+pub const MIN_PSI_MS_RELEASE: &str = "4.2.18";
+
+/// The later of two dotted numeric releases (`4.1.258` < `4.2.18`); a non-numeric part sorts low.
+pub fn newer_release<'a>(a: &'a str, b: &'a str) -> &'a str {
+    let key = |s: &str| s.split('.').map(|p| p.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
+    if key(a) >= key(b) { a } else { b }
 }
 
 impl From<mzdata::params::ControlledVocabulary> for ControlledVocabularyEntry {
@@ -1229,7 +1261,8 @@ pub struct MetadataColumn {
     /// The CURIE for the term this column refers to, if any
     #[serde(
         serialize_with = "opt_curie_serialize",
-        deserialize_with = "opt_curie_deserialize"
+        deserialize_with = "opt_curie_deserialize",
+        default
     )]
     pub accession: Option<CURIE>,
     /// The CURIE for the unit of this column, the path to another column that holds it, or None
@@ -1829,3 +1862,113 @@ mod test {
         assert!(cvs[1].uri.ends_with("cv/mzpeak.obo"));
     }
 }
+
+/// Normalize Draft 6 run metadata shared by archive conversions and rewrites.
+pub fn normalize_wire_metadata(metadata: &mut serde_json::Map<String, serde_json::Value>) {
+    use serde_json::{Value, json};
+    if let Some(run) = metadata.get_mut("run").and_then(Value::as_object_mut) {
+        if let Some(id) = run.remove("default_instrument_id") {
+            run.entry("default_instrument_configuration_id").or_insert(id);
+        }
+
+    }
+
+    let software_ids: std::collections::HashSet<String> = metadata.get("software_list").and_then(Value::as_array)
+        .into_iter().flatten().filter_map(|item| item["id"].as_str()).map(str::to_owned).collect();
+    // Required software references must resolve. Keep unknown acquisition and processing software
+    // explicit, without attributing either to a tool that was not stated.
+    let mut unstated = String::from("software_not_stated");
+    if software_ids.contains(&unstated) {
+        let existing = metadata["software_list"].as_array().unwrap().iter().find(|s| {
+            s["id"] == unstated && s["version"] == "" && s["parameters"].as_array().is_some_and(|params| {
+                params.iter().any(|p| p["name"] == "software identity not stated")
+            })
+        });
+        if existing.is_none() {
+            unstated = (2..).map(|n| format!("software_not_stated_{n}")).find(|id| !software_ids.contains(id)).unwrap();
+        }
+    }
+    let mut needs_placeholder = false;
+    let mut repair_ref = |item: &mut Value| {
+        if let Some(item) = item.as_object_mut() {
+            if !item.get("software_reference").and_then(Value::as_str).is_some_and(|id| !id.is_empty() && software_ids.contains(id)) {
+                item.insert("software_reference".into(), json!(unstated));
+                needs_placeholder = true;
+            }
+        }
+    };
+    let normalize_order = |items: &mut [Value]| {
+        items.sort_by_key(|item| item["order"].as_i64().unwrap_or_default());
+        for (i, item) in items.iter_mut().enumerate() {
+            if let Some(item) = item.as_object_mut() {
+                item.insert("order".into(), json!(i + 1));
+            }
+        }
+    };
+    for config in metadata.get_mut("instrument_configuration_list").and_then(Value::as_array_mut).into_iter().flatten() {
+        repair_ref(config);
+        if let Some(components) = config.get_mut("components").and_then(Value::as_array_mut) {
+            normalize_order(components);
+        }
+    }
+    for processing in metadata.get_mut("data_processing_method_list").and_then(Value::as_array_mut).into_iter().flatten() {
+        if let Some(methods) = processing.get_mut("methods").and_then(Value::as_array_mut) {
+            normalize_order(methods);
+            methods.iter_mut().for_each(&mut repair_ref);
+        }
+    }
+    if needs_placeholder && !software_ids.contains(&unstated) {
+        if let Some(software) = metadata.entry("software_list").or_insert_with(|| json!([])).as_array_mut() {
+            software.push(json!({
+                "id": unstated, "version": "", "parameters": [
+                    { "accession": "MS:1000799", "name": "custom unreleased software tool" },
+                    { "name": "software identity not stated" }
+                ]
+            }));
+        }
+    }
+
+    fn collect_prefixes(value: &Value, prefixes: &mut std::collections::BTreeSet<String>) {
+        match value {
+            Value::Object(object) => for (key, child) in object {
+                if matches!(key.as_str(), "accession" | "unit") {
+                    if let Some((prefix, _)) = child.as_str().and_then(|s| s.split_once(':')) {
+                        prefixes.insert(prefix.into());
+                    }
+                }
+                collect_prefixes(child, prefixes);
+            },
+            Value::Array(array) => array.iter().for_each(|item| collect_prefixes(item, prefixes)),
+            _ => {}
+        }
+    }
+
+    let mut prefixes = std::collections::BTreeSet::new();
+    for value in metadata.values() {
+        collect_prefixes(value, &mut prefixes);
+    }
+    if !prefixes.is_empty() {
+        if let Some(cvs) = metadata.entry("cv_list").or_insert_with(|| json!([])).as_array_mut() {
+            use mzdata::params::ControlledVocabulary as CV;
+            let known = [CV::MS, CV::UO, CV::IMS, CV::EFO, CV::OBI, CV::HANCESTRO, CV::BFO, CV::NCIT, CV::BTO, CV::PRIDE];
+            for prefix in prefixes {
+                if cvs.iter().any(|cv| cv["id"] == prefix) {
+                    continue;
+                }
+                let entry = if prefix == MZP_CV_PREFIX {
+                    Some(mzp_cv_entry())
+                } else {
+                    known.iter().find(|cv| cv.prefix() == prefix).map(|cv| (*cv).into())
+                };
+                if let Some(entry) = entry {
+                    cvs.push(json!(entry));
+                }
+            }
+        }
+    }
+}
+
+/// Internal mzdata bridge for the Draft 6 entity processing reference.
+pub const ENTITY_PROCESSING_PARAM: &str = "mzPeak entity processing id";
+/// Preserves per-entity, per-array processing overrides that cannot be expressed by a static array index.
+pub const ARRAY_PROCESSING_PARAM: &str = "mzML array processing overrides";

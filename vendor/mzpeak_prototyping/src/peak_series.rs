@@ -121,7 +121,7 @@ pub fn array_map_to_schema_arrays_and_excess(
 
     for (_, v) in array_map.iter() {
         let buffer_name = BufferName::from_data_array(context, v)
-            .with_sorting_rank((*v.name() == context.default_sorted_array()).then(|| 0));
+            .with_sorting_rank((*v.name() == context.default_sorted_array()).then_some(1));
         let buffer_name = overrides.map(&buffer_name);
 
         let mut fieldref = buffer_name.to_field();
@@ -155,17 +155,8 @@ pub fn array_map_to_schema_arrays_and_excess(
         }
 
         if v.data_len()? != primary_array_len {
-            if primary_array_len == 0 {
-                auxiliary.push(AuxiliaryArray::from_data_array(v)?);
-                continue;
-            } else {
-                unimplemented!(
-                    "Still need to understand usage for uneven arrays: {} had {} points but primary length was {}",
-                    buffer_name,
-                    v.data_len()?,
-                    primary_array_len
-                );
-            }
+            auxiliary.push(AuxiliaryArray::from_data_array(v)?);
+            continue;
         }
 
         fields.push(fieldref.clone());
@@ -230,7 +221,7 @@ pub const MZ_ARRAY: BufferName = BufferName::new(
     BinaryDataArrayType::Float64,
 )
 .with_unit(Unit::MZ)
-.with_sorting_rank(Some(0));
+.with_sorting_rank(Some(1));
 
 pub const WAVELENGTH_ARRAY: BufferName = BufferName::new(
     BufferContext::WavelengthSpectrum,
@@ -238,7 +229,7 @@ pub const WAVELENGTH_ARRAY: BufferName = BufferName::new(
     BinaryDataArrayType::Float32,
 )
 .with_unit(Unit::Nanometer)
-.with_sorting_rank(Some(0));
+.with_sorting_rank(Some(1));
 
 pub const TIME_ARRAY: BufferName = BufferName::new(
     BufferContext::Chromatogram,
@@ -246,7 +237,7 @@ pub const TIME_ARRAY: BufferName = BufferName::new(
     BinaryDataArrayType::Float64,
 )
 .with_unit(Unit::Minute)
-.with_sorting_rank(Some(0));
+.with_sorting_rank(Some(1));
 
 pub const INTENSITY_ARRAY: BufferName = BufferName::new(
     BufferContext::Spectrum,

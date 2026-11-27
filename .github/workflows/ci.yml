@@ -43,6 +43,24 @@ jobs:
           ./target/release/mzpeak-convert tests/fixtures/tiny.pwiz.1.1.mzML -o out.mzpeak --force
           test -f out.mzpeak || { echo "no output produced"; exit 1; }
           echo "convert OK on ${{ matrix.os }}: $(wc -c < out.mzpeak) bytes"
+      - uses: actions/checkout@v4
+        if: runner.os == 'Linux'
+        with:
+          repository: HUPO-PSI/mzPeak-specification
+          ref: d62f97c11f49eb1841149f390c56d49324c3e5d4
+          path: mzpeak-draft6
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        if: runner.os == 'Linux'
+        with:
+          python-version: '3.12'
+      - name: Check emitted archives against the pinned Draft 6
+        if: runner.os == 'Linux'
+        run: |
+          python -m pip install 'pyarrow==26.0.1' 'jsonschema>=4.22,<5' 'referencing>=0.35,<1'
+          ./target/release/mzpeak-convert tests/fixtures/tiny.pwiz.1.1.mzML --lossless -o point.mzpeak
+          ./target/release/mzpeak-convert tests/fixtures/imaging/Synthetic_DeclaredGrid.imzML -o imaging.mzpeak
+          python tools/check_draft6.py --spec mzpeak-draft6 out.mzpeak point.mzpeak imaging.mzpeak
       # Real end-to-end test of the Bruker timsdata SDK path (--bruker-sdk) — Linux only (no macOS SDK).
       # Runs ONLY when the runner exposes libtimsdata.so + a sample .d via repo variables (github-hosted
       # runners lack the licensed SDK, so it is skipped there). Set repo variables TIMSDATA_LIB_DIR (dir

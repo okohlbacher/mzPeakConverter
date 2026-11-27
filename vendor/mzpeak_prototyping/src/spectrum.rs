@@ -29,6 +29,7 @@ pub struct AuxiliaryArray {
     pub name: Param,
     pub data_type: CURIE,
     pub compression: CURIE,
+    pub items: i64,
     pub unit: Option<CURIE>,
     pub parameters: Vec<Param>,
     pub data_processing_ref: Option<Box<str>>,
@@ -88,6 +89,7 @@ impl AuxiliaryArray {
         let mut result = DataArray::wrap(&name, dtype, data);
         result.compression = chosen_compression;
         result.unit = self.unit.map(|c| Unit::from_curie(&c)).unwrap_or_default();
+        result.set_data_processing_reference(self.data_processing_ref);
         if !self.parameters.is_empty() {
             result.params = Some(Box::new(
                 self.parameters.into_iter().map(Param::from).collect(),
@@ -101,6 +103,8 @@ impl AuxiliaryArray {
     ) -> Result<Self, mzdata::spectrum::bindata::ArrayRetrievalError> {
         let mut source = source.clone();
         source.decode_and_store()?;
+        let items = (source.data.len() / source.dtype.size_of()) as i64;
+        let data_processing_ref = source.data_processing_reference().map(Into::into);
         let data = source.data;
 
         let compression = BinaryCompressionType::NoCompression
@@ -124,9 +128,10 @@ impl AuxiliaryArray {
             data,
             data_type,
             compression,
+            items,
             unit,
             parameters: Default::default(),
-            data_processing_ref: None,
+            data_processing_ref,
         };
         if let Some(params) = source.params {
             this.parameters.extend(params.iter().cloned());

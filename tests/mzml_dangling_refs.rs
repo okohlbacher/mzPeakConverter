@@ -91,11 +91,11 @@ fn dangling_references_are_dropped_declared_and_warned_once() {
     assert_eq!(scan_configurations(&archive), [Some(0), None]);
     let ics = m["instrument_configuration_list"].as_array().unwrap();
     assert_eq!(ics.len(), 1, "{ics:?}");
-    assert_eq!(ics[0]["software_reference"], "", "IC1's softwareRef `acquisition` names nothing");
+    assert_eq!(ics[0]["software_reference"], "software_not_stated", "IC1's softwareRef `acquisition` names nothing");
 
     // The self-closing `exporter` is back in the list, so `export`'s method still names it.
     let software = strings(&m["software_list"], "id");
-    assert_eq!(software, ["pwiz", "exporter", "mzpeak-convert"], "{:#}", m["software_list"]);
+    assert_eq!(software, ["pwiz", "exporter", "mzpeak-convert", "software_not_stated"], "{:#}", m["software_list"]);
     assert_eq!(m["software_list"][1]["version"], "0.12");
     let dps = m["data_processing_method_list"].as_array().unwrap();
     let method_software: Vec<(&str, &str)> = dps
@@ -104,11 +104,11 @@ fn dangling_references_are_dropped_declared_and_warned_once() {
         .collect();
     assert_eq!(
         method_software,
-        [("pwiz_conversion", "pwiz"), ("export", "exporter"), ("ghost_processing", ""), ("mzpeak_convert_conversion", "mzpeak-convert")]
+        [("pwiz_conversion", "pwiz"), ("export", "exporter"), ("ghost_processing", "software_not_stated"), ("mzpeak_convert_conversion", "mzpeak-convert")]
     );
 
     // IC7, dp1 and sf9 name nothing: each default is the first entry of its list instead.
-    assert_eq!(m["run"]["default_instrument_id"], 0);
+    assert_eq!(m["run"]["default_instrument_configuration_id"], 0);
     assert_eq!(m["run"]["default_data_processing_id"], "pwiz_conversion");
     assert_eq!(m["run"]["default_source_file_id"], "sf1");
 
@@ -196,7 +196,7 @@ fn references_to_self_closing_entries_are_kept() {
     let files: Vec<(&str, &str)> = files.iter().map(|f| (f["id"].as_str().unwrap(), f["name"].as_str().unwrap())).collect();
     assert_eq!(files, [("sf1", "dangling_refs.raw"), ("sf9", "other.raw")]);
     assert_eq!(m["run"]["default_source_file_id"], "sf9", "the default names the file the source names");
-    assert_eq!(m["run"]["default_instrument_id"], 0);
+    assert_eq!(m["run"]["default_instrument_configuration_id"], 0);
     assert!(!m["transformations"].as_array().unwrap().iter().any(|t| t == DROPPED), "{:#}", m["transformations"]);
     assert!(!log.contains("dropped references"), "{log}");
     let _ = std::fs::remove_dir_all(&dir);

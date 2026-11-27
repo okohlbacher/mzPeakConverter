@@ -396,7 +396,13 @@ impl TimsTofMzGrid2 {
         Self(mz_calibration_model2)
     }
 
-    pub const ACCESSION: CURIE = curie!(MS:9999002);
+    /// `MS:1004031` rustims-approximated Bruker timsTOF m/z grid model 1 and 2 parameters (PSI-MS
+    /// 4.2.10+), encoded `[c0, c1*, c2, c3, c4, a, b]`: `beta` is `c1*`, the digitizer timebase the
+    /// slope `a` and the delay the intercept `b` of `t = a*i + b`.
+    pub const ACCESSION: CURIE = curie!(MS:1004031);
+    /// DELIBERATE DEVIATION: the placeholder written before PSI-MS assigned `MS:1004031` (archives
+    /// through 0.18.0, and mzdata's `as_param`); same parameters, read but never written.
+    pub const LEGACY_ACCESSION: CURIE = curie!(MS:9999002);
 }
 
 impl From<mzdata::io::tdf::MzCalibrationModel2> for TimsTofMzGrid2 {
@@ -490,7 +496,7 @@ impl GridModelLike for TimsTofMzGrid2 {
     where
         Self: Sized,
     {
-        if parameters.len() != 7 || grid_type != Self::ACCESSION {
+        if parameters.len() != 7 || (grid_type != Self::ACCESSION && grid_type != Self::LEGACY_ACCESSION) {
             return None;
         }
         Some(Self::new(MzCalibrationModel2::new(
@@ -537,7 +543,12 @@ impl From<mzdata::io::tdf::TimsCalibrationModel2> for TimsTofTimsLinearGrid2 {
 }
 
 impl TimsTofTimsLinearGrid2 {
-    pub const ACCESSION: CURIE = curie!(MS:9999001);
+    /// `MS:1004030` rustims-approximated Bruker timsTOF ion mobility grid model 2 parameters (PSI-MS
+    /// 4.2.10+), `1/K0 = 1/(c6 + c7/(a*i + b))` encoded `[c6, c7, b, a]`: `offset` is `b`, `slope` `a`.
+    pub const ACCESSION: CURIE = curie!(MS:1004030);
+    /// DELIBERATE DEVIATION: the pre-assignment placeholder (archives through 0.18.0, mzdata's
+    /// `as_param`); same parameters, read but never written.
+    pub const LEGACY_ACCESSION: CURIE = curie!(MS:9999001);
 
     pub fn from_param(param: &Param) -> Option<Self> {
         let v = param.as_slice();
@@ -583,7 +594,7 @@ impl GridModelLike for TimsTofTimsLinearGrid2 {
     where
         Self: Sized,
     {
-        if parameters.len() != 4 || grid_type != Self::ACCESSION {
+        if parameters.len() != 4 || (grid_type != Self::ACCESSION && grid_type != Self::LEGACY_ACCESSION) {
             return None;
         }
         Some(Self::new(TimsCalibrationModel2::new(
@@ -674,10 +685,12 @@ impl GridModelLike for GridEncoding {
             SquareRootLinearGrid::ACCESSION => {
                 SquareRootLinearGrid::from_param(parameters).map(Self::from)
             }
-            TimsTofTimsLinearGrid2::ACCESSION => {
+            TimsTofTimsLinearGrid2::ACCESSION | TimsTofTimsLinearGrid2::LEGACY_ACCESSION => {
                 TimsTofTimsLinearGrid2::from_param(parameters).map(Self::from)
             }
-            TimsTofMzGrid2::ACCESSION => TimsTofMzGrid2::from_param(parameters).map(Self::from),
+            TimsTofMzGrid2::ACCESSION | TimsTofMzGrid2::LEGACY_ACCESSION => {
+                TimsTofMzGrid2::from_param(parameters).map(Self::from)
+            }
             _ => None,
         }
     }
@@ -693,10 +706,10 @@ impl GridModelLike for GridEncoding {
             SquareRootLinearGrid::ACCESSION => {
                 SquareRootLinearGrid::from_parameters(grid_type, parameters).map(Self::from)
             }
-            TimsTofTimsLinearGrid2::ACCESSION => {
+            TimsTofTimsLinearGrid2::ACCESSION | TimsTofTimsLinearGrid2::LEGACY_ACCESSION => {
                 TimsTofTimsLinearGrid2::from_parameters(grid_type, parameters).map(Self::from)
             }
-            TimsTofMzGrid2::ACCESSION => {
+            TimsTofMzGrid2::ACCESSION | TimsTofMzGrid2::LEGACY_ACCESSION => {
                 TimsTofMzGrid2::from_parameters(grid_type, parameters).map(Self::from)
             }
             _ => None,

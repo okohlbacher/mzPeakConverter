@@ -30,6 +30,12 @@ use crate::{
     writer::{base::EntryMetadataDerivedFromData, builder::SpectrumFieldVisitors},
 };
 
+fn append_processing_reference(builder: &mut LargeStringBuilder, params: &[Param]) {
+    use mzdata::params::ParamValue;
+    let id = params.iter().find(|p| p.accession.is_none() && p.name == crate::param::ENTITY_PROCESSING_PARAM);
+    builder.append_option(id.map(|p| p.value.as_str()));
+}
+
 pub trait VisitorBase: Debug {
     /// Whether this visitor will be flattened into the enclosing group or stored as a group node itself
     fn flatten(&self) -> bool {
@@ -1981,6 +1987,7 @@ pub struct AuxiliaryArrayBuilder {
     name: ParamBuilder,
     data_type: CURIEBuilder,
     compression: CURIEBuilder,
+    items: Int64Builder,
     unit: CURIEBuilder,
     parameters: ParamListBuilder,
     data_processing_ref: LargeStringBuilder,
@@ -1997,6 +2004,7 @@ impl Default for AuxiliaryArrayBuilder {
             name: Default::default(),
             data_type: Default::default(),
             compression: Default::default(),
+            items: Default::default(),
             unit: Default::default(),
             parameters: Default::default(),
             data_processing_ref: Default::default(),
@@ -2009,11 +2017,13 @@ impl VisitorBase for AuxiliaryArrayBuilder {
         vec![
             field!(
                 "data",
-                DataType::LargeList(field!("item", DataType::UInt8, false))
+                DataType::LargeList(field!("item", DataType::UInt8, false)),
+                false
             ),
-            field!("name", self.name.as_struct_type()),
-            field!("data_type", self.data_type.as_struct_type()),
-            field!("compression", self.compression.as_struct_type()),
+            field!("name", self.name.as_struct_type(), false),
+            field!("data_type", self.data_type.as_struct_type(), false),
+            field!("compression", self.compression.as_struct_type(), false),
+            field!("items", DataType::Int64, false),
             field!("unit", self.unit.as_struct_type()),
             field!(
                 "parameters",
@@ -2027,10 +2037,11 @@ impl VisitorBase for AuxiliaryArrayBuilder {
     }
 
     fn append_null(&mut self) {
-        self.data.append_null();
-        self.name.append_null();
-        self.data_type.append_null();
-        self.compression.append_null();
+        self.data.append(true);
+        self.name.append_value(&ArrayType::nonstandard("").as_param(None));
+        self.data_type.0.append_value("MS:1000518");
+        self.compression.0.append_value("MS:1000576");
+        self.items.append_value(0);
         self.unit.append_null();
         self.parameters.append_null();
         self.data_processing_ref.append_null();
@@ -2048,6 +2059,7 @@ impl StructVisitor<AuxiliaryArray> for AuxiliaryArrayBuilder {
         self.name.append_value(&item.name);
         self.data_type.append_value(&item.data_type);
         self.compression.append_value(&item.compression);
+        self.items.append_value(item.items);
         self.unit.append_option(item.unit.as_ref());
         self.parameters.append_value(&item.parameters.as_slice());
         self.data_processing_ref
@@ -2071,6 +2083,7 @@ impl ArrayBuilder for AuxiliaryArrayBuilder {
             self.name.finish(),
             self.data_type.finish(),
             self.compression.finish(),
+            finish_it!(self.items),
             self.unit.finish(),
             finish_it!(self.parameters),
             finish_it!(self.data_processing_ref),
@@ -2087,6 +2100,7 @@ impl ArrayBuilder for AuxiliaryArrayBuilder {
             self.name.finish_cloned(),
             self.data_type.finish_cloned(),
             self.compression.finish_cloned(),
+            finish_cloned!(self.items),
             self.unit.finish_cloned(),
             finish_cloned!(self.parameters),
             finish_cloned!(self.data_processing_ref),
@@ -2552,7 +2566,7 @@ impl SpectrumDetailsBuilder {
             }
         }
 
-        self.data_processing_ref.append_null();
+        append_processing_reference(&mut self.data_processing_ref, item.params());
 
         if let Some(arrays) = entry_derived.auxiliary_arrays.as_ref() {
             let b = self.auxiliary_arrays.values();
@@ -2600,7 +2614,7 @@ impl SpectrumDetailsBuilder {
                 if let Some(c) = p.curie() {
                     !self.curies_to_mask.contains(&c)
                 } else {
-                    true
+                    p.name != crate::param::ENTITY_PROCESSING_PARAM
                 }
             }));
         self.curies_to_mask.clear();
@@ -2686,9 +2700,58 @@ pub struct SpectrumBuilder {
     pub(crate) precursor: PrecursorBuilder,
     pub(crate) selected_ion: SelectedIonBuilder,
     id_to_index: HashMap<String, u64>,
+    /// Each spectrum's OWN precursors (its own selections, not the replicated chain), by index, so an
+    /// MSn spectrum can replicate its parents' chains however far back they are (Draft 6: "the writer
+    /// MUST replicate the chain of selected ions from previous MS levels"). The chain itself is
+    /// walked parent by parent, so every selection is held once. Cost: one `Precursor` per stated
+    /// precursor of the run, kept to the end (like `id_to_index`).
+    own_precursors: HashMap<u64, Vec<mzdata::spectrum::Precursor>>,
+}
+
+/// The same selection: same parent reference, isolation window and selected ions. What a read-back
+/// archive restates of a replicated row; not `==`, which also compares params a reader may add.
+fn same_selection(a: &mzdata::spectrum::Precursor, b: &mzdata::spectrum::Precursor) -> bool {
+    let (wa, wb) = (&a.isolation_window, &b.isolation_window);
+    a.precursor_id == b.precursor_id
+        && (wa.target, wa.lower_bound, wa.upper_bound) == (wb.target, wb.lower_bound, wb.upper_bound)
+        && a.ions.len() == b.ions.len()
+        && a.ions.iter().zip(&b.ions).all(|(x, y)| x.mz == y.mz && x.charge == y.charge)
 }
 
 impl SpectrumBuilder {
+    /// The index of the earlier spectrum `p` was selected from, if it is in this file.
+    fn parent_of(&self, p: &mzdata::spectrum::Precursor, me: u64) -> Option<u64> {
+        p.precursor_id
+            .as_ref()
+            .and_then(|s| self.id_to_index.get(s))
+            .copied()
+            .filter(|&i| i < me)
+    }
+
+    /// The rows the precursors `own` of spectrum `me` must replicate, in descending MS level order:
+    /// for each distinct parent (first reference first) its own precursors, then its ancestors.
+    /// Several selections from one parent (SPS, co-isolation) replicate that parent's chain once;
+    /// a parent with several selections contributes all of them.
+    fn ancestors(&self, own: &[&mzdata::spectrum::Precursor], me: u64) -> Vec<mzdata::spectrum::Precursor> {
+        let mut parents: Vec<u64> = Vec::new();
+        for p in own {
+            if let Some(i) = self.parent_of(p, me) {
+                if !parents.contains(&i) {
+                    parents.push(i);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for i in parents {
+            if let Some(theirs) = self.own_precursors.get(&i) {
+                out.extend(theirs.iter().cloned());
+                let theirs: Vec<_> = theirs.iter().collect();
+                out.extend(self.ancestors(&theirs, i));
+            }
+        }
+        out
+    }
+
     pub fn spectrum_metadata_columns(&self) -> Vec<MetadataColumn> {
         self.spectrum.map_metadata_columns()
     }
@@ -2780,7 +2843,34 @@ impl SpectrumBuilder {
                 .append_value(&(self.spectrum_index_counter, self.scan_index_counter, s));
             self.scan_index_counter += 1;
         }
-        for precursor in item.precursor_iter() {
+        // MSn: the spectrum's own precursors (highest MS level first), then the replicated chain. An
+        // archive read back already states the chain: if, for some prefix of the given precursors,
+        // the rest is exactly that prefix's chain, the prefix is the spectrum's own and nothing is
+        // added. Otherwise all given precursors are its own and their chain is appended.
+        let me = self.spectrum_index_counter;
+        let given: Vec<&mzdata::spectrum::Precursor> = item.precursor_iter().collect();
+        // MS2 from an MS1 (no chain to owe): skip the O(n²) prefix search, e.g. for PASEF frames.
+        let has_chain = given.iter().any(|p| {
+            self.parent_of(p, me).is_some_and(|i| self.own_precursors.contains_key(&i))
+        });
+        let own_len = (1..given.len())
+            .filter(|_| has_chain)
+            .find(|&k| {
+                let anc = self.ancestors(&given[..k], me);
+                anc.len() == given.len() - k
+                    && anc.iter().zip(&given[k..]).all(|(a, b)| same_selection(a, b))
+            })
+            .unwrap_or(given.len());
+        let replicated = if own_len == given.len() {
+            self.ancestors(&given, me)
+        } else {
+            Vec::new()
+        };
+        if own_len > 0 {
+            self.own_precursors
+                .insert(me, given[..own_len].iter().map(|p| (*p).clone()).collect());
+        }
+        for precursor in given.iter().copied().chain(replicated.iter()) {
             let precursor_index = precursor
                 .precursor_id
                 .as_ref()
@@ -3039,7 +3129,7 @@ impl ChromatogramDetailsBuilder {
         } else {
             self.chromatogram_type.append_value(&ctype);
         }
-        self.data_processing_ref.append_null();
+        append_processing_reference(&mut self.data_processing_ref, item.params());
 
         if let Some(aux_arrays) = auxiliary_arrays {
             self.number_of_auxiliary_arrays
@@ -3067,7 +3157,7 @@ impl ChromatogramDetailsBuilder {
                 if let Some(c) = p.curie() {
                     !self.curies_to_mask.contains(&c)
                 } else {
-                    true
+                    p.name != crate::param::ENTITY_PROCESSING_PARAM
                 }
             }));
         self.curies_to_mask.clear();
@@ -3504,7 +3594,7 @@ impl WavelengthSpectrumDetailsBuilder {
         self.total_ion_current.append_value(tic);
         self.number_of_data_points.append_value(n_pts as u64);
 
-        self.data_processing_ref.append_null();
+        append_processing_reference(&mut self.data_processing_ref, item.params());
 
         if let Some(arrays) = auxiliary_arrays.as_ref() {
             let b = self.auxiliary_arrays.values();
@@ -3538,7 +3628,7 @@ impl WavelengthSpectrumDetailsBuilder {
                 if let Some(c) = p.curie() {
                     !self.curies_to_mask.contains(&c)
                 } else {
-                    true
+                    p.name != crate::param::ENTITY_PROCESSING_PARAM
                 }
             }));
         self.curies_to_mask.clear();

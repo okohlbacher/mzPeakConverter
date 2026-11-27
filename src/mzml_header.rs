@@ -128,7 +128,7 @@ enum State {
 /// `<softwareRef>` or `<componentList>` and states the run as `run` has it (see the module docs).
 pub struct HeaderFixes<W: Write> {
     inner: W,
-    cv: Option<Cv>,
+    cvs: Vec<Cv>,
     run: RunCell,
     /// `<contact>` elements to write into `<fileDescription>` ([`crate::mzml_contact::Contact::xml`]).
     contacts: Vec<String>,
@@ -149,8 +149,8 @@ impl<W: Write> HeaderFixes<W> {
 
     /// `run` is read when the header is complete, so the lane may fill it any time before the
     /// writer's first spectrum; `contacts` are the `<contact>` elements to write (none by default).
-    pub fn with_run(inner: W, cv: Option<Cv>, run: RunCell, contacts: Vec<String>) -> Self {
-        Self { inner, cv, run, contacts, state: State::Header, held: Vec::new(), shift: 0 }
+    pub fn with_run(inner: W, cvs: impl IntoIterator<Item = Cv>, run: RunCell, contacts: Vec<String>) -> Self {
+        Self { inner, cvs: cvs.into_iter().collect(), run, contacts, state: State::Header, held: Vec::new(), shift: 0 }
     }
 
     /// Pass on what is complete in `held`; with `end`, everything.
@@ -165,7 +165,7 @@ impl<W: Write> HeaderFixes<W> {
                     let Some(end) = tag_end(&self.held[run..]).map(|len| run + len) else {
                         break;
                     };
-                    let mut header = fix_header(&self.held[..run], self.cv.as_ref(), &self.contacts);
+                    let mut header = fix_header(&self.held[..run], &self.cvs, &self.contacts);
                     header.extend(fix_run(&self.held[run..end], self.run.borrow().as_ref()));
                     self.shift = header.len() as i64 - end as i64;
                     self.inner.write_all(&header)?;
@@ -241,12 +241,12 @@ fn rfind(hay: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// The header as it should read. Not UTF-8 (mzdata writes UTF-8), or nothing to fix: as it is.
-fn fix_header(header: &[u8], cv: Option<&Cv>, contacts: &[String]) -> Vec<u8> {
+fn fix_header(header: &[u8], cvs: &[Cv], contacts: &[String]) -> Vec<u8> {
     let Ok(text) = std::str::from_utf8(header) else {
         return header.to_vec();
     };
     let mut text = text.to_string();
-    if let Some(cv) = cv {
+    for cv in cvs {
         declare_cv(&mut text, cv);
     }
     insert_contacts(&mut text, contacts);

@@ -71,7 +71,12 @@ fn raw_tof_bins(peaks: &[u8]) -> Vec<(u64, Vec<u32>)> {
                 let mut acc = 0u32;
                 idx.values().iter().map(|d| { acc += d; acc }).collect()
             } else {
-                let seed = root.column_by_name("tof_chunk_start").unwrap().as_primitive::<Float64Type>().value(r) as u32;
+                let bound = root.column_by_name("tof_chunk_start").unwrap();
+                let seed = if let Some(old) = bound.as_primitive_opt::<Float64Type>() {
+                    old.value(r) as u32
+                } else {
+                    bound.as_primitive::<Int32Type>().value(r) as u32
+                };
                 let d = root.column_by_name("tof_chunk_values").unwrap().as_list::<i64>().value(r);
                 let mut acc = seed;
                 std::iter::once(seed).chain(d.as_primitive::<Int32Type>().values().iter().map(|d| { acc += *d as u32; acc })).collect()

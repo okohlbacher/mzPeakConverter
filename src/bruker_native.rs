@@ -54,7 +54,7 @@ pub(crate) enum ImsMobility<'a> {
 
 /// A grid model as the Param the reference implementation reads it back from
 /// (`GridPolicy::find_grid_model_param` → `GridEncoding::from_param`): the model's own accession
-/// (`MS:9999002` timsTOF m/z, `MS:9999001` TIMS, `MS:1003825` sqrt) with its parameter list.
+/// (`MS:1004031` timsTOF m/z, `MS:1004030` TIMS, `MS:1003825` sqrt) with its parameter list.
 pub(crate) fn grid_param(model: &GridEncoding) -> Param {
     Param::builder()
         .curie(model.grid_type())
@@ -813,7 +813,8 @@ impl TdfMzCalibrationRow {
         let beta = (1.0e12 / (self.c1 * cf)).sqrt();
         // A ModelType-2 row's C3/C4 repeat C0/C2; the reference model would read them as a cubic
         // term and an m/z shift (m/z 270 → 21 on SBA415). Its grid is the quadratic; the calibrant
-        // polynomial has no place in `MS:9999002` and is declared instead (`mz_model_summary`).
+        // polynomial has no place in `MS:1004031`'s seven parameters (an approximation by its own
+        // definition) and is declared instead (`mz_model_summary`).
         let (c3, c4) = if self.model_type == 2 { (0.0, 0.0) } else { (self.c3, self.c4) };
         [self.c0, beta, self.c2 / cf, c3, c4, self.digitizer_timebase, self.digitizer_delay]
     }
@@ -2449,6 +2450,58 @@ mod empty_frame_read_tests {
 
 #[cfg(test)]
 mod grid_model_tests {
+
+    /// Emission uses the assigned PSI-MS terms; the 0.18.0 placeholders still decode, to the same
+    /// model; and the packing evaluates as the MS:1004030/31 definitions state it (PSI-MS 4.2.18).
+    #[test]
+    fn assigned_grid_accessions_legacy_decode_and_cv_packing() {
+        use mzdata::io::tdf::{MzCalibrationModel2, TimsCalibrationModel2};
+        use mzdata::params::ParamDescribed as _;
+        use mzpeak_prototyping::grid::{GridEncoding, GridModelLike, TimsTofMzGrid2, TimsTofTimsLinearGrid2};
+
+        assert_eq!(TimsTofTimsLinearGrid2::ACCESSION.to_string(), "MS:1004030");
+        assert_eq!(TimsTofMzGrid2::ACCESSION.to_string(), "MS:1004031");
+
+        // MS:1004030: [c6, c7, b, a], x_i = 1/(c6 + c7/(a*i + b)).
+        let (c6, c7, b, a) = (0.0071422641733084, 164.998795925213, 241.408, -0.2018);
+        let tims = [c6, c7, b, a];
+        let g = GridEncoding::from_parameters(TimsTofTimsLinearGrid2::ACCESSION, &tims).unwrap();
+        let legacy = GridEncoding::from_parameters(TimsTofTimsLinearGrid2::LEGACY_ACCESSION, &tims).unwrap();
+        assert_eq!(g, legacy);
+        assert_eq!(legacy.grid_type(), TimsTofTimsLinearGrid2::ACCESSION);
+        assert_eq!(g.parameters(), tims.to_vec());
+        for i in [0u32, 1, 400, 708] {
+            assert_eq!(g.from_index(i), 1.0 / (c6 + c7 / (a * i as f64 + b)), "scan {i}");
+        }
+
+        // MS:1004031: [c0, c1*, c2, c3, c4, a, b], t = a*i + b; with c2 = c3 = 0, m/z = ((t - c0)/c1*)^2 - c4.
+        let (c0, c1s, c4, ta, tb) = (286.065160463331, 2545.6, 0.5, 0.125, 25741.0);
+        let mz = [c0, c1s, 0.0, 0.0, c4, ta, tb];
+        let g = GridEncoding::from_parameters(TimsTofMzGrid2::ACCESSION, &mz).unwrap();
+        assert_eq!(g, GridEncoding::from_parameters(TimsTofMzGrid2::LEGACY_ACCESSION, &mz).unwrap());
+        assert_eq!(g.parameters(), mz.to_vec());
+        for i in [0u32, 1000, 636029] {
+            let t = (i as f64).mul_add(ta, tb);
+            let want = ((t - c0) / c1s).powi(2) - c4;
+            assert!((g.from_index(i) - want).abs() <= 1e-9 * want, "bin {i}");
+        }
+
+        // An mzdata `as_param` (still the placeholder) is read and re-emitted under the assigned term.
+        let p = MzCalibrationModel2::new(2, c0, c1s, 0.0, 0.0, c4, ta, tb).as_param();
+        assert_eq!(p.curie(), Some(TimsTofMzGrid2::LEGACY_ACCESSION));
+        let back = GridEncoding::from_param(&p).unwrap();
+        assert_eq!((back.grid_type(), back.parameters()), (TimsTofMzGrid2::ACCESSION, mz.to_vec()));
+        let p = TimsCalibrationModel2::new(c6, c7, b, a).as_param();
+        assert_eq!(GridEncoding::from_param(&p).unwrap().grid_type(), TimsTofTimsLinearGrid2::ACCESSION);
+        // ...and through the array-param lookup a reader uses.
+        let mut da = mzdata::spectrum::DataArray::from_name(&mzdata::spectrum::ArrayType::MZArray);
+        da.add_param(MzCalibrationModel2::new(2, c0, c1s, 0.0, 0.0, c4, ta, tb).as_param());
+        assert_eq!(mzpeak_prototyping::grid::GridPolicy::find_grid_model_param(&da).unwrap().grid_type(), TimsTofMzGrid2::ACCESSION);
+
+        // Unknown terms and wrong arity stay rejected.
+        assert!(GridEncoding::from_parameters(mzdata::curie!(MS:9999003), &tims).is_none());
+        assert!(GridEncoding::from_parameters(TimsTofMzGrid2::ACCESSION, &tims).is_none());
+    }
 
     /// The FULL model against the SDK on a file with `C2 ≠ 0`, `C4 ≠ 0` and a real temperature
     /// offset (mzdata's `diaPASEF.d`: C2 = 0.002115, C4 = −0.068565, dC1 = 27, frame T1 − row T1 =

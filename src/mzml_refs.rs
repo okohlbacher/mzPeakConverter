@@ -53,7 +53,7 @@
 //!   its own `startTimeStamp`, zone-less as stated;
 //! * a spectrum's **`sourceFileRef`** attribute, which mzdata does not read at all: the DESI ColAd
 //!   imzML names one of 135 raw line files on each of 17,820 spectra. A file that mentions the
-//!   attribute is read once more for it ([`spectrum_source_files`]) and each spectrum gets it as the
+//!   attribute is read with the processing scopes and each spectrum gets it as the
 //!   parameter [`SOURCE_FILE_REF`] ([`DanglingRefs::check_spectrum`]), which an mzML output writes as
 //!   a `userParam` (mzdata's writer has no such attribute); one naming no source file is dropped and
 //!   declared like the other references.
@@ -64,8 +64,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use mzdata::meta::{InstrumentConfiguration, MSDataFileMetadata, Software, SourceFile};
+use mzdata::prelude::{ChromatogramLike, ParamDescribed};
 use mzdata::spectrum::SpectrumDescription;
 use mzpeak_prototyping::writer::NO_INSTRUMENT_CONFIGURATION;
+use mzpeak_prototyping::param::{ControlledVocabularyEntry, ENTITY_PROCESSING_PARAM, ARRAY_PROCESSING_PARAM};
 use quick_xml::events::{BytesStart, Event};
 
 use crate::pwiz_id;
@@ -109,6 +111,8 @@ const CHECKSUMS: [&str; 3] = ["MS:1000568", "MS:1000569", "MS:1003151"];
 #[derive(Debug, Default)]
 pub struct Header {
     software: Vec<Entry>,
+    vocabularies: Vec<ControlledVocabularyEntry>,
+    sample_terms: HashMap<String, Vec<(String, mzdata::params::CURIE)>>,
     source_files: Vec<Entry>,
     configurations: Vec<Entry>,
     default_configuration: Option<String>,
@@ -123,12 +127,17 @@ impl Header {
         Self::parse(std::io::BufReader::new(file))
     }
 
+    pub fn extra_vocabularies(self) -> impl Iterator<Item = ControlledVocabularyEntry> {
+        self.vocabularies.into_iter().filter(|cv| !matches!(cv.id.as_str(), "MS" | "UO" | "IMS" | "MZP"))
+    }
+
     fn parse(input: impl BufRead) -> Result<Self> {
         let mut reader = quick_xml::Reader::from_reader(input);
         let mut buf = Vec::new();
         let mut this = Self::default();
         // Inside a `<sourceFile>…</sourceFile>`: its cvParams are that entry's.
         let mut in_source_file = false;
+        let mut sample = None;
         loop {
             match reader.read_event_into(&mut buf).context("parsing the mzML header")? {
                 // mzdata reads the run's attributes from its start tag, then the spectra.
@@ -139,13 +148,19 @@ impl Header {
                 }
                 Event::Start(e) => {
                     in_source_file |= e.name().as_ref() == b"sourceFile";
+                    if e.name().as_ref() == b"sample" {
+                        sample = value(&e, b"id");
+                    }
                     this.entry(&e, false);
                     this.checksum(&e, in_source_file);
+                    this.sample_term(&e, sample.as_deref());
                 }
                 Event::Empty(e) => {
                     this.entry(&e, true);
                     this.checksum(&e, in_source_file);
+                    this.sample_term(&e, sample.as_deref());
                 }
+                Event::End(e) if e.name().as_ref() == b"sample" => sample = None,
                 Event::End(e) if e.name().as_ref() == b"sourceFile" => in_source_file = false,
                 Event::Eof => break,
                 _ => {}
@@ -153,6 +168,32 @@ impl Header {
             buf.clear();
         }
         Ok(this)
+    }
+
+    fn sample_term(&mut self, element: &BytesStart, sample: Option<&str>) {
+        let Some(sample) = sample.filter(|_| element.name().as_ref() == b"cvParam") else { return };
+        let Some(accession) = value(element, b"accession") else { return };
+        let Some((prefix, _)) = accession.split_once(':') else { return };
+        if !matches!(prefix, "BTO" | "NCIT" | "PRIDE") {
+            return;
+        }
+        if let (Ok(term), Some(name)) = (mzpeak_prototyping::param::parse_curie(&accession), value(element, b"name")) {
+            self.sample_terms.entry(sample.into()).or_default().push((name, term));
+        }
+    }
+
+    /// Restore supported CV bindings that mzdata reads as unbound text.
+    fn restore_sample_terms(&self, target: &mut impl MSDataFileMetadata) {
+        for sample in target.samples_mut() {
+            if let Some(terms) = self.sample_terms.get(&sample.id) {
+                for (name, term) in terms {
+                    if let Some(param) = sample.params.iter_mut().find(|p| p.accession.is_none() && p.name == *name) {
+                        param.accession = Some(term.accession);
+                        param.controlled_vocabulary = Some(term.controlled_vocabulary);
+                    }
+                }
+            }
+        }
     }
 
     /// A `<cvParam accession="MS:1000569" value="…"/>` inside a `<sourceFile>`: that entry's SHA-1;
@@ -199,6 +240,15 @@ impl Header {
     fn entry(&mut self, e: &BytesStart, self_closing: bool) {
         let entry = || Entry { id: value(e, b"id").unwrap_or_default(), self_closing, ..Default::default() };
         match e.name().as_ref() {
+            b"cv" => {
+                if let (Some(id), Some(full_name), Some(uri), Some(version)) =
+                    (value(e, b"id"), value(e, b"fullName"), value(e, b"URI"), value(e, b"version"))
+                {
+                    if !version.trim().is_empty() && !uri.trim().is_empty() {
+                        self.vocabularies.push(ControlledVocabularyEntry::new(id, full_name, uri, Some(version)));
+                    }
+                }
+            }
             b"software" => self.software.push(Entry { version: value(e, b"version").unwrap_or_default(), ..entry() }),
             b"sourceFile" => self.source_files.push(Entry {
                 name: value(e, b"name").unwrap_or_default(),
@@ -300,10 +350,61 @@ pub struct DanglingRefs {
     /// every array that states none of its own.
     dropped_default_processing: Option<String>,
     /// The `sourceFileRef` each `<spectrum>` states, by spectrum id; empty for a source that states
-    /// none ([`spectrum_source_files`]).
+    /// none.
     spectrum_files: HashMap<String, String>,
+    vocabularies: Vec<ControlledVocabularyEntry>,
+    processing_scopes: ProcessingScopes,
     /// The run's `startTimeStamp` as the source's header writes it ([`Header`]).
     start_time_stamp: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct ProcessingScopes {
+    spectrum_default: Option<String>,
+    chromatogram_default: Option<String>,
+    spectra: HashMap<String, String>,
+    chromatograms: HashMap<String, String>,
+}
+
+impl ProcessingScopes {
+    fn parse(input: impl BufRead) -> Result<(Self, HashMap<String, String>)> {
+        let mut reader = quick_xml::Reader::from_reader(input);
+        let mut buf = Vec::new();
+        let mut result = Self::default();
+        let mut spectrum_files = HashMap::new();
+        loop {
+            match reader.read_event_into(&mut buf).context("parsing mzML processing scopes")? {
+                Event::Start(e) | Event::Empty(e) => {
+                    let default = || value(&e, b"defaultDataProcessingRef");
+                    match e.name().as_ref() {
+                        b"spectrumList" => result.spectrum_default = default(),
+                        b"chromatogramList" => result.chromatogram_default = default(),
+                        b"spectrum" | b"chromatogram" => {
+                            let spectrum = e.name().as_ref() == b"spectrum";
+                            let source_file = spectrum.then(|| value(&e, b"sourceFileRef")).flatten();
+                            let reference = value(&e, b"dataProcessingRef");
+                            if source_file.is_some() || reference.is_some() {
+                                if let Some(id) = value(&e, b"id") {
+                                    if let Some(file) = source_file {
+                                        spectrum_files.insert(id.clone(), file);
+                                    }
+                                    if let Some(reference) = reference {
+                                        let scope = if spectrum { &mut result.spectra } else { &mut result.chromatograms };
+                                        scope.insert(id, reference);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+            buf.clear();
+        }
+        Ok((result, spectrum_files))
+    }
 }
 
 impl DanglingRefs {
@@ -312,11 +413,21 @@ impl DanglingRefs {
     /// outside the list are later read back from `path`. After `decode_pwiz_ids`, before this
     /// conversion adds its own entries.
     pub fn check(path: &Path, target: &mut impl MSDataFileMetadata) -> Self {
-        let spectrum_files = spectrum_source_files(path).unwrap_or_else(|e| {
-            log::warn!("{}: the spectra's sourceFileRef attributes were not read: {e:#}", path.display());
-            HashMap::new()
-        });
-        Self::check_with_spectrum_files(path, target, spectrum_files)
+        let (scopes, spectrum_files) = std::fs::File::open(path)
+            .with_context(|| format!("opening {}", path.display()))
+            .and_then(|f| ProcessingScopes::parse(std::io::BufReader::new(f)))
+            .unwrap_or_else(|error| {
+                log::warn!("{}: source-file and processing scopes could not be read: {error:#}", path.display());
+                Default::default()
+            });
+        let mut refs = Self::check_with_spectrum_files(path, target, spectrum_files);
+        if let Some(id) = scopes.spectrum_default.as_ref().filter(|id| refs.processing.contains(*id)) {
+            if let Some(run) = target.run_description_mut() {
+                run.default_data_processing_id = Some(id.clone());
+            }
+        }
+        refs.processing_scopes = scopes;
+        refs
     }
 
     /// [`Self::check`] for a lane that has read the spectra's `sourceFileRef` attributes already
@@ -333,6 +444,64 @@ impl DanglingRefs {
             log::info!("{} spectra name a source file (sourceFileRef); kept as the spectrum parameter {SOURCE_FILE_REF:?}", this.spectrum_files.len());
         }
         this
+    }
+
+    /// Keep additional input CV declarations alongside the fixed vocabularies used by the converter.
+    pub fn preserve_vocabularies(&self, target: &mut Vec<ControlledVocabularyEntry>) {
+        for cv in &self.vocabularies {
+            if !target.iter().any(|declared| declared.id == cv.id) {
+                target.push(cv.clone());
+            }
+        }
+    }
+
+    pub fn spectrum_processing(&mut self, spectrum: &mut mzdata::spectrum::MultiLayerSpectrum) {
+        let entity = self.processing_scopes.spectra.get(spectrum.description.id.as_str()).cloned();
+        let default = self.processing_scopes.spectrum_default.clone();
+        if let Some(id) = entity.as_ref().filter(|id| !self.processing.contains(*id)) {
+            self.note("dataProcessingRef", id.clone());
+        }
+        if let Some(arrays) = spectrum.arrays.as_mut() {
+            self.check_arrays(arrays);
+        }
+        Self::store_processing(&self.processing, &mut spectrum.description.params, spectrum.arrays.as_mut(), entity.as_deref(), default.as_deref());
+    }
+
+    pub fn chromatogram_processing(&mut self, chrom: &mut mzdata::spectrum::Chromatogram) {
+        let entity = self.processing_scopes.chromatograms.get(chrom.id()).or(self.processing_scopes.chromatogram_default.as_ref()).cloned();
+        if let Some(id) = entity.as_ref().filter(|id| !self.processing.contains(*id)) {
+            self.note("dataProcessingRef", id.clone());
+        }
+        self.check_arrays(&mut chrom.arrays);
+        let default = self.processing_scopes.spectrum_default.as_deref();
+        let mut params = Vec::new();
+        Self::store_processing(&self.processing, &mut params, Some(&mut chrom.arrays), entity.as_deref(), default);
+        chrom.params_mut().extend(params);
+    }
+
+    fn store_processing(
+        processing: &HashSet<String>, params: &mut Vec<mzdata::Param>,
+        arrays: Option<&mut mzdata::spectrum::BinaryArrayMap>, entity: Option<&str>, default: Option<&str>,
+    ) {
+        let entity = entity.filter(|id| processing.contains(*id));
+        let resolved_entity = entity.or(default.filter(|id| processing.contains(*id)));
+        let id_param = |name: &str, id: &str| mzdata::Param::new_key_value(name, mzdata::params::Value::String(id.into()));
+        if let Some(id) = entity.filter(|id| Some(*id) != default) {
+            params.push(id_param(ENTITY_PROCESSING_PARAM, id));
+        }
+        if let Some(arrays) = arrays {
+            // A facet-wide array index cannot represent a row-specific override. Preserve it on
+            // the entity as an extension so this converter can round-trip its exact array scope.
+            let mut overrides: Vec<_> = arrays.iter().filter_map(|(kind, array)| {
+                let id = array.data_processing_reference().filter(|id| processing.contains(*id))?;
+                (Some(id) != resolved_entity).then(|| (kind, id))
+            }).collect();
+            if !overrides.is_empty() {
+                overrides.sort_unstable();
+                let value = serde_json::to_string(&overrides).expect("serializing array lineage");
+                params.push(id_param(ARRAY_PROCESSING_PARAM, &value));
+            }
+        }
     }
 
     /// The run's `startTimeStamp` as the source's header writes it, for `crate::mzml_start_time`:
@@ -399,6 +568,8 @@ impl DanglingRefs {
             if checksums > 0 {
                 log::info!("{checksums} source file SHA-1 (MS:1000569) written as the text the header states (mzdata read a number)");
             }
+            header.restore_sample_terms(target);
+            this.vocabularies.clone_from(&header.vocabularies);
             this.start_time_stamp = header.start_time_stamp().map(str::to_string);
         }
         this.configurations = target.instrument_configurations().keys().copied().collect();
@@ -649,39 +820,6 @@ fn source_file_ref_param(file: String) -> mzdata::params::Param {
     mzdata::params::Param::builder().name(SOURCE_FILE_REF).value(mzdata::params::Value::String(file)).build()
 }
 
-/// The `sourceFileRef` each `<spectrum>` of an mzML or imzML states, by spectrum id. The file is
-/// first searched for the attribute as bytes (`sourceFileRef=`: the run's `defaultSourceFileRef`
-/// has a capital S, a scan settings' `<sourceFileRef ref=…>` no `=` after the name), and only one
-/// that mentions it is parsed — a `<scan>` or `<precursor>` naming an external spectrum's file is
-/// such a mention too, and then the result is empty.
-pub fn spectrum_source_files(path: &Path) -> Result<HashMap<String, String>> {
-    let [mentioned] = crate::imaging::file_mentions(path, ["sourceFileRef="]).with_context(|| format!("reading {}", path.display()))?;
-    if !mentioned {
-        return Ok(HashMap::new());
-    }
-    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    spectrum_source_files_from(std::io::BufReader::new(file))
-}
-
-fn spectrum_source_files_from(input: impl BufRead) -> Result<HashMap<String, String>> {
-    let mut reader = quick_xml::Reader::from_reader(input);
-    let mut buf = Vec::new();
-    let mut found = HashMap::new();
-    loop {
-        match reader.read_event_into(&mut buf).context("parsing the source's spectra")? {
-            Event::Start(e) | Event::Empty(e) if e.name().as_ref() == b"spectrum" => {
-                if let (Some(id), Some(file)) = (value(&e, b"id"), value(&e, b"sourceFileRef")) {
-                    found.insert(id, file);
-                }
-            }
-            Event::Eof => break,
-            _ => {}
-        }
-        buf.clear();
-    }
-    Ok(found)
-}
-
 /// The first scan naming each configuration id that `numbered` lacks, by (spectrum id, position among
 /// the spectrum's `<scan>` start tags — mzdata skips a self-closing one): the source's own id for a
 /// number mzdata gave on first sight. In document order, the order mzdata numbers them in when it
@@ -824,7 +962,7 @@ mod tests {
             <spectrum index="2" id="a&amp;b" sourceFileRef="007"/>
             <spectrum index="3" id="lost" sourceFileRef="ghost"></spectrum>
         </spectrumList></run></mzML>"#;
-        let found = spectrum_source_files_from(&doc[..]).unwrap();
+        let (_, found) = ProcessingScopes::parse(&doc[..]).unwrap();
         assert_eq!(
             found,
             HashMap::from([("File=0Scan=1".to_string(), "sf1".to_string()), ("a&b".to_string(), "007".to_string()), ("lost".to_string(), "ghost".to_string())])

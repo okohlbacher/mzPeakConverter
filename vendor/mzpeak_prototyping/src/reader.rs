@@ -19,7 +19,7 @@ use mzdata::{
     prelude::*,
     spectrum::{
         ArrayType, BinaryArrayMap, Chromatogram, ChromatogramDescription, ChromatogramType,
-        DataArray, MultiLayerSpectrum, PeakDataLevel, SpectrumDescription,
+        DataArray, MultiLayerSpectrum, PeakDataLevel, SignalContinuity, SpectrumDescription,
         bindata::BuildFromArrayMap,
     },
 };
@@ -543,15 +543,18 @@ impl<
 
         if let SpectrumDataIndex::Chunk(query_index) = &self.query_indices.spectrum.data_index {
             log::trace!("Using chunk strategy for reading spectrum {index}");
-            return ChunkDataReader::new(builder, BufferContext::Spectrum)
+            let mut arrays = ChunkDataReader::new(builder, BufferContext::Spectrum)
                 .read_chunks_for(
                     index,
                     query_index,
                     &self.metadata.spectra.array_indices,
                     delta_model.as_ref(),
                     Some(PageQuery::new(row_group_indices, pages)),
-                )
-                .map(Some);
+                )?;
+            for auxiliary in self.load_auxiliary_arrays_for_spectrum(index)? {
+                arrays.add(auxiliary);
+            }
+            return Ok(Some(arrays));
         }
 
         let reader = PointDataReader(builder, BufferContext::Spectrum);
@@ -1222,6 +1225,13 @@ impl<
                 );
             }
         }
+        if let Some(arrays) = out.as_mut().filter(|arrays| !arrays.is_empty()) {
+            for auxiliary in self.load_auxiliary_arrays_for_spectrum(index)? {
+                if arrays.get(&auxiliary.name).is_none() {
+                    arrays.add(auxiliary);
+                }
+            }
+        }
         Ok(out)
     }
 
@@ -1417,81 +1427,7 @@ impl<
             return Ok(cache.get(index as usize).cloned());
         }
 
-        let builder = SpectrumMetadataReader(self.handle.spectrum_metadata()?);
-        let rows =
-            builder.prepare_rows_for(index, &self.query_indices.spectrum, DataKind::Metadata);
-        let predicate = builder.prepare_predicate_for(index);
-        let reader = builder
-            .0
-            .with_row_selection(rows)
-            .with_row_filter(RowFilter::new(vec![Box::new(predicate)]))
-            .build()?;
-
-        let mut decoder = SpectrumMetadataDecoder::new(&self.metadata.spectra);
-
-        for batch in reader {
-            let batch = match batch {
-                Ok(batch) => batch,
-                Err(e) => return Err(io::Error::other(e)),
-            };
-            decoder.decode_batch_spectrum(batch);
-        }
-
-        let builder = SpectrumMetadataReader(self.handle.spectrum_metadata_scans()?);
-        let rows = builder.prepare_rows_for(index, &self.query_indices.spectrum, DataKind::Scans);
-        let predicate = builder.prepare_predicate_for(index);
-        let reader = builder
-            .0
-            .with_row_selection(rows)
-            .with_row_filter(RowFilter::new(vec![Box::new(predicate)]))
-            .build()?;
-
-        for batch in reader {
-            let batch = match batch {
-                Ok(batch) => batch,
-                Err(e) => return Err(io::Error::other(e)),
-            };
-            decoder.decode_batch_scan(batch);
-        }
-
-        let builder = SpectrumMetadataReader(self.handle.spectrum_metadata_precursors()?);
-        let rows =
-            builder.prepare_rows_for(index, &self.query_indices.spectrum, DataKind::Precursors);
-        let predicate = builder.prepare_predicate_for(index);
-        let reader = builder
-            .0
-            .with_row_selection(rows)
-            .with_row_filter(RowFilter::new(vec![Box::new(predicate)]))
-            .build()?;
-
-        for batch in reader {
-            let batch = match batch {
-                Ok(batch) => batch,
-                Err(e) => return Err(io::Error::other(e)),
-            };
-            decoder.decode_batch_precursor(batch);
-        }
-
-        let builder = SpectrumMetadataReader(self.handle.spectrum_metadata_selected_ions()?);
-        let rows =
-            builder.prepare_rows_for(index, &self.query_indices.spectrum, DataKind::SelectedIons);
-        let predicate = builder.prepare_predicate_for(index);
-        let reader = builder
-            .0
-            .with_row_selection(rows)
-            .with_row_filter(RowFilter::new(vec![Box::new(predicate)]))
-            .build()?;
-
-        for batch in reader {
-            let batch = match batch {
-                Ok(batch) => batch,
-                Err(e) => return Err(io::Error::other(e)),
-            };
-            decoder.decode_batch_selected_ion(batch);
-        }
-
-        let descriptions = decoder.finish();
-        Ok(descriptions.into_iter().find(|v| v.index as u64 == index))
+        MzPeakMassSpectrumFacet(self, CacheBuffer::with_max_size(0)).get_metadata(index)
     }
 
     /// Read load descriptive metadata for the chromatogram trace at `index`
@@ -1499,6 +1435,9 @@ impl<
         &mut self,
         index: u64,
     ) -> io::Result<Option<ChromatogramDescription>> {
+        if !self.handle.has_entry(&EntityType::Chromatogram, &DataKind::Metadata) {
+            return Ok(None);
+        }
         self.load_all_chromatgram_metadata_impl()
             .map(|v| v.into_iter().nth(index as usize))
     }
@@ -1514,15 +1453,18 @@ impl<
 
         if let Some(query_index) = self.query_indices.chromatogram_data_index.as_chunked() {
             let reader = ChunkDataReader::new(builder, BufferContext::Chromatogram);
-            return reader
+            let mut arrays = reader
                 .read_chunks_for(
                     index,
                     query_index,
                     &self.metadata.chromatograms.array_indices(),
                     None,
                     Some(PageQuery::new(row_group_indices, pages)),
-                )
-                .map(Some);
+                )?;
+            for auxiliary in self.load_auxiliary_arrays_for_chromatogram(index)? {
+                arrays.add(auxiliary);
+            }
+            return Ok(Some(arrays));
         }
 
         let reader = PointDataReader(builder, BufferContext::Chromatogram);
@@ -1738,74 +1680,12 @@ impl<
     }
 
     pub(crate) fn load_all_spectrum_metadata_impl(&self) -> io::Result<Vec<SpectrumDescription>> {
-        log::trace!("Loading all spectrum metadata");
-
-        let mut decoder = SpectrumMetadataDecoder::new(&self.metadata.spectra);
-
-        let builder = self.handle.spectrum_metadata()?;
-        let builder = SpectrumMetadataReader(builder);
-        let rows = builder.prepare_rows_for_all(&self.query_indices.spectrum, DataKind::Metadata);
-        let predicate = builder.prepare_predicate_for_all();
-        let reader = builder
-            .0
-            .with_row_selection(rows)
-            .with_row_filter(RowFilter::new(vec![Box::new(predicate)]))
-            .with_batch_size(10_000)
-            .build()?;
-
-        for batch in reader.flatten() {
-            decoder.decode_batch_spectrum(batch);
+        let mut facet = MzPeakMassSpectrumFacet(self, CacheBuffer::with_max_size(0));
+        if facet.has_facet() {
+            facet.load_all_metadata()
+        } else {
+            Ok(Vec::new())
         }
-
-        let builder = self.handle.spectrum_metadata_scans()?;
-        let builder = SpectrumMetadataReader(builder);
-        let rows = builder.prepare_rows_for_all(&self.query_indices.spectrum, DataKind::Scans);
-        let predicate = builder.prepare_predicate_for_all();
-        let reader = builder
-            .0
-            .with_row_selection(rows)
-            .with_row_filter(RowFilter::new(vec![Box::new(predicate)]))
-            .with_batch_size(10_000)
-            .build()?;
-
-        for batch in reader.flatten() {
-            decoder.decode_batch_scan(batch);
-        }
-
-        let builder = self.handle.spectrum_metadata_precursors()?;
-        let builder = SpectrumMetadataReader(builder);
-        let rows = builder.prepare_rows_for_all(&self.query_indices.spectrum, DataKind::Precursors);
-        let predicate = builder.prepare_predicate_for_all();
-        let reader = builder
-            .0
-            .with_row_selection(rows)
-            .with_row_filter(RowFilter::new(vec![Box::new(predicate)]))
-            .with_batch_size(10_000)
-            .build()?;
-
-        for batch in reader.flatten() {
-            decoder.decode_batch_precursor(batch);
-        }
-
-        let builder = self.handle.spectrum_metadata_selected_ions()?;
-        let builder = SpectrumMetadataReader(builder);
-        let rows =
-            builder.prepare_rows_for_all(&self.query_indices.spectrum, DataKind::SelectedIons);
-        let predicate = builder.prepare_predicate_for_all();
-        let reader = builder
-            .0
-            .with_row_selection(rows)
-            .with_row_filter(RowFilter::new(vec![Box::new(predicate)]))
-            .with_batch_size(10_000)
-            .build()?;
-
-        for batch in reader.flatten() {
-            decoder.decode_batch_selected_ion(batch);
-        }
-
-        let descriptions = decoder.finish();
-        log::trace!("Finished loading all spectrum metadata");
-        Ok(descriptions)
     }
 
     pub(crate) fn load_all_wavelength_spectrum_metadata_impl(
@@ -1834,25 +1714,29 @@ impl<
             decoder.decode_batch_chromatogram(batch);
         }
 
-        let builder = ChromatogramMetadataReader(self.handle.chromatograms_metadata_precursors()?);
-        let predicate = builder.prepare_predicate_for_all();
-        let reader = builder
-            .0
-            .with_row_filter(RowFilter::new(vec![Box::new(predicate)]))
-            .build()?;
-        for batch in reader.flatten() {
-            decoder.decode_batch_precursor(batch);
+        if let Some(builder) = optional_facet(self.handle.chromatograms_metadata_precursors()) {
+            let builder = ChromatogramMetadataReader(builder?);
+            let predicate = builder.prepare_predicate_for_all();
+            let reader = builder
+                .0
+                .with_row_filter(RowFilter::new(vec![Box::new(predicate)]))
+                .build()?;
+            for batch in reader.flatten() {
+                decoder.decode_batch_precursor(batch);
+            }
         }
 
-        let builder =
-            ChromatogramMetadataReader(self.handle.chromatograms_metadata_selected_ions()?);
-        let predicate = builder.prepare_predicate_for_all();
-        let reader = builder
-            .0
-            .with_row_filter(RowFilter::new(vec![Box::new(predicate)]))
-            .build()?;
-        for batch in reader.flatten() {
-            decoder.decode_batch_selected_ion(batch);
+        if let Some(builder) = optional_facet(self.handle.chromatograms_metadata_selected_ions()) {
+            let builder =
+                ChromatogramMetadataReader(builder?);
+            let predicate = builder.prepare_predicate_for_all();
+            let reader = builder
+                .0
+                .with_row_filter(RowFilter::new(vec![Box::new(predicate)]))
+                .build()?;
+            for batch in reader.flatten() {
+                decoder.decode_batch_selected_ion(batch);
+            }
         }
 
         Ok(decoder.finish())
@@ -1885,16 +1769,16 @@ impl<
                 .data_point_counts()
                 .get(index)
                 .copied()
-                .unwrap_or_default()
-                > 0;
+                .unwrap_or_default() > 0
+                && self.handle.has_entry(&EntityType::Spectrum, &DataKind::DataArray);
             let mut read_peaks = self
                 .metadata
                 .spectra
                 .peak_counts()
                 .get(index)
                 .copied()
-                .unwrap_or_default()
-                > 0;
+                .unwrap_or_default() > 0
+                && self.handle.has_entry(&EntityType::Spectrum, &DataKind::Peaks);
 
             if read_profiles && read_peaks {
                 match self.prefer_spectra_peaks {
@@ -1955,6 +1839,13 @@ impl<
                     &params,
                     self.metadata.spectrum_array_indices(),
                 );
+                let index = if spectrum.description.signal_continuity == SignalContinuity::Profile {
+                    Some(self.metadata.spectrum_array_indices())
+                } else {
+                    self.metadata.peak_array_indices()
+                };
+                restore_processing_references(arrays, &params, index);
+
             }
         }
 
@@ -1987,7 +1878,7 @@ impl<
             .get_wavelength_spectrum_metadata(index as u64)
             .inspect_err(|e| log::error!("Failed to read spectrum metadata for {index}: {e}"))
             .ok()??;
-        let arrays = if self.detail_level == DetailLevel::Full {
+        let mut arrays = if self.detail_level == DetailLevel::Full && self.handle.has_entry(&EntityType::WavelengthSpectrum, &DataKind::DataArray) {
             self.get_wavelength_spectrum_arrays(index as u64)
                 .inspect_err(|e| log::error!("Failed to read spectrum data for {index}: {e}"))
                 .ok()??
@@ -1995,6 +1886,7 @@ impl<
             BinaryArrayMap::new()
         };
 
+        restore_processing_references(&mut arrays, &description.params, self.metadata.wavelength_spectrum_array_index());
         Some(MultiLayerSpectrum::from_arrays_and_description(
             arrays,
             description,
@@ -2016,7 +1908,7 @@ impl<
             .get_chromatogram_metadata(index as u64)
             .inspect_err(|e| log::error!("Failed to read chromatogram metadata for {index}: {e}"))
             .ok()??;
-        let arrays = if self.detail_level == DetailLevel::Full {
+        let mut arrays = if self.detail_level == DetailLevel::Full && self.handle.has_entry(&EntityType::Chromatogram, &DataKind::DataArray) {
             self.get_chromatogram_arrays(index as u64)
                 .inspect_err(|e| log::error!("Failed to read chromatogram data for {index}: {e}"))
                 .ok()??
@@ -2024,6 +1916,7 @@ impl<
             BinaryArrayMap::new()
         };
 
+        restore_processing_references(&mut arrays, &description.params, Some(self.metadata.chromatogram_array_indices()));
         Some(Chromatogram::new(description, arrays))
     }
 
@@ -2035,7 +1928,7 @@ impl<
             .into_iter()
             .find(|v| v.id == id)
         {
-            let arrays = if self.detail_level == DetailLevel::Full {
+            let mut arrays = if self.detail_level == DetailLevel::Full {
                 self.get_chromatogram_arrays(description.index as u64)
                     .inspect_err(|e| log::error!("Failed to read chromatogram data for {id}: {e}"))
                     .ok()??
@@ -2043,6 +1936,7 @@ impl<
                 BinaryArrayMap::new()
             };
 
+            restore_processing_references(&mut arrays, &description.params, Some(self.metadata.chromatogram_array_indices()));
             Some(Chromatogram::new(description, arrays))
         } else {
             None
@@ -2183,6 +2077,13 @@ impl<
     /// If only one is available, this has no effect.
     pub fn set_prefer_spectra_peaks(&mut self, prefer: SignalLoadingPreference) {
         self.prefer_spectra_peaks = prefer;
+    }
+}
+
+fn optional_facet<T>(facet: io::Result<T>) -> Option<io::Result<T>> {
+    match facet {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        other => Some(other),
     }
 }
 
@@ -2389,43 +2290,49 @@ pub trait MzPeakSpectrumFacet: Sized {
             decoder.decode_batch_spectrum(batch);
         }
 
-        let builder = SpectrumMetadataReader(self.metadata_reader()?);
-        let rows = builder.prepare_rows_for_all(self.metadata_index(), DataKind::Scans);
-        let predicate = builder.prepare_predicate_for_all();
-        let reader = builder
-            .0
-            .with_row_selection(rows)
-            .with_row_filter(RowFilter::new(vec![Box::new(predicate)]))
-            .with_batch_size(10_000)
-            .build()?;
-        for batch in reader.flatten() {
-            decoder.decode_batch_scan(batch);
+        if let Some(builder) = self.metadata_scan_reader() {
+            let builder = SpectrumMetadataReader(builder?);
+            let rows = builder.prepare_rows_for_all(self.metadata_index(), DataKind::Scans);
+            let predicate = builder.prepare_predicate_for_all();
+            let reader = builder
+                .0
+                .with_row_selection(rows)
+                .with_row_filter(RowFilter::new(vec![Box::new(predicate)]))
+                .with_batch_size(10_000)
+                .build()?;
+            for batch in reader.flatten() {
+                decoder.decode_batch_scan(batch);
+            }
         }
 
-        let builder = SpectrumMetadataReader(self.metadata_reader()?);
-        let rows = builder.prepare_rows_for_all(self.metadata_index(), DataKind::Precursors);
-        let predicate = builder.prepare_predicate_for_all();
-        let reader = builder
-            .0
-            .with_row_selection(rows)
-            .with_row_filter(RowFilter::new(vec![Box::new(predicate)]))
-            .with_batch_size(10_000)
-            .build()?;
-        for batch in reader.flatten() {
-            decoder.decode_batch_precursor(batch);
+        if let Some(builder) = self.metadata_precursor_reader() {
+            let builder = SpectrumMetadataReader(builder?);
+            let rows = builder.prepare_rows_for_all(self.metadata_index(), DataKind::Precursors);
+            let predicate = builder.prepare_predicate_for_all();
+            let reader = builder
+                .0
+                .with_row_selection(rows)
+                .with_row_filter(RowFilter::new(vec![Box::new(predicate)]))
+                .with_batch_size(10_000)
+                .build()?;
+            for batch in reader.flatten() {
+                decoder.decode_batch_precursor(batch);
+            }
         }
 
-        let builder = SpectrumMetadataReader(self.metadata_reader()?);
-        let rows = builder.prepare_rows_for_all(self.metadata_index(), DataKind::SelectedIons);
-        let predicate = builder.prepare_predicate_for_all();
-        let reader = builder
-            .0
-            .with_row_selection(rows)
-            .with_row_filter(RowFilter::new(vec![Box::new(predicate)]))
-            .with_batch_size(10_000)
-            .build()?;
-        for batch in reader.flatten() {
-            decoder.decode_batch_selected_ion(batch);
+        if let Some(builder) = self.metadata_selected_ion_reader() {
+            let builder = SpectrumMetadataReader(builder?);
+            let rows = builder.prepare_rows_for_all(self.metadata_index(), DataKind::SelectedIons);
+            let predicate = builder.prepare_predicate_for_all();
+            let reader = builder
+                .0
+                .with_row_selection(rows)
+                .with_row_filter(RowFilter::new(vec![Box::new(predicate)]))
+                .with_batch_size(10_000)
+                .build()?;
+            for batch in reader.flatten() {
+                decoder.decode_batch_selected_ion(batch);
+            }
         }
 
         let descriptions = decoder.finish();
@@ -2455,15 +2362,18 @@ pub trait MzPeakSpectrumFacet: Sized {
 
         if let Some(query_index) = query_indices.data_index().as_chunked() {
             let reader = ChunkDataReader::new(builder, self.buffer_context());
-            return reader
+            let mut arrays = reader
                 .read_chunks_for(
                     index,
                     query_index,
                     self.metadata().array_indices(),
                     None,
                     Some(PageQuery::new(row_group_indices, pages)),
-                )
-                .map(Some);
+                )?;
+            for auxiliary in self.load_auxiliary_arrays_for(index)? {
+                arrays.add(auxiliary);
+            }
+            return Ok(Some(arrays));
         }
 
         let reader = PointDataReader(builder, self.buffer_context());
@@ -2611,7 +2521,7 @@ impl<
     fn data_reader(
         &self,
     ) -> io::Result<ParquetRecordBatchReaderBuilder<<Self::Source as ArchiveSource>::File>> {
-        self.0.handle.wavelength_spectrum_data().unwrap()
+        self.0.handle.wavelength_spectrum_data().unwrap_or_else(|| Err(io::Error::new(io::ErrorKind::NotFound, "Wavelength data entry not found")))
     }
 
     fn detail_level(&self) -> DetailLevel {
@@ -2677,11 +2587,7 @@ impl<
     }
 
     fn has_facet(&self) -> bool {
-        self.0
-            .file_index()
-            .iter()
-            .find(|e| e.entity_type == EntityType::Spectrum)
-            .is_some()
+        self.0.handle.has_entry(&EntityType::Spectrum, &DataKind::Metadata)
     }
 
     fn metadata_index(&self) -> &Self::MetadataIndex {
@@ -2724,21 +2630,21 @@ impl<
         &self,
     ) -> Option<io::Result<ParquetRecordBatchReaderBuilder<<Self::Source as ArchiveSource>::File>>>
     {
-        Some(self.0.handle.spectrum_metadata_scans())
+        optional_facet(self.0.handle.spectrum_metadata_scans())
     }
 
     fn metadata_precursor_reader(
         &self,
     ) -> Option<io::Result<ParquetRecordBatchReaderBuilder<<Self::Source as ArchiveSource>::File>>>
     {
-        Some(self.0.handle.spectrum_metadata_precursors())
+        optional_facet(self.0.handle.spectrum_metadata_precursors())
     }
 
     fn metadata_selected_ion_reader(
         &self,
     ) -> Option<io::Result<ParquetRecordBatchReaderBuilder<<Self::Source as ArchiveSource>::File>>>
     {
-        Some(self.0.handle.spectrum_metadata_selected_ions())
+        optional_facet(self.0.handle.spectrum_metadata_selected_ions())
     }
 }
 
@@ -3100,5 +3006,33 @@ mod test {
         let peaks = reader.get_spectrum_peaks_for(1)?.unwrap();
         assert!(peaks.len() > 0);
         Ok(())
+    }
+}
+
+
+fn restore_processing_references(
+    arrays: &mut BinaryArrayMap,
+    params: &[mzdata::Param],
+    index: Option<&crate::buffer_descriptors::ArrayIndex>,
+) {
+    use mzdata::params::ParamValue;
+    if let Some(index) = index {
+        for (kind, array) in arrays.iter_mut() {
+            if let Some(reference) = index.get(kind).and_then(|entry| entry.data_processing_id.clone()) {
+                array.set_data_processing_reference(Some(reference));
+            }
+        }
+    }
+    let Some(param) = params.iter().find(|p| p.accession.is_none() && p.name == crate::param::ARRAY_PROCESSING_PARAM) else {
+        return;
+    };
+    let value = param.value.as_str();
+    let Ok(overrides) = serde_json::from_str::<Vec<(ArrayType, Box<str>)>>(&value) else {
+        return;
+    };
+    for (kind, reference) in overrides {
+        if let Some(array) = arrays.get_mut(&kind) {
+            array.set_data_processing_reference(Some(reference));
+        }
     }
 }

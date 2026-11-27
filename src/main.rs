@@ -738,7 +738,7 @@ fn finish_mzml(mut w: mzdata::io::mzml::MzMLWriter<Box<dyn Write>>, tmp_guard: T
 /// checksum of what the file holds.
 /// `contacts` are the `<contact>` elements the header gets ([`mzml_contact::Contact::xml`]; none
 /// unless `--keep-contact` found some, or an archive's index holds them).
-fn mzml_sink(output: &Path, cv: Option<mzml_header::Cv>, run: &mzml_header::RunCell, contacts: Vec<String>) -> Result<Box<dyn Write>> {
+fn mzml_sink(output: &Path, cv: impl IntoIterator<Item = mzml_header::Cv>, run: &mzml_header::RunCell, contacts: Vec<String>) -> Result<Box<dyn Write>> {
     let file = fs::File::create(output).with_context(|| format!("creating {}", output.display()))?;
     let sink: Box<dyn Write> = if has_gz_suffix(output) {
         log::info!("output name ends in .gz: gzip-compressing the mzML as it is written");
@@ -2883,7 +2883,10 @@ fn convert_to_mzml(
     }
     let contacts: Vec<String> = header_contacts(input, &read_path, scan_lane).iter().map(mzml_contact::Contact::xml).collect();
     let run = mzml_header::RunCell::default();
-    let mut w = mzdata::io::mzml::MzMLWriter::new(mzml_sink(&tmp, ims.then(mzml_header::Cv::ims), &run, contacts)?);
+    let source_cvs = scan_lane.then(|| mzml_refs::Header::read(&read_path).ok()).flatten().into_iter()
+        .flat_map(mzml_refs::Header::extra_vocabularies)
+        .map(mzml_header::Cv::from);
+    let mut w = mzdata::io::mzml::MzMLWriter::new(mzml_sink(&tmp, ims.then(mzml_header::Cv::ims).into_iter().chain(source_cvs), &run, contacts)?);
     w.copy_metadata_from(&reader);
     // The source's scan settings (an imaging run's grid and pixel size, an inclusion list): the
     // writer holds the list, but its metadata trait does not reach it, so `copy_metadata_from`
@@ -3228,7 +3231,11 @@ fn filter_mzpeak_to_mzml(input: &Path, output: &Path, opts: &filter::FilterOpts)
     if !contacts.is_empty() {
         log::info!("{} contact(s) of the archive's file_description are written into the export's <fileDescription>", contacts.len());
     }
-    let mut w = mzdata::io::mzml::MzMLWriter::new(mzml_sink(&tmp, ims, &run, contacts)?);
+    let extra_cvs = cv_list.and_then(serde_json::Value::as_array).into_iter().flatten()
+        .filter_map(|cv| cv["id"].as_str())
+        .filter(|id| !matches!(*id, "MS" | "UO" | "IMS" | "MZP"))
+        .filter_map(|id| mzml_header::Cv::from_cv_list(cv_list, id));
+    let mut w = mzdata::io::mzml::MzMLWriter::new(mzml_sink(&tmp, ims.into_iter().chain(extra_cvs), &run, contacts)?);
     w.copy_metadata_from(&archived);
     w.scan_settings = scan_settings;
     // The archive itself is a source of this file too: listed after the files it lists, with its
@@ -3521,12 +3528,6 @@ enum ExportItem {
 fn exported_wavelength_spectra(reader: &mzpeak_prototyping::MzPeakReader, opts: &filter::FilterOpts) -> Result<Vec<(u64, Option<f64>)>> {
     let listed = reader.len_wavelength_spectra();
     if listed == 0 {
-        return Ok(Vec::new());
-    }
-    // `--drop-aux` can take one wavelength member and leave the others, and the reader panics on the
-    // arrays it then cannot find.
-    if !filter::archive_has_member(reader, "wavelength_spectra_data.parquet") {
-        log::warn!("{listed} wavelength (UV/PDA) spectra are listed, but the archive holds no wavelength_spectra_data.parquet: they are not exported");
         return Ok(Vec::new());
     }
     if !opts.ms_levels.is_empty() {
@@ -4433,7 +4434,9 @@ fn convert_file_tof_grid(
     let mut source_tally = fidelity::SourceTally::new(matches!(reader, MZReaderType::MzML(_) | MZReaderType::IMzML(_)));
     if matches!(reader, MZReaderType::MzML(_) | MZReaderType::IMzML(_)) {
         decode_pwiz_ids(&mut writer);
-        source_refs = Some(mzml_refs::DanglingRefs::check(read_path, &mut writer));
+        let refs = mzml_refs::DanglingRefs::check(read_path, &mut writer);
+        refs.preserve_vocabularies(writer.controlled_vocabularies_mut());
+        source_refs = Some(refs);
     }
     add_processing_metadata(&mut writer);
 
@@ -4466,6 +4469,7 @@ fn convert_file_tof_grid(
         }
         if let Some(r) = source_refs.as_mut() {
             r.check_spectrum(entry.description_mut());
+            r.spectrum_processing(&mut entry);
         }
         timed += usize::from(entry.description().acquisition.scans.iter().any(|sc| sc.start_time != 0.0));
         // The source's points, before the grid route re-shapes the arrays. What the route hands
@@ -4521,7 +4525,13 @@ fn convert_file_tof_grid(
     // standard lane.
     let time_stated = states_scan_times(input, read_path, source_refs.is_some(), timed);
     let read = std::cell::Cell::new(0usize);
-    let source = chromatograms_by_index(&mut reader, read_path).inspect(|_| read.set(read.get() + 1));
+    let source = chromatograms_by_index(&mut reader, read_path).map(|mut chrom| {
+        read.set(read.get() + 1);
+        if let Some(refs) = source_refs.as_mut() {
+            refs.chromatogram_processing(&mut chrom);
+        }
+        chrom
+    });
     let chromatogram_transforms = finish_chromatograms(&mut writer, input, &ms1, source, synth_chroms && time_stated)?;
     warn_unread_chromatograms(input, read_path, read.get());
     if let Some(r) = &source_refs {
@@ -5858,7 +5868,9 @@ fn convert_file(
     let mut source_refs = None;
     if matches!(reader, MZReaderType::MzML(_) | MZReaderType::IMzML(_)) {
         decode_pwiz_ids(&mut writer);
-        source_refs = Some(mzml_refs::DanglingRefs::check(read_path, &mut writer));
+        let refs = mzml_refs::DanglingRefs::check(read_path, &mut writer);
+        refs.preserve_vocabularies(writer.controlled_vocabularies_mut());
+        source_refs = Some(refs);
     }
     // The header's `<contact>`, which mzdata's model drops: carried into `file_description.contacts`
     // under `--keep-contact` ([`finish_archive`] merges the block), else noted and left out.
@@ -6028,6 +6040,7 @@ fn convert_file(
         }
         if let Some(r) = source_refs.as_mut() {
             r.check_spectrum(entry.description_mut());
+            r.spectrum_processing(&mut entry);
         }
         if synth_chroms {
             ms1.observe(&entry);
@@ -6087,7 +6100,13 @@ fn convert_file(
     }
 
     let read = std::cell::Cell::new(0usize);
-    let source = chromatograms_by_index(&mut reader, read_path).inspect(|_| read.set(read.get() + 1));
+    let source = chromatograms_by_index(&mut reader, read_path).map(|mut chrom| {
+        read.set(read.get() + 1);
+        if let Some(refs) = source_refs.as_mut() {
+            refs.chromatogram_processing(&mut chrom);
+        }
+        chrom
+    });
     let chromatogram_transforms = finish_chromatograms(&mut writer, input, &ms1, source, synth_chroms && time_stated)?;
     warn_unread_chromatograms(input, read_path, read.get());
     if let Some(r) = &source_refs {
@@ -6134,6 +6153,11 @@ fn convert_file(
             // mzdata's `FileMetadataConfig` behind the writer always holds a list, empty when the
             // input states no scan settings.
             let list = writer.scan_settings_mut().expect("the writer holds a scan settings list");
+            let (omitted_grid_parameters, grid_transformations) = imaging::normalize_grid(list)?;
+            imaging_applied.extend(grid_transformations);
+            if !omitted_grid_parameters.is_empty() {
+                imaging_blocks.push(("imaging_grid_source_parameters".into(), omitted_grid_parameters.into()));
+            }
             let counts = extent.bound(list);
             imaging_applied.extend(counts);
             // `--pixel-size`, on the grid entry the counts are now in (the lanes' one rule).
@@ -7983,6 +8007,7 @@ fn finish_archive(
     if has_block || !applied.is_empty() {
         mirror_transformations(&mut writer, &applied);
     }
+    extend_archive_processing_pipelines(&mut writer);
     // The bound a ModelType-2 timsTOF lane states for the calibrant polynomial it leaves out.
     let calibrant_ppm = index_blocks.iter().find(|(key, _)| key == "ims_calibration").and_then(|(_, cal)| cal["max_error_ppm"].as_f64());
     let mut zip: ZipArchiveWriter<fs::File> = writer.finish_parquet()?;
@@ -9884,24 +9909,37 @@ impl Ms1Chroms {
         if self.is_empty() {
             return Ok(0);
         }
+        let processing_id = writer.data_processings().iter().rev()
+            .find(|p| is_numbered_id(&p.id, CONVERSION_PROCESSING_ID))
+            .map(|p| p.id.clone());
+        let mark = |chrom: &mut Chromatogram| {
+            if let Some(id) = processing_id.as_deref() {
+                chrom.params_mut().push(Param::new_key_value(
+                    mzpeak_prototyping::param::ENTITY_PROCESSING_PARAM,
+                    mzdata::params::Value::String(id.to_owned()),
+                ));
+            }
+        };
         let mut n = 0;
         if tic {
-            let tic = synth_chromatogram(
+            let mut tic = synth_chromatogram(
                 "TIC",
                 Param::builder().name("total ion current chromatogram").curie(curie!(MS:1000235)).build(),
                 &self.time,
                 &self.tic,
             )?;
+            mark(&mut tic);
             writer.write_chromatogram(&tic)?;
             n += 1;
         }
         if bpc {
-            let bpc = synth_chromatogram(
+            let mut bpc = synth_chromatogram(
                 "BPC",
                 Param::builder().name("basepeak chromatogram").curie(curie!(MS:1000628)).build(),
                 &self.time,
                 &self.bpc,
             )?;
+            mark(&mut bpc);
             writer.write_chromatogram(&bpc)?;
             n += 1;
         }
@@ -10037,6 +10075,23 @@ fn finish_chromatograms<I: Iterator<Item = Chromatogram>>(
         (carried(ChromatogramType::TotalIonCurrentChromatogram), carried(ChromatogramType::BasePeakChromatogram));
     let (want_tic, want_bpc) = (synth && source_tic == 0, synth && source_bpc == 0);
     set_file_contents(writer, ms1, source_tic > 0 || (want_tic && !ms1.is_empty()));
+    if ms1.is_empty() || !(want_tic || want_bpc) {
+        let mut shared = std::collections::HashMap::new();
+        for (chrom, _, _) in &source {
+            for (kind, array) in chrom.arrays.iter() {
+                let id = array.data_processing_reference();
+                let entry = shared.entry(kind.clone()).or_insert(id);
+                if *entry != id {
+                    *entry = None;
+                }
+            }
+        }
+        let declared: std::collections::HashSet<&str> = writer.data_processings().iter().map(|p| p.id.as_str()).collect();
+        let shared = shared.into_iter().filter_map(|(kind, id)| {
+            id.filter(|id| declared.contains(id)).map(|id| (kind, id.into()))
+        }).collect();
+        writer.set_chromatogram_array_processing(shared);
+    }
     let synthesized = ms1.write(writer, want_tic, want_bpc)?;
     let mut n = synthesized;
     let mut applied: Vec<String> = Vec::new();
@@ -10673,7 +10728,9 @@ fn add_mzml_conversion_step(target: &mut impl MSDataFileMetadata) {
     // default answers for ONE step, so a step repeated with the same options (a second filter over
     // the same window) is in the chain as often as it ran.
     let mut unclaimed: Vec<bool> = vec![true; methods.len()];
-    for method in archive_steps.flat_map(|dp| &dp.methods) {
+    // A converter-owned entry records the invocation that created it as its first step. A
+    // later rewrite may have extended that entry when it is the history of a derived entity.
+    for method in archive_steps.filter_map(|dp| dp.methods.first()) {
         let held = (0..unclaimed.len())
             .find(|&at| unclaimed[at] && methods[at].software_reference == method.software_reference && methods[at].params == method.params);
         match held {
@@ -10894,6 +10951,21 @@ fn add_processing_metadata(writer: &mut MzPeakWriterType<fs::File>) {
             params: vec![conversion_options_param(), Param::builder().name("file format conversion").curie(FILE_FORMAT_CONVERSION).build()],
         }],
     });
+}
+
+/// Keep each source processing scope on its own complete pipeline. The standalone conversion
+/// remains available for derived entities whose source has no processing description.
+fn extend_archive_processing_pipelines(target: &mut impl MSDataFileMetadata) {
+    let processings = target.data_processings_mut();
+    let Some((conversion, source)) = processings.split_last_mut() else { return };
+    if !is_numbered_id(&conversion.id, CONVERSION_PROCESSING_ID) {
+        return;
+    }
+    let Some(step) = conversion.methods.first() else { return };
+    for pipeline in source {
+        let order = pipeline.methods.iter().map(|method| method.order).max().map_or(1, |order| order.saturating_add(1));
+        pipeline.methods.push(ProcessingMethod { order, ..step.clone() });
+    }
 }
 
 /// MS:1000530 `file format conversion`, the term of this conversion's own processing method.
@@ -14042,8 +14114,9 @@ mod tests {
     }
 
     /// `cv_list` declares the PSI-MS release its CURIEs resolve against: the `data-version` of the
-    /// vocabulary mzdata embeds, behind the tag of that release (archives declared 4.1.249 over mzdata's
-    /// 4.1.258 through 0.16.0). UO and IMS have no copy in mzdata to read — its units are a fixed list
+    /// vocabulary mzdata embeds, raised to `MIN_PSI_MS_RELEASE` (4.2.18) while that is older, behind
+    /// the tag of that release (archives declared 4.1.249 over mzdata's 4.1.258 through 0.16.0, and
+    /// 4.1.258 through 0.18.0 while writing the grid placeholders MS:9999001/2). UO and IMS have no copy in mzdata to read — its units are a fixed list
     /// of accessions — so each stays pinned by hand, and the version it declares must name the release
     /// its URI pins.
     #[test]
@@ -14054,9 +14127,12 @@ mod tests {
         let cvs = index_metadata(&out)["cv_list"].clone();
         let entry = |id: &str| cvs.as_array().unwrap().iter().find(|c| c["id"] == id).cloned().unwrap_or_else(|| panic!("no {id} in {cvs:#}"));
         let embedded = mzdata::params::MSVocabulary::init_static().version().version.clone().expect("the embedded PSI-MS states a data-version");
+        // Never older than the release the Bruker grid terms MS:1004030/31 are in (4.2.10+).
+        let declared = mzpeak_prototyping::param::newer_release(&embedded, mzpeak_prototyping::param::MIN_PSI_MS_RELEASE);
+        assert_eq!(mzpeak_prototyping::param::newer_release(declared, "4.2.10"), declared);
         let ms = entry("MS");
-        assert_eq!(ms["version"], embedded.as_str(), "{ms:#}");
-        assert_eq!(ms["uri"], format!("https://raw.githubusercontent.com/HUPO-PSI/psi-ms-CV/v{embedded}/psi-ms.obo"), "{ms:#}");
+        assert_eq!(ms["version"], declared, "{ms:#}");
+        assert_eq!(ms["uri"], format!("https://raw.githubusercontent.com/HUPO-PSI/psi-ms-CV/v{declared}/psi-ms.obo"), "{ms:#}");
         let uo = entry("UO");
         let v = uo["version"].as_str().unwrap();
         assert!(uo["uri"].as_str().unwrap().contains(&format!("/releases/{v}/")), "{uo:#}");

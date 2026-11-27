@@ -36,6 +36,7 @@ use parquet::arrow::async_reader::{AsyncFileReader, ParquetRecordBatchStreamBuil
 
 use crate::{
     BufferContext,
+    buffer_descriptors::BufferFormat,
     filter::{RegressionDeltaModel, fill_nulls_for},
     peak_series::ArrayIndex,
     reader::{
@@ -437,7 +438,7 @@ pub(crate) trait PointDataArrayReader {
                 continue;
             }
 
-            let store = bin_map.get_mut(f.name()).unwrap();
+            let Some(store) = bin_map.get_mut(f.name()) else { continue };
 
             let has_nulls = arr.null_count() > 0;
             let is_mz_array = matches!(store.name, ArrayType::MZArray);
@@ -612,7 +613,9 @@ impl PointDataCacheBlock {
     ) -> io::Result<Option<BinaryArrayMap>> {
         let mut bin_map = HashMap::new();
         for v in self.spectrum_array_indices.iter() {
-            bin_map.insert(&v.name, v.as_buffer_name().as_data_array(0));
+            if v.buffer_format != BufferFormat::Index {
+                bin_map.insert(&v.name, v.as_buffer_name().as_data_array(0));
+            }
         }
 
         let (start, end) = self.find_span_for_query(index);
@@ -945,7 +948,9 @@ mod async_impl {
 
             let mut bin_map = HashMap::new();
             for v in array_indices.iter() {
-                bin_map.insert(&v.name, v.as_buffer_name().as_data_array(1024));
+                if v.buffer_format != BufferFormat::Index {
+                    bin_map.insert(&v.name, v.as_buffer_name().as_data_array(1024));
+                }
             }
 
             let mut batches = Vec::new();
@@ -1341,7 +1346,9 @@ mod sync_impl {
 
             let mut bin_map = HashMap::new();
             for v in array_indices.iter() {
-                bin_map.insert(&v.name, v.as_buffer_name().as_data_array(1024));
+                if v.buffer_format != BufferFormat::Index {
+                    bin_map.insert(&v.name, v.as_buffer_name().as_data_array(1024));
+                }
             }
 
             let batches: Vec<_> = reader.flatten().collect();
