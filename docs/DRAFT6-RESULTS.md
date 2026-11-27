@@ -65,6 +65,17 @@ All 31 staged inputs matched the mirror SHA-256. They totaled 4,157,347,351 byte
 | TDF original and MS2-filtered archives | All 2,401,686 chunks in eight archives had m/z and mobility endpoints reconstructed independently from source calibration. No chunk failed. |
 | Additional Bruker MALDI TSF on Linux | All 276 positioned frames and 74,188 peaks were accounted for. The original acquisition SQLite, stored scan coordinates and exported mzML agreed on frame identity and XY. Peak counts, summed intensities and maxima matched the exported intensity arrays. A separate MS2 TSF acquisition exercised precursor metadata on macOS. |
 
+## Independent readers on candidate output
+
+| Reader | Coverage on the 30 readable PXD acquisitions |
+|---|---|
+| mzPeak.NET | Read all 30 archives. All 241,677 spectrum IDs and all 593,587,319 intensity values matched the CLI export. Every m/z matched exactly on 26 files. On the four TDF files the maximum absolute m/z difference was 1.37 × 10⁻¹². The comparison used primary spectrum arrays. [Tested .NET revision](https://github.com/HUPO-PSI/mzPeak.NET/tree/a4c810f1a2acab508570f6c3a7047d91a5d5bc26) |
+| mzPeakJ 0.13.0 | Read the 14 mzML-derived and 12 Thermo-derived archives. All 192,282 spectrum IDs, retention times and 137,505,526 ordered primary pairs matched. The four compact TDF files require MS:1004031, which this reader does not implement. [Tested Java revision](https://github.com/okohlbacher/mzPeakJ/tree/fb4724fb2b9fe4e552e4b4d4dddc4a594998d602) |
+| Python reference reader | Read the same 26 archives. Every primary pair and spectrum ID matched. It also rejected MS:1004031 on the four compact TDF files. [Tested Python revision](https://github.com/mobiusklein/mzpeak_prototyping/tree/d094bc2456a1035ee5ddb4b6c979e9e650b2509b/python) |
+| OpenMS C++ | Rejected the unitless entity-index descriptor on the four-mode interoperability fixture. In the controlled FileConverter experiment, the three signal tables contained identical Arrow values across variants. Writing the ordinal unit as null or omitting it produced an error. A diagnostic count unit allowed all 48 spectra to match the lossless source. [C++ array index implementation](https://github.com/OpenMS/mzpeak/blob/abba6126976cd260cb46fe41b6d4c082420a19d2/src/data/array_index.cpp#L232-L240) |
+
+The reverse-direction checks exported independently written Java plain and Numpress SLOF archives, and .NET point and chunk archives through the converter. The Java cases compared 49 shared entities and 305,261 primary points each. The two .NET representations produced 153 matching primary entity signatures over 246,485 points. Per-reader receipts retain differences in array roles and optional fields.
+
 ## Published archives
 
 The frozen CLI rewrote all 61 published archives. The migration gate passed every file with zero errors, warnings or unchecked chunk models. It verified 3,085,255 non-placeholder entity identities and MS levels and decoded 33,786,768 chunks. The separate reader test compared 3,084,358 spectra and 21,266,162,707 ordered primary coordinate–intensity pairs across originals and rewrites. All 61 pairs of archives produced identical signatures at binary64 coordinate and binary32 intensity precision. This comparison uses the production reader and directly tests preservation through migration.
