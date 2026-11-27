@@ -151,3 +151,14 @@ once. mzML export restores scalar parameters in the run header. Arrays,
 undeclared vocabulary bindings, and units without a known name travel in a
 reversible user parameter that restores the original fields when reimported.
 
+
+## Checking published archives after migration
+
+The rewrite harness reads each input through the CLI, then checks the new index, Parquet layout, checksums, native IDs and MS levels. The report lists historical empty chromatogram placeholder rows separately. Supplying `--deep-signal` also decodes the chunk payloads.
+
+```sh
+python tests/public_rewrite_e2e.py --corpus "$PUBLIC_ARCHIVES" --output "$REWRITES" \
+  --receipts "$REWRITE_REPORTS" --binary "$BINARY" --gate tools/check_draft6.py \
+  --spec "$SPEC" --obo "$PSI_MS_OBO" --obo "$UO_OBO" --obo cv/mzpeak.obo \
+  --obo "$IMS_OBO" --deep-signal --jobs 4
+```

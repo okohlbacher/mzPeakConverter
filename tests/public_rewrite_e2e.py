@@ -29,7 +29,7 @@ def check(source, *, args, binary_hash):
         result["convert_exit"] = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT).returncode
     if result["convert_exit"] == 0:
         result["output_sha256"] = sha256(output)
-        cmd = [sys.executable, args.gate, "--spec", args.spec,
+        cmd = [sys.executable, args.gate, "--spec", args.spec, *(["--deep-signal"] if args.deep_signal else []),
                *[arg for obo in args.obo for arg in ("--obo", obo)],
                "--json", receipt / "gate.json", output]
         with (receipt / "gate.log").open("w") as log:
@@ -60,6 +60,7 @@ def main():
     for option in ("binary", "gate", "spec", "corpus", "output", "receipts"):
         parser.add_argument("--" + option, type=Path, required=True)
     parser.add_argument("--obo", type=Path, action="append", default=[])
+    parser.add_argument("--deep-signal", action="store_true", help="decode all chunk values in each rewritten archive")
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args()
     if args.jobs < 1:
