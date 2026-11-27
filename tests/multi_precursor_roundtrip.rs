@@ -74,3 +74,86 @@ fn two_precursors_on_one_spectrum_keep_one_selected_ion_each() {
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn unequal_ion_counts_survive_repeated_absent_and_filtered_parents() {
+    use mzdata::prelude::*;
+    use std::io::Read;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let fixture = include_str!("fixtures/two_precursors.mzML");
+    // Drop the outer indexed envelope because the injected spectrum changes offsets.
+    let fixture = &fixture[fixture.find("<mzML ").unwrap()..fixture.find("</mzML>").unwrap() + 7];
+    let ion = |mz: &str| {
+        format!(r#"<selectedIon>
+          <cvParam cvRef="MS" accession="MS:1000744" name="selected ion m/z" value="{mz}" unitCvRef="MS" unitAccession="MS:1000040" unitName="m/z"/>
+          <userParam name="mzPeakConverter precursor selection ordinal" value="source metadata"/>
+        </selectedIon>"#)
+    };
+    for (case, parents, expected) in [
+        ("repeated", [Some("scan=19"), Some("scan=19")], [vec![445.34, 445.35], vec![]]),
+        ("parentless", [None, None], [vec![445.34], vec![645.34, 645.35]]),
+        ("distinct", [Some("scan=19"), Some("scan=18")], [vec![445.34], vec![645.34, 645.35]]),
+    ] {
+        let start = fixture.find("<spectrum index=\"0\"").unwrap();
+        let end = start + fixture[start..].find("</spectrum>").unwrap() + "</spectrum>".len();
+        let mut xml = fixture.to_owned();
+        xml.insert_str(end, &fixture[start..end].replace("scan=19", "scan=18").replace("index=\"0\"", "index=\"1\""));
+        xml = xml.replace("<spectrumList count=\"4\"", "<spectrumList count=\"5\"");
+        for index in (1..=3).rev() {
+            xml = xml.replacen(
+                &format!("<spectrum index=\"{index}\"{}", if index == 1 { " id=\"scan=20" } else { "" }),
+                &format!("<spectrum index=\"{}\"{}", index + 1, if index == 1 { " id=\"scan=20" } else { "" }),
+                1,
+            );
+        }
+        let mut from = 0;
+        for (ordinal, parent) in parents.iter().enumerate() {
+            let start = from + xml[from..].find("<precursor spectrumRef=\"scan=19\">").unwrap();
+            let end = start + xml[start..].find("</precursor>").unwrap() + "</precursor>".len();
+            let block = &xml[start..end];
+            let ion_start = block.find("<selectedIonList").unwrap();
+            let ion_end = block.find("</selectedIonList>").unwrap() + "</selectedIonList>".len();
+            let ions = &expected[ordinal];
+            let ion_list = if ions.is_empty() {
+                String::new()
+            } else {
+                format!("<selectedIonList count=\"{}\">{}</selectedIonList>", ions.len(),
+                    ions.iter().map(|mz| ion(&mz.to_string())).collect::<String>())
+            };
+            let replacement = format!("{}{}{}", &block[..ion_start], ion_list, &block[ion_end..])
+                .replacen("<precursor spectrumRef=\"scan=19\">",
+                    &parent.map_or_else(|| "<precursor>".to_string(),
+                        |parent| format!("<precursor spectrumRef=\"{parent}\">")), 1);
+            xml.replace_range(start..end, &replacement);
+            from = start + replacement.len();
+        }
+        let src = tmp.path().join(format!("{case}.mzML"));
+        let archive = tmp.path().join(format!("{case}.mzpeak"));
+        let filtered = tmp.path().join(format!("{case}.filtered.mzpeak"));
+        std::fs::write(&src, xml).unwrap();
+        run(&[src.to_str().unwrap(), "-o", archive.to_str().unwrap()]);
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&archive).unwrap()).unwrap();
+        let mut index_json = String::new();
+        zip.by_name("index.json").unwrap().read_to_string(&mut index_json).unwrap();
+        assert!(index_json.contains("\"path\":\"opt_mzpeakconverter_precursor_ordinal\"")
+            || index_json.contains("\"path\": \"opt_mzpeakconverter_precursor_ordinal\""));
+        run(&[archive.to_str().unwrap(), "-o", filtered.to_str().unwrap(), "--ms-level", "2"]);
+
+        for (input, parent_removed) in [(&archive, false), (&filtered, true)] {
+            let back = input.with_extension("roundtrip.mzML");
+            run(&[input.to_str().unwrap(), "-o", back.to_str().unwrap()]);
+            let mut reader = mzdata::io::mzml::MzMLReader::open_path(&back).unwrap();
+            let spectrum = reader.get_spectrum_by_id("scan=20").unwrap();
+            assert_eq!(spectrum.description.precursor.len(), 2);
+            for (ordinal, precursor) in spectrum.description.precursor.iter().enumerate() {
+                assert_eq!(precursor.precursor_id.as_deref(), if parent_removed { None } else { parents[ordinal] }, "{case}");
+                let ions = precursor.ions.iter().map(|ion| ion.mz).collect::<Vec<_>>();
+                assert_eq!(ions, expected[ordinal], "{case} precursor {ordinal}");
+            }
+            let xml = std::fs::read_to_string(&back).unwrap();
+            assert_eq!(xml.matches("mzPeakConverter precursor selection ordinal").count(), expected.iter().map(Vec::len).sum::<usize>());
+            assert!(!xml.contains("opt_mzpeakconverter_precursor_ordinal"));
+        }
+    }
+}

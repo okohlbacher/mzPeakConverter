@@ -2263,15 +2263,45 @@ impl<'a> MzPrecursorVisitor<'a> {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct SelectedIonMetadata {
+    pub(crate) ion: SelectedIon,
+    pub(crate) owner: Option<u32>,
+}
+
+impl std::ops::Deref for SelectedIonMetadata {
+    type Target = SelectedIon;
+
+    fn deref(&self) -> &Self::Target {
+        &self.ion
+    }
+}
+
+impl std::ops::DerefMut for SelectedIonMetadata {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.ion
+    }
+}
+
+impl ParamDescribed for SelectedIonMetadata {
+    fn params(&self) -> &[mzdata::Param] {
+        self.ion.params()
+    }
+
+    fn params_mut(&mut self) -> &mut Vec<mzdata::Param> {
+        self.ion.params_mut()
+    }
+}
+
 pub struct MzSelectedIonVisitor<'a> {
-    pub(crate) descriptions: &'a mut [DoubleIndexed<SelectedIon>],
+    pub(crate) descriptions: &'a mut [DoubleIndexed<SelectedIonMetadata>],
     pub(crate) metadata_map: &'a MetadataMapping,
     pub(crate) base_offset: usize,
     pub(crate) offsets: Vec<usize>,
 }
 
-impl<'a> VisitorBuilderBase<'a, DoubleIndexed<SelectedIon>> for MzSelectedIonVisitor<'a> {
-    fn iter_instances(&mut self) -> OffsetCollection<'_, DoubleIndexed<SelectedIon>> {
+impl<'a> VisitorBuilderBase<'a, DoubleIndexed<SelectedIonMetadata>> for MzSelectedIonVisitor<'a> {
+    fn iter_instances(&mut self) -> OffsetCollection<'_, DoubleIndexed<SelectedIonMetadata>> {
         OffsetCollection::new(self.descriptions, &self.offsets)
     }
 
@@ -2280,11 +2310,11 @@ impl<'a> VisitorBuilderBase<'a, DoubleIndexed<SelectedIon>> for MzSelectedIonVis
     }
 }
 
-impl<'a> VisitorBuilder3<'a, SelectedIon> for MzSelectedIonVisitor<'a> {}
+impl<'a> VisitorBuilder3<'a, SelectedIonMetadata> for MzSelectedIonVisitor<'a> {}
 
 impl<'a> MzSelectedIonVisitor<'a> {
     pub fn new(
-        descriptions: &'a mut [DoubleIndexed<SelectedIon>],
+        descriptions: &'a mut [DoubleIndexed<SelectedIonMetadata>],
         metadata_map: &'a MetadataMapping,
         base_offset: usize,
         offsets: Vec<usize>,
@@ -2508,7 +2538,16 @@ impl<'a> MzSelectedIonVisitor<'a> {
             .zip(names.into_iter().enumerate())
             .filter(|(seen, _)| !seen)
         {
-            if let Some(col) = self.metadata_map().traverse::<&str>(&[], colname) {
+            let mapping = self.metadata_map().traverse::<&str>(&[], colname);
+            if colname == crate::param::PRECURSOR_ORDINAL_COLUMN
+                && mapping.is_some_and(|col| col.accession.is_none()
+                    && col.name == crate::param::PRECURSOR_ORDINAL_NAME)
+                && let Some(values) = spec_arr.column(index).as_primitive_opt::<UInt32Type>()
+            {
+                for (i, descr) in self.iter_instances() {
+                    descr.2.owner = (!values.is_null(i)).then(|| values.value(i));
+                }
+            } else if let Some(col) = mapping {
                 if let Some(accession) = col.accession {
                     match accession {
                         curie!(MS:1000744) => self.visit_selected_ion_mz(spec_arr, index),
@@ -2517,7 +2556,7 @@ impl<'a> MzSelectedIonVisitor<'a> {
                         _ => self.visit_as_param(spec_arr, index, Some(col), None),
                     }
                 } else {
-                    panic!("undefined selected ion {col:?}")
+                    self.visit_as_param(spec_arr, index, Some(col), None);
                 }
             } else {
                 log::trace!("Visiting selected ion {colname} ({index})");

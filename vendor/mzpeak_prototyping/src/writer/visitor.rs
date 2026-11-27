@@ -1944,6 +1944,7 @@ impl VisitorBase for PrecursorBuilder {
 #[derive(Default, Debug)]
 pub struct SelectedIonBuilder {
     source_index: UInt64Builder,
+    precursor_ordinal: UInt32Builder,
     precursor_index: UInt64Builder,
     selected_ion_mz: Float64Builder,
     charge_state: Int32Builder,
@@ -1981,6 +1982,7 @@ impl ArrayBuilder for SelectedIonBuilder {
             finish_it!(self.ion_mobility),
             self.ion_mobility_type.finish(),
             self.parameters.finish(),
+            finish_it!(self.precursor_ordinal),
         ];
 
         finish_extra!(self, arrays);
@@ -2000,6 +2002,7 @@ impl ArrayBuilder for SelectedIonBuilder {
             finish_cloned!(self.ion_mobility),
             self.ion_mobility_type.finish_cloned(),
             self.parameters.finish_cloned(),
+            finish_cloned!(self.precursor_ordinal),
         ];
 
         finish_cloned_extra!(self, arrays);
@@ -2010,9 +2013,10 @@ impl ArrayBuilder for SelectedIonBuilder {
     anyways!();
 }
 
-impl StructVisitor<(u64, Option<u64>, &mzdata::spectrum::SelectedIon)> for SelectedIonBuilder {
-    fn append_value(&mut self, item: &(u64, Option<u64>, &mzdata::spectrum::SelectedIon)) -> bool {
-        let (i, j, item) = item;
+impl StructVisitor<(u64, Option<u64>, Option<u32>, &mzdata::spectrum::SelectedIon)> for SelectedIonBuilder {
+    fn append_value(&mut self, item: &(u64, Option<u64>, Option<u32>, &mzdata::spectrum::SelectedIon)) -> bool {
+        let (i, j, ordinal, item) = item;
+        self.precursor_ordinal.append_option(*ordinal);
         self.source_index.append_value(*i);
         self.precursor_index.append_option(*j);
         // `null` means "absent"; 0.0 would assert an ion measured at m/z 0, which is not a
@@ -2073,6 +2077,7 @@ impl VisitorBase for SelectedIonBuilder {
             field!("ion_mobility_type", self.ion_mobility_type.as_struct_type()),
         ];
         fields.extend(self.parameters.fields());
+        fields.push(field!(crate::param::PRECURSOR_ORDINAL_COLUMN, DataType::UInt32));
         for e in self.extra.iter() {
             fields.extend(e.fields());
         }
@@ -2081,6 +2086,7 @@ impl VisitorBase for SelectedIonBuilder {
 
     fn append_null(&mut self) {
         self.source_index.append_null();
+        self.precursor_ordinal.append_null();
         self.precursor_index.append_null();
         self.selected_ion_mz.append_null();
         self.charge_state.append_null();
@@ -2111,6 +2117,11 @@ impl VisitorBase for SelectedIonBuilder {
                 Unit::DetectorCounts
             ),
         ]);
+        cols.push(MetadataColumn::new(
+            crate::param::PRECURSOR_ORDINAL_NAME.to_owned(),
+            vec![crate::param::PRECURSOR_ORDINAL_COLUMN.to_owned()],
+            None,
+        ));
         for e in self.extra.iter() {
             cols.extend(e.map_metadata_columns());
         }
@@ -3045,7 +3056,11 @@ impl SpectrumBuilder {
             self.own_precursors
                 .insert(me, given[..own_len].iter().map(|p| (*p).clone()).collect());
         }
-        for precursor in given.iter().copied().chain(replicated.iter()) {
+        let selections = given.iter().copied().chain(replicated.iter());
+        let needs_ordinals = given.len() + replicated.len() > 1
+            && selections.clone().any(|p| p.ions.len() != 1);
+        for (ordinal, precursor) in selections.enumerate() {
+            let owner = needs_ordinals.then(|| u32::try_from(ordinal).expect("too many precursor selections"));
             let precursor_index = precursor
                 .precursor_id
                 .as_ref()
@@ -3064,6 +3079,7 @@ impl SpectrumBuilder {
                 self.selected_ion.append_value(&(
                     self.spectrum_index_counter,
                     precursor_index,
+                    owner,
                     ion,
                 ));
             }
@@ -3696,6 +3712,7 @@ impl ChromatogramBuilder {
                 self.selected_ion.append_value(&(
                     self.chromatogram_index_counter,
                     precursor_index,
+                    None,
                     ion,
                 ));
             }

@@ -13,7 +13,7 @@ use crate::{
     }, filter::RegressionDeltaModel, param::MetadataMapping, peak_series::BufferFormat, reader::{
         index::{QueryIndex, SpectrumChunkIndex, SpectrumDataIndex, SpectrumMetadataIndexLike, SpectrumPointIndex}, utils::MaskSet, visitor::{
             CompoundIndexVisitor, DoubleIndexed, Indexed, MzChromatogramBuilder,
-            MzPrecursorVisitor, MzScanVisitor, MzSelectedIonVisitor, MzSpectrumVisitor,
+            MzPrecursorVisitor, MzScanVisitor, MzSelectedIonVisitor, MzSpectrumVisitor, SelectedIonMetadata,
         },
     },
 };
@@ -26,7 +26,7 @@ use itertools::Itertools;
 use mzdata::{
     curie, io::OffsetIndex, meta, prelude::*, spectrum::{
         ArrayType, BinaryDataArrayType, ChromatogramDescription, DataArray, Precursor, ScanEvent,
-        SelectedIon, SpectrumDescription,
+        SpectrumDescription,
     }
 };
 use mzpeaks::coordinate::SimpleInterval;
@@ -923,7 +923,7 @@ pub(crate) trait SpectrumMetadataQuerySource: BaseMetadataQuerySource {
 pub struct SpectrumMetadataDecoder<'a, T: ReaderFacetMetadataLike + 'a> {
     pub descriptions: Vec<SpectrumDescription>,
     pub precursors: Vec<DoubleIndexed<Precursor>>,
-    pub selected_ions: Vec<DoubleIndexed<SelectedIon>>,
+    pub selected_ions: Vec<DoubleIndexed<SelectedIonMetadata>>,
     pub scan_events: Vec<Indexed<ScanEvent>>,
     metadata: &'a T,
     empty_map: MetadataMapping,
@@ -982,7 +982,7 @@ impl<'a, T: ReaderFacetMetadataLike + 'a> SpectrumMetadataDecoder<'a, T> {
     fn load_selected_ions_from(
         &self,
         si_arr: &StructArray,
-        acc: &mut Vec<DoubleIndexed<SelectedIon>>,
+        acc: &mut Vec<DoubleIndexed<SelectedIonMetadata>>,
     ) {
         let metacols = self
             .metadata
@@ -1225,13 +1225,13 @@ impl<'a, T: ReaderFacetMetadataLike + 'a> SpectrumMetadataDecoder<'a, T> {
 /// [`ChromatogramMetadataReader`].
 struct PrecursorSelectedIonAssembler {
     precursors: Vec<DoubleIndexed<Precursor>>,
-    selected_ions: Vec<DoubleIndexed<SelectedIon>>,
+    selected_ions: Vec<DoubleIndexed<SelectedIonMetadata>>,
 }
 
 impl PrecursorSelectedIonAssembler {
     pub fn new(
         precursors: Vec<DoubleIndexed<Precursor>>,
-        selected_ions: Vec<DoubleIndexed<SelectedIon>>,
+        selected_ions: Vec<DoubleIndexed<SelectedIonMetadata>>,
     ) -> Self {
         Self { precursors, selected_ions }
     }
@@ -1265,7 +1265,9 @@ impl PrecursorSelectedIonAssembler {
                 let ordinal = seen_by_parent.entry(key).or_default();
                 let row = if group.len() == counts_by_parent[&key] { group[*ordinal] } else { group[0] };
                 *ordinal += 1;
-                Some(row)
+                let hinted = ion.owner.and_then(|ordinal| rows.get(ordinal as usize).copied())
+                    .filter(|&row| self.precursors[row].1 == parent);
+                hinted.or(Some(row))
             } else if parent.is_some() {
                 positional.filter(|&row| self.precursors[row].1.is_none())
                     .or_else(|| by_parent.get(&(source, None)).map(|group| group[0]))
@@ -1276,7 +1278,7 @@ impl PrecursorSelectedIonAssembler {
             };
 
             if let Some(row) = owner {
-                self.precursors[row].2.add_ion(ion);
+                self.precursors[row].2.add_ion(ion.ion);
             } else {
                 log::debug!("Selected ion names an absent precursor {source}:{parent:?}");
             }
@@ -1292,7 +1294,7 @@ mod precursor_join_tests {
     #[test]
     fn mixed_parent_keys_and_repeated_keys_are_joined_within_source() {
         let precursor = |source, parent| DoubleIndexed(source, parent, Precursor::default());
-        let ion = |source, parent, mz| DoubleIndexed(source, parent, SelectedIon { mz, ..Default::default() });
+        let ion = |source, parent, mz| DoubleIndexed(source, parent, SelectedIonMetadata { ion: mzdata::spectrum::SelectedIon { mz, ..Default::default() }, owner: None });
         let precursors = vec![
             precursor(10, Some(0)), precursor(10, None),
             precursor(20, Some(0)), precursor(20, Some(3)), precursor(20, Some(0)),
@@ -1351,7 +1353,7 @@ pub(crate) trait ChromatogramMetadataQuerySource: BaseMetadataQuerySource {
 pub struct ChromatogramMetadataDecoder<'a> {
     pub descriptions: Vec<ChromatogramDescription>,
     pub precursors: Vec<DoubleIndexed<Precursor>>,
-    pub selected_ions: Vec<DoubleIndexed<SelectedIon>>,
+    pub selected_ions: Vec<DoubleIndexed<SelectedIonMetadata>>,
     /// `(chromatogram index, product)` in row order.
     pub products: Vec<(u64, mzdata::spectrum::Product)>,
     metadata: &'a ReaderMetadata,
@@ -1395,7 +1397,7 @@ impl<'a> ChromatogramMetadataDecoder<'a> {
     fn load_selected_ions_from(
         &self,
         si_arr: &StructArray,
-        acc: &mut Vec<DoubleIndexed<SelectedIon>>,
+        acc: &mut Vec<DoubleIndexed<SelectedIonMetadata>>,
     ) {
         let empty = MetadataMapping::default();
         let metacols = self

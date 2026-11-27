@@ -2286,3 +2286,6 @@ pub fn normalize_wire_metadata(metadata: &mut serde_json::Map<String, serde_json
 pub const ENTITY_PROCESSING_PARAM: &str = "mzPeak entity processing id";
 /// Preserves per-entity, per-array processing overrides that cannot be expressed by a static array index.
 pub const ARRAY_PROCESSING_PARAM: &str = "mzML array processing overrides";
+
+pub(crate) const PRECURSOR_ORDINAL_COLUMN: &str = "opt_mzpeakconverter_precursor_ordinal";
+pub(crate) const PRECURSOR_ORDINAL_NAME: &str = "mzPeakConverter precursor selection ordinal";
