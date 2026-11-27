@@ -1215,35 +1215,43 @@ impl PrecursorSelectedIonAssembler {
 
     pub fn build(mut self) -> Vec<DoubleIndexed<Precursor>> {
         let mut precursor_rows: HashMap<u64, Vec<usize>> = HashMap::new();
+        let mut by_parent: HashMap<(u64, Option<u64>), Vec<usize>> = HashMap::new();
         for (row, precursor) in self.precursors.iter().enumerate() {
             precursor_rows.entry(precursor.0).or_default().push(row);
+            by_parent.entry((precursor.0, precursor.1)).or_default().push(row);
         }
         let mut ion_counts: HashMap<u64, usize> = HashMap::new();
+        let mut counts_by_parent: HashMap<(u64, Option<u64>), usize> = HashMap::new();
         for ion in &self.selected_ions {
             *ion_counts.entry(ion.0).or_default() += 1;
+            *counts_by_parent.entry((ion.0, ion.1)).or_default() += 1;
         }
         let mut seen: HashMap<u64, usize> = HashMap::new();
+        let mut seen_by_parent: HashMap<(u64, Option<u64>), usize> = HashMap::new();
         for DoubleIndexed(source, parent, ion) in self.selected_ions {
             let Some(rows) = precursor_rows.get(&source) else { continue };
             let ordinal = seen.entry(source).or_default();
             let positional = (rows.len() == ion_counts[&source]).then(|| rows[*ordinal]);
             *ordinal += 1;
 
-            // An explicit, unique key identifies the precursor regardless of row
-            // order or the number of ions from it. Repeated or absent keys in
-            // legacy archives retain the row-order fallback within that spectrum.
-            let owner = if let Some(parent) = parent {
-                let mut exact = rows.iter().copied().filter(|&row| self.precursors[row].1 == Some(parent));
-                match (exact.next(), exact.next()) {
-                    (Some(row), None) => Some(row),
-                    (Some(row), Some(_)) => positional.filter(|&p| self.precursors[p].1 == Some(parent)).or(Some(row)),
-                    (None, _) => positional.filter(|&p| self.precursors[p].1.is_none())
-                        .or_else(|| rows.iter().copied().find(|&row| self.precursors[row].1.is_none())),
-                }
+            // A unique matching parent is authoritative. For repeated keys,
+            // equal cardinality permits positional assignment within that key.
+            // Keep the original row order for every precursor and its ions.
+            let key = (source, parent);
+            let owner = if let Some(group) = by_parent.get(&key) {
+                let ordinal = seen_by_parent.entry(key).or_default();
+                let row = if group.len() == counts_by_parent[&key] { group[*ordinal] } else { group[0] };
+                *ordinal += 1;
+                Some(row)
+            } else if parent.is_some() {
+                positional.filter(|&row| self.precursors[row].1.is_none())
+                    .or_else(|| by_parent.get(&(source, None)).map(|group| group[0]))
             } else {
-                positional.or_else(|| rows.iter().copied().find(|&row| self.precursors[row].1.is_none()))
-                    .or_else(|| rows.first().copied())
+                // Old archives may omit a key on the ion even though their
+                // precursor table states it.
+                positional.or_else(|| rows.first().copied())
             };
+
             if let Some(row) = owner {
                 self.precursors[row].2.add_ion(ion);
             } else {
@@ -1251,6 +1259,34 @@ impl PrecursorSelectedIonAssembler {
             }
         }
         self.precursors
+    }
+}
+
+#[cfg(test)]
+mod precursor_join_tests {
+    use super::*;
+
+    #[test]
+    fn mixed_parent_keys_and_repeated_keys_are_joined_within_source() {
+        let precursor = |source, parent| DoubleIndexed(source, parent, Precursor::default());
+        let ion = |source, parent, mz| DoubleIndexed(source, parent, SelectedIon { mz, ..Default::default() });
+        let precursors = vec![
+            precursor(10, Some(0)), precursor(10, None),
+            precursor(20, Some(0)), precursor(20, Some(3)), precursor(20, Some(0)),
+            precursor(30, Some(3)), precursor(30, Some(0)),
+        ];
+        let ions = vec![
+            ion(10, None, 100.0), ion(20, Some(0), 200.0), ion(10, Some(0), 110.0),
+            ion(20, Some(0), 210.0), ion(20, Some(3), 220.0), ion(20, Some(99), 230.0),
+            ion(30, Some(0), 300.0), ion(30, Some(3), 310.0), ion(30, Some(0), 320.0),
+        ];
+        let output = PrecursorSelectedIonAssembler::new(precursors, ions).build();
+        let keys: Vec<_> = output.iter().map(|p| (p.0, p.1)).collect();
+        let mz: Vec<Vec<_>> = output.iter().map(|p| p.2.ions.iter().map(|i| i.mz).collect()).collect();
+        assert_eq!(keys, [(10, Some(0)), (10, None), (20, Some(0)), (20, Some(3)),
+                          (20, Some(0)), (30, Some(3)), (30, Some(0))]);
+        assert_eq!(mz, [vec![110.0], vec![100.0], vec![200.0], vec![220.0],
+                        vec![210.0], vec![310.0], vec![300.0, 320.0]]);
     }
 }
 
