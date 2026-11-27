@@ -639,9 +639,12 @@ pub(crate) mod tests {
     /// The real tables and sequences of MSV000088438: every spot of both runs within 0.001 MS px of
     /// flexImaging's spot list, and the auditors' matrices to 1e-7 relative.
     #[test]
-    #[ignore = "needs MSV000088438 under ~/Claude/mzPeak/data/imaging-examples; run with --include-ignored"]
+    #[ignore = "needs MSV000088438 under MZPC_IMAGING_CORPUS"]
     fn msv000088438_real_runs_match_the_spot_lists() {
-        let root = std::path::PathBuf::from(std::env::var("HOME").unwrap()).join("Claude/mzPeak/data/imaging-examples/MSV000088438");
+        let root = std::env::var_os("MZPC_IMAGING_CORPUS")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join("Claude/mzPeak/data/imaging-examples"))
+            .join("MSV000088438");
         for (dir, db, run) in [("20210920_vc_rugose_1mMTCA_gordon", "analysis.tsf", &TSF), ("20210921_vc_rugose_tims_gordon", "analysis.tdf", &TDF)] {
             let base = root.join(dir);
             let conn = crate::vendor_sqlite::open(&base.join(format!("{dir}.d")).join(db)).unwrap();

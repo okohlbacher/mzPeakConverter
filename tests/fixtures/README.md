@@ -24,3 +24,8 @@ for MetaboLights.
 The tests that still need the corpus are `#[ignore]`d, so CI reports them as not run rather than as
 passed. Run them with `MZPEAK_CORPUS=<corpus data root> cargo test --release -- --include-ignored`,
 and add `MZPC_REQUIRE_CORPUS=1` to make a missing fixture fail instead of skip (`tests/common/corpus.rs`).
+
+Set `MZPC_IMAGING_CORPUS` to the directory containing `MSV000088438/` and
+`MTBLS14771/` for the Bruker registration and Waters image geometry tests.
+The pre-scan replay test takes a lossless or `--no-numpress` archive in
+`MZPC_PRESCAN_REPLAY` and writes its result to `MZPC_PRESCAN_OUT`.

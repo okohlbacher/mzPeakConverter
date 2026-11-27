@@ -2042,10 +2042,12 @@ mod tests {
     /// descriptors from 0x20: u16 code, type (3 = f32), offset; codes 9 / 10 = x / y in mm), and
     /// `methodfile.xml` its 0.1 mm steps. Declared or fitted, the grid is 104 × 103 at 0.1 mm.
     #[test]
-    #[ignore = "needs MTBLS14771's .raw under ~/Claude/mzPeak/data/imaging-examples; run with --include-ignored"]
+    #[ignore = "needs MTBLS14771 under MZPC_IMAGING_CORPUS"]
     fn mtbls14771_fits_104_by_103_at_a_tenth_of_a_millimetre() {
-        let raw = PathBuf::from(std::env::var("HOME").unwrap())
-            .join("Claude/mzPeak/data/imaging-examples/MTBLS14771/20250327_MG3_HBackupACN_CLMC.raw");
+        let raw = std::env::var_os("MZPC_IMAGING_CORPUS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap()).join("Claude/mzPeak/data/imaging-examples"))
+            .join("MTBLS14771/20250327_MG3_HBackupACN_CLMC.raw");
         let sts = std::fs::read(raw.join("_func001.sts")).expect("_func001.sts");
         let u16_at = |o: usize| u16::from_le_bytes([sts[o], sts[o + 1]]) as usize;
         let (header, record, items) = (u16_at(0), u16_at(4), u16_at(6));
