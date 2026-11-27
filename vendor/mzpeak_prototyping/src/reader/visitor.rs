@@ -1127,10 +1127,62 @@ impl<'a, T> OffsetCollection<'a, T> {
     }
 }
 
+/// A measurement can have a type newer than the reader's vocabulary. Preserve its
+/// accession and value even when its canonical name and unit are unavailable.
+fn scalar_mobility_param(types: &AnyCURIEArray<'_>, row: usize, value: f64) -> mzdata::Param {
+    let curie = types.value(row);
+    let known = match curie {
+        Some(curie!(MS:1002476)) => Some(("ion mobility drift time", Unit::Millisecond)),
+        Some(curie!(MS:1002815)) => Some(("inverse reduced ion mobility", Unit::VoltSecondPerSquareCentimeter)),
+        Some(curie!(MS:1001581)) => Some(("FAIMS compensation voltage", Unit::Volt)),
+        Some(curie!(MS:1003371)) => Some(("SELEXION compensation voltage", Unit::Volt)),
+        Some(curie!(MS:1003450)) => Some(("FAIMS compensation voltage ramp start", Unit::Volt)),
+        Some(curie!(MS:1003451)) => Some(("FAIMS compensation voltage ramp end", Unit::Volt)),
+        _ => None,
+    };
+    if let (Some(curie), Some((name, unit))) = (curie, known) {
+        return mzdata::Param::builder().name(name).curie(curie).unit(unit).value(value).build();
+    }
+    let accession = match types {
+        AnyCURIEArray::String(a) if !a.is_null(row) => Some(a.0.value(row).to_owned()),
+        AnyCURIEArray::LargeString(a) if !a.is_null(row) => Some(a.0.value(row).to_owned()),
+        _ => curie.map(|c| crate::param::curie_to_string(&c)),
+    };
+    if let Some(curie) = curie.filter(|c| !crate::param::is_mzp(c)) {
+        return mzdata::Param::builder().name(crate::param::curie_to_string(&curie)).curie(curie).value(value).build();
+    }
+    let name = if let Some(accession) = accession {
+        crate::param::LiteralCvParam { name: accession.clone(), accession: Some(accession), unit: None }.encode_name()
+    } else {
+        "ion_mobility_value".to_owned()
+    };
+    mzdata::Param::builder().name(name).value(value).build()
+}
+
 pub trait VisitorBuilderBase<'a, T> {
     fn iter_instances(&mut self) -> OffsetCollection<'_, T>;
 
     fn metadata_map(&self) -> &'a MetadataMapping;
+
+    fn visit_scalar_mobility(&mut self, table: &StructArray, value_col: usize, type_col: usize)
+    where T: ParamDescribed {
+        let values = table.column(value_col);
+        let as_f64 = values.as_primitive_opt::<Float64Type>();
+        let as_f32 = values.as_primitive_opt::<Float32Type>();
+        let types = AnyCURIEArray::try_from(table.column(type_col)).unwrap();
+        for (row, target) in self.iter_instances() {
+            if values.is_null(row) {
+                continue;
+            }
+            let value = as_f64.map(|col| col.value(row)).or_else(|| as_f32.map(|col| f64::from(col.value(row))));
+            if let Some(value) = value {
+                let param = scalar_mobility_param(&types, row, value);
+                if !target.params().contains(&param) {
+                    target.add_param(param);
+                }
+            }
+        }
+    }
 
     fn visit_as_param(
         &mut self,
@@ -1714,89 +1766,7 @@ impl<'a> MzScanVisitor<'a> {
         }
     }
 
-    fn visit_ion_mobility(
-        &mut self,
-        spec_arr: &StructArray,
-        ion_mobility_value_index: usize,
-        ion_mobility_type_index: usize,
-    ) {
-        let arr = spec_arr.column(ion_mobility_value_index);
-        if arr.null_count() == arr.len() {
-            return;
-        }
-        let ion_mobility_types = spec_arr.column(ion_mobility_type_index);
-        let ion_mobility_types = AnyCURIEArray::try_from(ion_mobility_types).unwrap();
 
-        macro_rules! pack {
-            ($arr:ident) => {
-                        for (i, Indexed(_, descr)) in self
-            .offsets
-            .iter()
-            .copied()
-            .zip(self.descriptions.iter_mut())
-        {
-            if $arr.is_null(i) {
-                continue;
-            };
-            let im_val = $arr.value(i);
-            let im_tp = ion_mobility_types.value(i).unwrap();
-            match im_tp {
-                // ion mobility drift time
-                curie!(MS:1002476) => descr.add_param(
-                    mzdata::Param::builder()
-                        .name("ion mobility drift time")
-                        .curie(mzdata::curie!(MS:1002476))
-                        .value(im_val)
-                        .unit(Unit::Millisecond)
-                        .build(),
-                ),
-                // inverse reduced ion mobility drift time
-                curie!(MS:1002815) => {
-                    descr.add_param(
-                        mzdata::Param::builder()
-                            .name("inverse reduced ion mobility drift time")
-                            .curie(mzdata::curie!(MS:1002815))
-                            .value(im_val)
-                            .unit(Unit::VoltSecondPerSquareCentimeter)
-                            .build()
-                    )
-                }
-                // FAIMS compensation voltage
-                curie!(MS:1001581) => {
-                    descr.add_param(
-                        mzdata::Param::builder()
-                            .name("FAIMS compensation voltage")
-                            .curie(mzdata::curie!(MS:1001581))
-                            .value(im_val)
-                            .unit(Unit::Volt)
-                            .build()
-                    )
-                }
-                // SELEXION compensation voltage
-                curie!(MS:1003371) => {
-                    descr.add_param(
-                        mzdata::Param::builder()
-                            .name("SELEXION compensation voltage")
-                            .curie(mzdata::curie!(MS:1003371))
-                            .value(im_val)
-                            .unit(Unit::Volt)
-                            .build()
-                    )
-                }
-                _ => todo!("{im_tp} not supported yet"),
-            }
-        }
-            };
-        }
-
-        if let Some(arr) = arr.as_primitive_opt::<Float64Type>() {
-            pack!(arr);
-        } else if let Some(arr) = arr.as_primitive_opt::<Float32Type>() {
-            pack!(arr);
-        } else {
-            todo!("{:?} not supported for ion mobility", arr.data_type());
-        }
-    }
 
     fn visit_spectrum_reference(&mut self, spec_arr: &StructArray, index: usize) {
         let arr = spec_arr.column(index);
@@ -1902,7 +1872,7 @@ impl<'a> MzScanVisitor<'a> {
         if let (Some(ion_mobility_value_index), Some(ion_mobility_type_index)) =
             (ion_mobility_value_index, ion_mobility_type_index)
         {
-            self.visit_ion_mobility(spec_arr, ion_mobility_value_index, ion_mobility_type_index);
+            self.visit_scalar_mobility(spec_arr, ion_mobility_value_index, ion_mobility_type_index);
         }
     }
 }
@@ -2424,91 +2394,7 @@ impl<'a> MzSelectedIonVisitor<'a> {
         }
     }
 
-    fn visit_ion_mobility(
-        &mut self,
-        spec_arr: &StructArray,
-        ion_mobility_value_index: usize,
-        ion_mobility_type_index: usize,
-    ) {
-        let arr = spec_arr.column(ion_mobility_value_index);
-        if arr.null_count() == arr.len() {
-            return;
-        }
 
-        let ion_mobility_types = spec_arr.column(ion_mobility_type_index);
-        let ion_mobility_types = AnyCURIEArray::try_from(ion_mobility_types).unwrap();
-
-        macro_rules! pack {
-            ($arr:ident) => {
-                        for (i, descr) in self
-            .offsets
-            .iter()
-            .copied()
-            .zip(self.descriptions.iter_mut())
-        {
-            if $arr.is_null(i) {
-                continue;
-            };
-            let descr = descr.description_mut();
-            let im_val = $arr.value(i);
-            let im_tp = ion_mobility_types.value(i).unwrap();
-            match im_tp {
-                // ion mobility drift time
-                curie!(MS:1002476) => descr.add_param(
-                    mzdata::Param::builder()
-                        .name("ion mobility drift time")
-                        .curie(mzdata::curie!(MS:1002476))
-                        .value(im_val)
-                        .unit(Unit::Millisecond)
-                        .build(),
-                ),
-                // inverse reduced ion mobility drift time
-                curie!(MS:1002815) => {
-                    descr.add_param(
-                        mzdata::Param::builder()
-                            .name("inverse reduced ion mobility drift time")
-                            .curie(mzdata::curie!(MS:1002815))
-                            .value(im_val)
-                            .unit(Unit::VoltSecondPerSquareCentimeter)
-                            .build()
-                    )
-                }
-                // FAIMS compensation voltage
-                curie!(MS:1001581) => {
-                    descr.add_param(
-                        mzdata::Param::builder()
-                            .name("FAIMS compensation voltage")
-                            .curie(mzdata::curie!(MS:1001581))
-                            .value(im_val)
-                            .unit(Unit::Volt)
-                            .build()
-                    )
-                }
-                // SELEXION compensation voltage
-                curie!(MS:1003371) => {
-                    descr.add_param(
-                        mzdata::Param::builder()
-                            .name("SELEXION compensation voltage")
-                            .curie(mzdata::curie!(MS:1003371))
-                            .value(im_val)
-                            .unit(Unit::Volt)
-                            .build()
-                    )
-                }
-                _ => todo!("{im_tp} not supported yet"),
-            }
-        }
-            };
-        }
-
-        if let Some(arr) = arr.as_primitive_opt::<Float64Type>() {
-            pack!(arr);
-        } else if let Some(arr) = arr.as_primitive_opt::<Float32Type>() {
-            pack!(arr);
-        } else {
-            todo!("{:?} not supported for ion mobility", arr.data_type());
-        }
-    }
 
     pub fn visit(&mut self, spec_arr: &StructArray) {
         let names = spec_arr.column_names();
@@ -2582,7 +2468,7 @@ impl<'a> MzSelectedIonVisitor<'a> {
         if let (Some(ion_mobility_value_index), Some(ion_mobility_type_index)) =
             (ion_mobility_value_index, ion_mobility_type_index)
         {
-            self.visit_ion_mobility(spec_arr, ion_mobility_value_index, ion_mobility_type_index);
+            self.visit_scalar_mobility(spec_arr, ion_mobility_value_index, ion_mobility_type_index);
         }
     }
 }
@@ -2974,5 +2860,32 @@ impl AuxiliaryArrayVisitor {
                 Some(array)
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod scalar_mobility_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn ramps_extensions_and_unspecified_types_preserve_the_measurement() {
+        let encoded: ArrayRef = Arc::new(LargeStringArray::from(vec![
+            Some("MS:1003450"), Some("MS:1003451"), Some("EXAMPLE:0000088"), None,
+        ]));
+        let types = AnyCURIEArray::try_from(&encoded).unwrap();
+        for (row, term) in [curie!(MS:1003450), curie!(MS:1003451)].into_iter().enumerate() {
+            let param = scalar_mobility_param(&types, row, -45.5);
+            assert_eq!(param.curie(), Some(term));
+            assert_eq!(param.unit, Unit::Volt);
+            assert_eq!(param.to_f64().unwrap(), -45.5);
+        }
+        let p = scalar_mobility_param(&types, 2, 0.125);
+        let binding = crate::param::LiteralCvParam::decode_name(p.name()).unwrap();
+        assert_eq!(binding.accession.as_deref(), Some("EXAMPLE:0000088"));
+        assert_eq!(p.to_f64().unwrap(), 0.125);
+        let unspecified = scalar_mobility_param(&types, 3, 0.0);
+        assert!(unspecified.curie().is_none());
+        assert_eq!(unspecified.to_f64().unwrap(), 0.0);
     }
 }

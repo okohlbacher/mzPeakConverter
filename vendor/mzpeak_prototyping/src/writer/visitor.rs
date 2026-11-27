@@ -1268,6 +1268,10 @@ impl VisitorBase for ScanBuilder {
     }
 }
 
+fn faims_ramp(params: &[Param]) -> Option<&Param> {
+    params.iter().find(|p| matches!(p.curie(), Some(curie!(MS:1003450) | curie!(MS:1003451))))
+}
+
 const BUILTIN_SCAN_PARAMS: &[CURIE] = &[curie!(MS:1000512), curie!(MS:1000616)];
 
 impl StructVisitor<(u64, u64, &mzdata::spectrum::ScanEvent)> for ScanBuilder {
@@ -1302,14 +1306,10 @@ impl StructVisitor<(u64, u64, &mzdata::spectrum::ScanEvent)> for ScanBuilder {
         //
         // Drop the TYPE too when there is no value: declaring a mobility dimension the file cannot
         // populate makes a reader plot an axis with nothing on it.
-        let mobility = item.ion_mobility().filter(|v| !v.is_nan());
+        let measurement = item.ion_mobility_type().or_else(|| faims_ramp(item.params()));
+        let mobility = measurement.and_then(|p| p.to_f64().ok()).filter(|v| !v.is_nan());
         self.ion_mobility_value.append_option(mobility);
-        self.ion_mobility_type.append_option(
-            mobility
-                .and(item.ion_mobility_type())
-                .and_then(|v| v.curie())
-                .as_ref(),
-        );
+        self.ion_mobility_type.append_option(mobility.and(measurement).and_then(|p| p.curie()).as_ref());
         self.instrument_configuration_ref.append_option(
             (item.instrument_configuration_id != NO_INSTRUMENT_CONFIGURATION)
                 .then_some(item.instrument_configuration_id),
@@ -1331,6 +1331,9 @@ impl StructVisitor<(u64, u64, &mzdata::spectrum::ScanEvent)> for ScanBuilder {
         }
         self.parameters
             .append_iter(item.params().iter().filter(|p| {
+                if mobility.is_some() && measurement == Some(*p) {
+                    return false;
+                }
                 if let Some(c) = p.curie() {
                     !self.curies_to_mask.contains(&c)
                 } else {
@@ -2037,7 +2040,7 @@ impl StructVisitor<(u64, Option<u64>, Option<u32>, &mzdata::spectrum::SelectedIo
         self.intensity
             .append_option((item.intensity != 0.0).then_some(item.intensity));
 
-        if let Some(im_val) = item.ion_mobility_type() {
+        if let Some(im_val) = item.ion_mobility_type().or_else(|| faims_ramp(item.params())) {
             self.ion_mobility.append_value(im_val.to_f64().unwrap());
             let c = im_val.curie();
             self.ion_mobility_type.append_option(c.as_ref());
