@@ -164,3 +164,17 @@ python tests/public_rewrite_e2e.py --corpus "$PUBLIC_ARCHIVES" --output "$REWRIT
   --spec "$SPEC" --obo "$PSI_MS_OBO" --obo "$UO_OBO" --obo cv/mzpeak.obo \
   --obo "$IMS_OBO" --deep-signal --jobs 4
 ```
+
+When a spectrum contains several precursor selections and one has zero or multiple selected
+ions, the converter records each ion's zero-based precursor row ordinal within that spectrum
+in the mapped `opt_mzpeakconverter_precursor_ordinal` selected-ion column. This retains the
+source's grouping and order when selections have the same parent, have no parent, or lose their
+parents during filtering. The standard `selected_ion_index` separately identifies each selected
+ion within the table. The converter consumes the ordinal when reconstructing the precursor
+hierarchy and emits the ordinary mzML selected-ion lists. For archives without the ordinal,
+unique parent references determine ownership and repeated references use row order when group
+sizes agree. Unequal groups of selections sharing a parent may lack enough information to recover
+the original ownership.
+
+An explicit zero selected-ion intensity from mzML is stored as a numeric zero. An unstated
+intensity is stored as null and omitted on mzML export.

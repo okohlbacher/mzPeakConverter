@@ -77,20 +77,30 @@ fn two_precursors_on_one_spectrum_keep_one_selected_ion_each() {
 
 #[test]
 fn unequal_ion_counts_survive_repeated_absent_and_filtered_parents() {
-    use mzdata::prelude::*;
     use std::io::Read;
 
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = std::env::temp_dir().join(format!("mzpc-unequal-precursors-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
     let fixture = include_str!("fixtures/two_precursors.mzML");
     // Drop the outer indexed envelope because the injected spectrum changes offsets.
     let fixture = &fixture[fixture.find("<mzML ").unwrap()..fixture.find("</mzML>").unwrap() + 7];
+    let intensity = |mz: f64| match mz {
+        445.34 => Some(0.0),
+        645.34 => Some(5.0),
+        _ => None,
+    };
     let ion = |mz: &str| {
+        let intensity = intensity(mz.parse().unwrap()).map_or_else(String::new, |value| {
+            format!(r#"<cvParam cvRef="MS" accession="MS:1000042" name="peak intensity" value="{value}"/>"#)
+        });
         format!(r#"<selectedIon>
           <cvParam cvRef="MS" accession="MS:1000744" name="selected ion m/z" value="{mz}" unitCvRef="MS" unitAccession="MS:1000040" unitName="m/z"/>
+          {intensity}
           <userParam name="mzPeakConverter precursor selection ordinal" value="source metadata"/>
         </selectedIon>"#)
     };
     for (case, parents, expected) in [
+        ("single-lists", [None, None], [vec![445.34], vec![645.35]]),
         ("repeated", [Some("scan=19"), Some("scan=19")], [vec![445.34, 445.35], vec![]]),
         ("parentless", [None, None], [vec![445.34], vec![645.34, 645.35]]),
         ("distinct", [Some("scan=19"), Some("scan=18")], [vec![445.34], vec![645.34, 645.35]]),
@@ -128,32 +138,68 @@ fn unequal_ion_counts_survive_repeated_absent_and_filtered_parents() {
             xml.replace_range(start..end, &replacement);
             from = start + replacement.len();
         }
-        let src = tmp.path().join(format!("{case}.mzML"));
-        let archive = tmp.path().join(format!("{case}.mzpeak"));
-        let filtered = tmp.path().join(format!("{case}.filtered.mzpeak"));
+        let src = tmp.join(format!("{case}.mzML"));
+        let archive = tmp.join(format!("{case}.mzpeak"));
+        let filtered = tmp.join(format!("{case}.filtered.mzpeak"));
         std::fs::write(&src, xml).unwrap();
         run(&[src.to_str().unwrap(), "-o", archive.to_str().unwrap()]);
         let mut zip = zip::ZipArchive::new(std::fs::File::open(&archive).unwrap()).unwrap();
         let mut index_json = String::new();
-        zip.by_name("index.json").unwrap().read_to_string(&mut index_json).unwrap();
-        assert!(index_json.contains("\"path\":\"opt_mzpeakconverter_precursor_ordinal\"")
-            || index_json.contains("\"path\": \"opt_mzpeakconverter_precursor_ordinal\""));
+        zip.by_name("mzpeak_index.json").unwrap().read_to_string(&mut index_json).unwrap();
+        let index: serde_json::Value = serde_json::from_str(&index_json).unwrap();
+        let facet = "spectra_metadata_selected_ions.parquet";
+        let entry = index["files"].as_array().unwrap().iter().find(|f| f["name"] == facet).unwrap();
+        assert!(entry["column_mapping"].as_array().unwrap().iter().any(|m|
+            m["name"] == "mzPeakConverter precursor selection ordinal"
+            && m["path"] == "opt_mzpeakconverter_precursor_ordinal"));
+        let mut parquet = Vec::new();
+        zip.by_name(facet).unwrap().read_to_end(&mut parquet).unwrap();
+        let mut next_id = 0;
+        let expected_intensities = expected.iter().flatten().copied().map(intensity).collect::<Vec<_>>();
+        for batch in parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(parquet))
+            .unwrap().with_batch_size(1).build().unwrap()
+        {
+            let batch = batch.unwrap();
+            let ids = batch.column_by_name("selected_ion_index").unwrap()
+                .as_any().downcast_ref::<arrow::array::UInt64Array>().unwrap();
+            assert_eq!(ids.values().as_ref(), &[next_id]);
+            let values = batch.column_by_name("peak_intensity").unwrap()
+                .as_any().downcast_ref::<arrow::array::Float32Array>().unwrap();
+            assert_eq!(values.iter().next().unwrap().map(f64::from), expected_intensities[next_id as usize]);
+            next_id += 1;
+        }
+        assert_eq!(next_id, expected.iter().map(Vec::len).sum::<usize>() as u64);
         run(&[archive.to_str().unwrap(), "-o", filtered.to_str().unwrap(), "--ms-level", "2"]);
 
-        for (input, parent_removed) in [(&archive, false), (&filtered, true)] {
-            let back = input.with_extension("roundtrip.mzML");
+        for (input, parent_removed) in [(&src, false), (&archive, false), (&filtered, true)] {
+            let tag = input.extension().unwrap().to_string_lossy();
+            let back = input.with_extension(format!("{tag}.roundtrip.mzML"));
             run(&[input.to_str().unwrap(), "-o", back.to_str().unwrap()]);
-            let mut reader = mzdata::io::mzml::MzMLReader::open_path(&back).unwrap();
-            let spectrum = reader.get_spectrum_by_id("scan=20").unwrap();
-            assert_eq!(spectrum.description.precursor.len(), 2);
-            for (ordinal, precursor) in spectrum.description.precursor.iter().enumerate() {
-                assert_eq!(precursor.precursor_id.as_deref(), if parent_removed { None } else { parents[ordinal] }, "{case}");
-                let ions = precursor.ions.iter().map(|ion| ion.mz).collect::<Vec<_>>();
+            // The upstream mzML parser merges multiple selectedIon siblings, so
+            // inspect the actual XML emitted by the CLI.
+            let xml = std::fs::read_to_string(&back).unwrap();
+            let start = xml.find("id=\"scan=20\"").unwrap();
+            let daughter = xml[start..].split("</spectrum>").next().unwrap();
+            let precursors = daughter.split("<precursor").skip(2).collect::<Vec<_>>();
+            assert_eq!(precursors.len(), 2);
+            for (ordinal, precursor) in precursors.iter().enumerate() {
+                let attributes = precursor.split('>').next().unwrap();
+                let parent = attributes.split("spectrumRef=\"").nth(1).and_then(|s| s.split('"').next());
+                assert_eq!(parent, if parent_removed { None } else { parents[ordinal] }, "{case}");
+                let ions = precursor.split("<selectedIon>").skip(1)
+                    .map(|ion| {
+                        let ion = ion.split("</selectedIon>").next().unwrap();
+                        let mz = cv_value(ion, "MS:1000744");
+                        let measured = ion.contains("MS:1000042").then(|| cv_value(ion, "MS:1000042"));
+                        assert_eq!(measured, intensity(mz), "{case} {input:?} ion {mz}");
+                        mz
+                    }).collect::<Vec<_>>();
                 assert_eq!(ions, expected[ordinal], "{case} precursor {ordinal}");
             }
-            let xml = std::fs::read_to_string(&back).unwrap();
             assert_eq!(xml.matches("mzPeakConverter precursor selection ordinal").count(), expected.iter().map(Vec::len).sum::<usize>());
             assert!(!xml.contains("opt_mzpeakconverter_precursor_ordinal"));
+            assert!(!xml.contains("selected_ion_index"));
         }
     }
+    std::fs::remove_dir_all(tmp).unwrap();
 }

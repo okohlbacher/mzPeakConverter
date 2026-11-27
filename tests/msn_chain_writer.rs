@@ -143,3 +143,16 @@ fn restated_chain_is_not_replicated_again() {
     assert_eq!(r4.0, vec![(4, Some(2)), (4, Some(1)), (4, Some(0)), (4, Some(0))]);
     assert_eq!(mzs(&r4), vec![100.0, 200.0, 500.0, 500.0]);
 }
+
+#[test]
+fn selected_ion_indices_continue_across_writer_buffers() {
+    let mut builder = SpectrumBuilder::default();
+    push(&mut builder, "parent", 1, vec![]);
+    for (spectrum, expected) in [("first", [0, 1]), ("second", [2, 3])] {
+        push(&mut builder, spectrum, 2, vec![prec("parent", 412.0), prec("parent", 612.0)]);
+        let rows = builder.finish_selected_ion();
+        let indices = rows.as_struct().column_by_name("selected_ion_index").unwrap()
+            .as_primitive::<UInt64Type>();
+        assert_eq!(indices.values().as_ref(), &expected);
+    }
+}

@@ -97,6 +97,11 @@ impl Zeros {
     /// Every 0 counts as stated: nothing is blanked.
     pub const ALL: Self = Self(15);
 
+    /// Spectrum selected-ion intensity presence is tracked per ion by the XML capture.
+    pub fn without_peak_intensity(self) -> Self {
+        Self(self.0 & !Self::PEAK_INTENSITY)
+    }
+
     fn states(self, bit: u8) -> bool {
         self.0 & bit != 0
     }
@@ -162,7 +167,8 @@ pub fn mark_precursors<'a>(precursors: impl Iterator<Item = &'a mut Precursor>, 
             precursor.activation.energy = f32::NAN;
         }
         for ion in precursor.ions.iter_mut() {
-            if ion.intensity == 0.0 && !stated.states(Zeros::PEAK_INTENSITY) {
+            // Archive decoding uses negative zero for a present numeric zero.
+            if ion.intensity.to_bits() == 0.0_f32.to_bits() && !stated.states(Zeros::PEAK_INTENSITY) {
                 ion.intensity = f32::NAN;
             }
         }

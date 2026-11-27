@@ -3016,11 +3016,11 @@ fn convert_to_mzml(
         }
         // By the type's axis, not `!is_mass_spectrum()`: mzdata tests a type's direct parents only,
         // so MS:1000789 and MS:1000790, which ARE mass spectra, would count as something else.
-        products.attach_precursor_mobility(i, spec.description_mut())?;
+        products.attach_precursor_metadata(i, spec.description_mut())?;
         if let Some(p) = products.take(i, spec.id())? {
             queue.borrow_mut().push_back((written, mzml_products::xml(&p)));
         }
-        let zeros = stated_by(spec.id());
+        let zeros = stated_by(spec.id()).without_peak_intensity();
         if spec.spectrum_type().is_some_and(|t| t.default_main_axis() == ArrayType::WavelengthArray) {
             mzml_unstated::mark_start_times(spec.description_mut(), zeros);
             write_wavelength_spectrum(&mut w, &mut spec)?;
@@ -6240,7 +6240,7 @@ fn convert_file(
         if let Some(a) = tdf_points.as_mut() {
             source_tally.add_not_handed_over(a.observe(entry.id(), counted));
         }
-        products.attach_precursor_mobility(n, entry.description_mut())?;
+        products.attach_precursor_metadata(n, entry.description_mut())?;
         let own_products = products.take(n, entry.id())?;
         writer.write_spectrum(&entry)?;
         if let Some(p) = own_products {

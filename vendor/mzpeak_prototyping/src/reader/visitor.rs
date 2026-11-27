@@ -2340,7 +2340,9 @@ impl<'a> MzSelectedIonVisitor<'a> {
                         continue;
                     };
                     let descr = descr.description_mut();
-                    descr.intensity = $arr.value(i) as f32;
+                    let intensity = $arr.value(i) as f32;
+                    // Preserve explicit zero through mzdata's scalar projection.
+                    descr.intensity = if intensity == 0.0 { -0.0 } else { intensity };
                 }
             };
         }

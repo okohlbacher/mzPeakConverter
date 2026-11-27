@@ -2,8 +2,9 @@
 //!
 //! mzdata's mzML reader parses a spectrum's `<productList>` and then drops it: its
 //! `SpectrumDescription` has no products (a chromatogram's it keeps). [`read`] takes them from the
-//! source's own text, one streamed pass that runs only when the file mentions `<productList` at
-//! all, keyed by the spectrum's position in the spectrum list and checked against its id. The
+//! source's own text, keyed by the spectrum's position in the spectrum list and checked against
+//! its id. The same streamed pass captures precursor mobility terms and selected-ion lists that
+//! need to distinguish multiple ions or a stated zero intensity. The
 //! archive lane hands each spectrum's to the writer's `spectra_metadata_products` facet
 //! (`SpectrumBuilder::append_products`); the mzML exports put them back with [`Splice`], a byte
 //! sink under mzdata's writer, which also has no field to write them from.
@@ -23,6 +24,7 @@ use mzpeak_prototyping::{
     param::{LiteralCvParam, MOBILITY_WINDOW_DERIVATION, carry_precursor_window_param, precursor_mobility_accession},
     reader::{ProductParameter, SpectrumProduct},
 };
+use mzdata::{prelude::*, spectrum::SelectedIon};
 use quick_xml::events::{BytesStart, Event};
 
 use crate::mzml_isolation::find;
@@ -104,6 +106,7 @@ impl Window {
 #[derive(Debug, Default)]
 pub struct Captured {
     by_position: BTreeMap<usize, (String, Vec<Window>)>,
+    selected_ions: BTreeMap<usize, (String, Vec<(usize, Vec<SelectedIon>)>)>,
     precursor_windows: BTreeMap<usize, (String, Vec<(usize, mzdata::Param)>)>,
     chromatogram_windows: BTreeMap<String, Vec<mzdata::Param>>,
 }
@@ -142,11 +145,22 @@ impl Captured {
         }
     }
 
-    pub fn attach_precursor_mobility(
+    pub fn attach_precursor_metadata(
         &mut self,
         position: usize,
         spectrum: &mut mzdata::spectrum::SpectrumDescription,
     ) -> Result<()> {
+        if let Some((id, selections)) = self.selected_ions.remove(&position) {
+            if id != spectrum.id {
+                bail!("spectrum {position} from the selected-ion metadata has id {id:?}, got {:?}", spectrum.id);
+            }
+            for (index, ions) in selections {
+                let Some(precursor) = spectrum.precursor.get_mut(index) else {
+                    bail!("spectrum {id:?} has no precursor {index} for its selected ions");
+                };
+                precursor.ions = ions;
+            }
+        }
         let Some((id, terms)) = self.precursor_windows.remove(&position) else {
             return Ok(());
         };
@@ -197,10 +211,10 @@ impl Captured {
     }
 }
 
-/// Capture product windows and precursor mobility terms with the same streamed XML pass.
+/// Capture product windows, precursor mobility terms and selected ions in one streamed XML pass.
 pub fn read(path: &Path) -> Result<Captured> {
     let mentioned = crate::imaging::file_mentions(path, [
-        "productList", "MS:1004014", "MS:1004015", "MS:1004016",
+        "productList", "selectedIonList", "MS:1004014", "MS:1004015", "MS:1004016",
     ]).with_context(|| format!("reading {}", path.display()))?;
     if !mentioned.into_iter().any(|present| present) {
         return Ok(Captured::default());
@@ -230,6 +244,8 @@ fn parse(input: impl io::BufRead) -> Result<Captured> {
     let mut precursor = None;
     let mut chromatogram = None;
     let mut precursor_window = false;
+    let mut ions = Vec::new();
+    let mut ion = None;
     loop {
         let event = reader.read_event_into(&mut buf).context("parsing the source's spectrum product lists")?;
         let (e, empty) = match &event {
@@ -243,6 +259,18 @@ fn parse(input: impl io::BufRead) -> Result<Captured> {
                         next_precursor = 0;
                     }
                     b"precursor" => precursor = None,
+                    b"selectedIon" => ions.extend(ion.take()),
+                    b"selectedIonList" => {
+                        if (ions.len() > 1 || ions.first().is_some_and(|ion: &SelectedIon| {
+                            ion.intensity.to_bits() == (-0.0_f32).to_bits()
+                        }))
+                            && let (Some((position, id)), Some(precursor)) = (&spectrum, precursor)
+                        {
+                            out.selected_ions.entry(*position).or_insert_with(|| (id.clone(), Vec::new()))
+                                .1.push((precursor, std::mem::take(&mut ions)));
+                        }
+                        ions.clear();
+                    }
                     b"chromatogram" => {
                         chromatogram = None;
                         next_precursor = 0;
@@ -300,6 +328,23 @@ fn parse(input: impl io::BufRead) -> Result<Captured> {
                 precursor = (!empty).then_some(next_precursor);
                 next_precursor += 1;
             }
+            b"selectedIon" if spectrum.is_some() && precursor.is_some() => {
+                if empty {
+                    ions.push(SelectedIon::default());
+                } else {
+                    ion = Some(SelectedIon::default());
+                }
+            }
+            b"cvParam" | b"userParam" | b"referenceableParamGroupRef" if ion.is_some() => {
+                let params = if name == b"referenceableParamGroupRef" {
+                    value(&e, b"ref").and_then(|id| groups.get(&id).cloned()).unwrap_or_default()
+                } else {
+                    vec![read_parameter(&e, name == b"cvParam")]
+                };
+                for p in params {
+                    fill_selected_ion(ion.as_mut().unwrap(), p)?;
+                }
+            }
             b"isolationWindow" if precursor.is_some() => precursor_window = !empty,
             b"cvParam" | b"userParam" | b"referenceableParamGroupRef" if precursor_window => {
                 let id = spectrum.as_ref().map(|(_, id)| id)
@@ -341,6 +386,33 @@ fn parse(input: impl io::BufRead) -> Result<Captured> {
         }
         buf.clear();
     }
+}
+
+// mzdata projects several selectedIon children onto a single ion. Preserve the original
+// per-ion m/z, intensity, charge and parameters for such lists and explicitly stated zeroes.
+fn fill_selected_ion(ion: &mut SelectedIon, p: ProductParameter) -> Result<()> {
+    let number = || p.value.as_f64()
+        .or_else(|| p.value.as_str().and_then(|s| s.trim().parse::<f64>().ok()));
+    match p.accession.as_deref() {
+        Some("MS:1000744") if number().is_some() => ion.mz = number().unwrap(),
+        Some("MS:1000042") if number().is_some() => {
+            let intensity = number().unwrap() as f32;
+            // SelectedIon carries a bare f32. Preserve stated zero separately
+            // from the default positive zero used for an unstated intensity.
+            ion.intensity = if intensity == 0.0 { -0.0 } else { intensity };
+        }
+        Some("MS:1000041") => {
+            let charge = p.value.as_i64().or_else(|| p.value.as_str().and_then(|s| s.trim().parse().ok()));
+            ion.charge = charge.and_then(|z| i32::try_from(z).ok());
+        }
+        _ => {
+            let metadata: mzpeak_prototyping::param::MetaParam = serde_json::from_value(
+                serde_json::json!({ "name": p.name, "accession": p.accession, "value": p.value, "unit": p.unit }),
+            )?;
+            ion.add_param(metadata.into());
+        }
+    }
+    Ok(())
 }
 
 fn precursor_window_param(p: ProductParameter, id: &str) -> Result<Option<mzdata::Param>> {

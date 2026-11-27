@@ -1947,6 +1947,9 @@ impl VisitorBase for PrecursorBuilder {
 #[derive(Default, Debug)]
 pub struct SelectedIonBuilder {
     source_index: UInt64Builder,
+    spectrum_identifiers: bool,
+    next_ion_index: u64,
+    ion_index: UInt64Builder,
     precursor_ordinal: UInt32Builder,
     precursor_index: UInt64Builder,
     selected_ion_mz: Float64Builder,
@@ -1960,6 +1963,10 @@ pub struct SelectedIonBuilder {
 }
 
 impl SelectedIonBuilder {
+    fn for_spectra() -> Self {
+        Self { spectrum_identifiers: true, ..Self::default() }
+    }
+
     pub fn extend_extra_fields(
         &mut self,
         iter: impl IntoIterator<Item = Box<dyn StructVisitorBuilder<mzdata::spectrum::SelectedIon>>>,
@@ -1985,9 +1992,12 @@ impl ArrayBuilder for SelectedIonBuilder {
             finish_it!(self.ion_mobility),
             self.ion_mobility_type.finish(),
             self.parameters.finish(),
-            finish_it!(self.precursor_ordinal),
         ];
 
+        if self.spectrum_identifiers {
+            arrays.push(Arc::new(self.ion_index.finish()));
+            arrays.push(Arc::new(self.precursor_ordinal.finish()));
+        }
         finish_extra!(self, arrays);
 
         Arc::new(StructArray::new(fields.into(), arrays, None))
@@ -2005,9 +2015,12 @@ impl ArrayBuilder for SelectedIonBuilder {
             finish_cloned!(self.ion_mobility),
             self.ion_mobility_type.finish_cloned(),
             self.parameters.finish_cloned(),
-            finish_cloned!(self.precursor_ordinal),
         ];
 
+        if self.spectrum_identifiers {
+            arrays.push(Arc::new(self.ion_index.finish_cloned()));
+            arrays.push(Arc::new(self.precursor_ordinal.finish_cloned()));
+        }
         finish_cloned_extra!(self, arrays);
 
         Arc::new(StructArray::new(fields.into(), arrays, None))
@@ -2019,7 +2032,11 @@ impl ArrayBuilder for SelectedIonBuilder {
 impl StructVisitor<(u64, Option<u64>, Option<u32>, &mzdata::spectrum::SelectedIon)> for SelectedIonBuilder {
     fn append_value(&mut self, item: &(u64, Option<u64>, Option<u32>, &mzdata::spectrum::SelectedIon)) -> bool {
         let (i, j, ordinal, item) = item;
-        self.precursor_ordinal.append_option(*ordinal);
+        if self.spectrum_identifiers {
+            self.ion_index.append_value(self.next_ion_index);
+            self.next_ion_index += 1;
+            self.precursor_ordinal.append_option(*ordinal);
+        }
         self.source_index.append_value(*i);
         self.precursor_index.append_option(*j);
         // `null` means "absent"; 0.0 would assert an ion measured at m/z 0, which is not a
@@ -2033,12 +2050,14 @@ impl StructVisitor<(u64, Option<u64>, Option<u32>, &mzdata::spectrum::SelectedIo
         self.selected_ion_mz
             .append_option((item.mz.is_finite() && item.mz > 0.0).then_some(item.mz));
         self.charge_state.append_option(item.charge());
-        // `null` means "absent" (metadata-tables.md); 0.0 would assert a measured zero. mzdata's
-        // SelectedIon.intensity is a plain f32, so a backend that does not report it (dia-PASEF has
-        // no Precursors table; Thermo does not surface it) is indistinguishable from a real zero —
-        // and a selected ion of zero intensity is not a meaningful measurement, so treat it as absent.
-        self.intensity
-            .append_option((item.intensity != 0.0).then_some(item.intensity));
+        // mzdata uses +0.0 for vendor lanes that have no measured intensity.
+        // mzML import and archive decoding use -0.0 to distinguish an explicit
+        // numeric zero from that default; write a regular numeric zero on disk.
+        let intensity = item.intensity;
+        self.intensity.append_option(
+            (intensity.is_finite() && intensity.to_bits() != 0.0_f32.to_bits())
+                .then_some(if intensity == 0.0 { 0.0 } else { intensity }),
+        );
 
         if let Some(im_val) = item.ion_mobility_type().or_else(|| faims_ramp(item.params())) {
             self.ion_mobility.append_value(im_val.to_f64().unwrap());
@@ -2080,7 +2099,10 @@ impl VisitorBase for SelectedIonBuilder {
             field!("ion_mobility_type", self.ion_mobility_type.as_struct_type()),
         ];
         fields.extend(self.parameters.fields());
-        fields.push(field!(crate::param::PRECURSOR_ORDINAL_COLUMN, DataType::UInt32));
+        if self.spectrum_identifiers {
+            fields.push(field!("selected_ion_index", DataType::UInt64));
+            fields.push(field!(crate::param::PRECURSOR_ORDINAL_COLUMN, DataType::UInt32));
+        }
         for e in self.extra.iter() {
             fields.extend(e.fields());
         }
@@ -2089,7 +2111,10 @@ impl VisitorBase for SelectedIonBuilder {
 
     fn append_null(&mut self) {
         self.source_index.append_null();
-        self.precursor_ordinal.append_null();
+        if self.spectrum_identifiers {
+            self.ion_index.append_null();
+            self.precursor_ordinal.append_null();
+        }
         self.precursor_index.append_null();
         self.selected_ion_mz.append_null();
         self.charge_state.append_null();
@@ -2120,11 +2145,13 @@ impl VisitorBase for SelectedIonBuilder {
                 Unit::DetectorCounts
             ),
         ]);
-        cols.push(MetadataColumn::new(
-            crate::param::PRECURSOR_ORDINAL_NAME.to_owned(),
-            vec![crate::param::PRECURSOR_ORDINAL_COLUMN.to_owned()],
-            None,
-        ));
+        if self.spectrum_identifiers {
+            cols.push(MetadataColumn::new(
+                crate::param::PRECURSOR_ORDINAL_NAME.to_owned(),
+                vec![crate::param::PRECURSOR_ORDINAL_COLUMN.to_owned()],
+                None,
+            ));
+        }
         for e in self.extra.iter() {
             cols.extend(e.map_metadata_columns());
         }
@@ -2844,7 +2871,7 @@ impl ArrayBuilder for SpectrumDetailsBuilder {
     }
 }
 
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub struct SpectrumBuilder {
     spectrum_index_counter: u64,
     precursor_index_counter: u64,
@@ -2866,6 +2893,24 @@ pub struct SpectrumBuilder {
     /// walked parent by parent, so every selection is held once. Cost: one `Precursor` per stated
     /// precursor of the run, kept to the end (like `id_to_index`).
     own_precursors: HashMap<u64, Vec<mzdata::spectrum::Precursor>>,
+}
+
+impl Default for SpectrumBuilder {
+    fn default() -> Self {
+        Self {
+            spectrum_index_counter: 0,
+            precursor_index_counter: 0,
+            scan_index_counter: 0,
+            spectrum: SpectrumDetailsBuilder::default(),
+            scan: ScanBuilder::default(),
+            precursor: PrecursorBuilder::default(),
+            selected_ion: SelectedIonBuilder::for_spectra(),
+            product: ProductBuilder::default(),
+            product_index_counter: 0,
+            id_to_index: HashMap::new(),
+            own_precursors: HashMap::new(),
+        }
+    }
 }
 
 /// The same selection: same parent reference, isolation window and selected ions. What a read-back
@@ -3060,6 +3105,7 @@ impl SpectrumBuilder {
                 .insert(me, given[..own_len].iter().map(|p| (*p).clone()).collect());
         }
         let selections = given.iter().copied().chain(replicated.iter());
+        // Preserve grouping even if a later filter removes every parent FK.
         let needs_ordinals = given.len() + replicated.len() > 1
             && selections.clone().any(|p| p.ions.len() != 1);
         for (ordinal, precursor) in selections.enumerate() {

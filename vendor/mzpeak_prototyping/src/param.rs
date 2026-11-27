@@ -2287,5 +2287,7 @@ pub const ENTITY_PROCESSING_PARAM: &str = "mzPeak entity processing id";
 /// Preserves per-entity, per-array processing overrides that cannot be expressed by a static array index.
 pub const ARRAY_PROCESSING_PARAM: &str = "mzML array processing overrides";
 
-pub(crate) const PRECURSOR_ORDINAL_COLUMN: &str = "opt_mzpeakconverter_precursor_ordinal";
-pub(crate) const PRECURSOR_ORDINAL_NAME: &str = "mzPeakConverter precursor selection ordinal";
+/// Private selected-ion extension for the zero-based precursor row within one spectrum.
+pub const PRECURSOR_ORDINAL_COLUMN: &str = "opt_mzpeakconverter_precursor_ordinal";
+/// Human-readable column mapping for the precursor ownership extension.
+pub const PRECURSOR_ORDINAL_NAME: &str = "mzPeakConverter precursor selection ordinal";
