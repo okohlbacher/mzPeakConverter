@@ -1,32 +1,32 @@
 id	format	path	bytes	mode	roundtrip	source_error
-PXD035126-mzml	mzml	/ceph/ibmi/abi/data/PXD/PXD035126/mzML/openms-fileconverter-3.7.0-pre-HEAD-2026-11-02-70cebcd-352217e7/C3_pool_MSMS_fragmentation_2.mzML	37228337	lossless	1	
-PXD000316-mzml	mzml	/ceph/ibmi/abi/data/PXD/PXD000316/mzML/openms-fileconverter-3.7.0-pre-HEAD-2026-11-02-70cebcd-352217e7/L14195_1027_yNATA_del_20-24-2.mzML	77017956	point	1	
-PXD001286-mzml	mzml	/ceph/ibmi/abi/data/PXD/PXD001286/mzML/openms-fileconverter-3.7.0-pre-HEAD-2026-11-02-70cebcd-352217e7/L16538_Silke_110713_MetoxCof_TP1_18.mzML	83449609	default	1	
-PXD000561-mzml	mzml	/ceph/ibmi/abi/data/PXD/PXD000561/mzML/openms-fileconverter-3.7.0-pre-HEAD-2026-11-02-70cebcd-352217e7/Adult_Lung_Gel_Velos_13_f18.mzML	86165633	lossless	1	
-PXD000001-mzml	mzml	/ceph/ibmi/abi/data/PXD/PXD000001/mzML/openms-fileconverter-3.7.0-pre-HEAD-2026-11-02-70cebcd-352217e7/TMT_Erwinia_1uLSike_Top10HCD_isol2_45stepped_60min_01.mzML	117841403	point	1	
-PXD059650-mzml	mzml	/ceph/ibmi/abi/data/PXD/PXD059650/mzML/openms-fileconverter-3.7.0-pre-HEAD-2026-11-02-70cebcd-352217e7/SO_260924_Calumenin_NO_TPST.mzML	125387113	default	1	
-PXD070124-mzml	mzml	/ceph/ibmi/abi/data/PXD/PXD070124/mzML/openms-fileconverter-3.7.0-pre-HEAD-2026-11-02-70cebcd-352217e7/h020598_DLB_BSA5_2p0_794_version_inactive_r2_E03_inj01.mzML	126042798	lossless	1	
-PXD047019-mzml	mzml	/ceph/ibmi/abi/data/PXD/PXD047019/mzML/openms-fileconverter-3.7.0-pre-HEAD-2026-11-02-70cebcd-352217e7/20220521_EXPL7_LC6_IAH_collab_AP_SUMO_RKO_01_F2.mzML	146530562	point	1	
-PXD036512-mzml	mzml	/ceph/ibmi/abi/data/PXD/PXD036512/mzML/openms-fileconverter-3.7.0-pre-HEAD-2026-11-02-70cebcd-352217e7/20201110_LUMOS1_LC4_SCL_SA_collab_S2R_DMSO_R1_F3.mzML	156710582	default	1	
-PXD019016-mzml	mzml	/ceph/ibmi/abi/data/PXD/PXD019016/mzML/openms-fileconverter-3.7.0-pre-HEAD-2026-11-02-70cebcd-352217e7/Upperband_API.mzML	159634162	lossless	1	
-PXD014390-mzml	mzml	/ceph/ibmi/abi/data/PXD/PXD014390/mzML/openms-fileconverter-3.7.0-pre-HEAD-2026-11-02-70cebcd-352217e7/3_Tnglycopep_C1GalT1_UDPGal_OpeRATOR.mzML	161658359	point	1	
-PXD031548-mzml	mzml	/ceph/ibmi/abi/data/PXD/PXD031548/mzML/openms-fileconverter-3.7.0-pre-HEAD-2026-11-02-70cebcd-352217e7/20211214_EXPL7_LC6_IAH_collab_JC_SUMO_8D_03_F5x.mzML	163261849	default	1	
-PXD069750-mzml	mzml	/ceph/ibmi/abi/data/PXD/PXD069750/mzML/openms-fileconverter-3.7.0-pre-HEAD-2026-11-02-70cebcd-352217e7/03_KN_PBMC-M_IFNg_N119_N122_x5_30min_Fr13.mzML	163434050	lossless	1	
-PXD079838-mzml	mzml	/ceph/ibmi/abi/data/PXD/PXD079838/mzML/openms-fileconverter-3.7.0-pre-HEAD-2026-11-02-70cebcd-352217e7/tTau_27_UL-17607-10_MC.mzML	172784454	point	1	
-PXD071075-thermo	thermo	/ceph/ibmi/abi/data/PXD/PXD071075/raw/Evosep_WLBSC3_203_062224.raw	37626108	default	1	
-PXD033100-thermo	thermo	/ceph/ibmi/abi/data/PXD/PXD033100/raw/E_20220110_MR_EFTu-ADr-15.raw	38039224	default	1	
-PXD011080-thermo	thermo	/ceph/ibmi/abi/data/PXD/PXD011080/raw/101105_Gustavo_TB2666_2_6.RAW	46065918	default	1	
-PXD042904-thermo	thermo	/ceph/ibmi/abi/data/PXD/PXD042904/raw/Ctrl-19-01.raw	49614902	default	1	
-PXD031575-thermo	thermo	/ceph/ibmi/abi/data/PXD/PXD031575/raw/L2016032512.raw	63936802	default	1	
-PXD070049-thermo	thermo	/ceph/ibmi/abi/data/PXD/PXD070049/raw/LFQ_Astral_DDA_5min_250pg_Ecoli_01.raw	66497324	default	1	
+PXD035126-mzml	mzml	/ceph/ibmi/abi/data/PXD/PXD035126/mzML/openms-fileconverter-3.7.0-pre-HEAD-2026-11-02-70cebcd-352217e7/C3_pool_MSMS_fragmentation_2.mzML	37228337	lossless	1	""
+PXD000316-mzml	mzml	/ceph/ibmi/abi/data/PXD/PXD000316/mzML/openms-fileconverter-3.7.0-pre-HEAD-2026-11-02-70cebcd-352217e7/L14195_1027_yNATA_del_20-24-2.mzML	77017956	point	1	""
+PXD001286-mzml	mzml	/ceph/ibmi/abi/data/PXD/PXD001286/mzML/openms-fileconverter-3.7.0-pre-HEAD-2026-11-02-70cebcd-352217e7/L16538_Silke_110713_MetoxCof_TP1_18.mzML	83449609	default	1	""
+PXD000561-mzml	mzml	/ceph/ibmi/abi/data/PXD/PXD000561/mzML/openms-fileconverter-3.7.0-pre-HEAD-2026-11-02-70cebcd-352217e7/Adult_Lung_Gel_Velos_13_f18.mzML	86165633	lossless	1	""
+PXD000001-mzml	mzml	/ceph/ibmi/abi/data/PXD/PXD000001/mzML/openms-fileconverter-3.7.0-pre-HEAD-2026-11-02-70cebcd-352217e7/TMT_Erwinia_1uLSike_Top10HCD_isol2_45stepped_60min_01.mzML	117841403	point	1	""
+PXD059650-mzml	mzml	/ceph/ibmi/abi/data/PXD/PXD059650/mzML/openms-fileconverter-3.7.0-pre-HEAD-2026-11-02-70cebcd-352217e7/SO_260924_Calumenin_NO_TPST.mzML	125387113	default	1	""
+PXD070124-mzml	mzml	/ceph/ibmi/abi/data/PXD/PXD070124/mzML/openms-fileconverter-3.7.0-pre-HEAD-2026-11-02-70cebcd-352217e7/h020598_DLB_BSA5_2p0_794_version_inactive_r2_E03_inj01.mzML	126042798	lossless	1	""
+PXD047019-mzml	mzml	/ceph/ibmi/abi/data/PXD/PXD047019/mzML/openms-fileconverter-3.7.0-pre-HEAD-2026-11-02-70cebcd-352217e7/20220521_EXPL7_LC6_IAH_collab_AP_SUMO_RKO_01_F2.mzML	146530562	point	1	""
+PXD036512-mzml	mzml	/ceph/ibmi/abi/data/PXD/PXD036512/mzML/openms-fileconverter-3.7.0-pre-HEAD-2026-11-02-70cebcd-352217e7/20201110_LUMOS1_LC4_SCL_SA_collab_S2R_DMSO_R1_F3.mzML	156710582	default	1	""
+PXD019016-mzml	mzml	/ceph/ibmi/abi/data/PXD/PXD019016/mzML/openms-fileconverter-3.7.0-pre-HEAD-2026-11-02-70cebcd-352217e7/Upperband_API.mzML	159634162	lossless	1	""
+PXD014390-mzml	mzml	/ceph/ibmi/abi/data/PXD/PXD014390/mzML/openms-fileconverter-3.7.0-pre-HEAD-2026-11-02-70cebcd-352217e7/3_Tnglycopep_C1GalT1_UDPGal_OpeRATOR.mzML	161658359	point	1	""
+PXD031548-mzml	mzml	/ceph/ibmi/abi/data/PXD/PXD031548/mzML/openms-fileconverter-3.7.0-pre-HEAD-2026-11-02-70cebcd-352217e7/20211214_EXPL7_LC6_IAH_collab_JC_SUMO_8D_03_F5x.mzML	163261849	default	1	""
+PXD069750-mzml	mzml	/ceph/ibmi/abi/data/PXD/PXD069750/mzML/openms-fileconverter-3.7.0-pre-HEAD-2026-11-02-70cebcd-352217e7/03_KN_PBMC-M_IFNg_N119_N122_x5_30min_Fr13.mzML	163434050	lossless	1	""
+PXD079838-mzml	mzml	/ceph/ibmi/abi/data/PXD/PXD079838/mzML/openms-fileconverter-3.7.0-pre-HEAD-2026-11-02-70cebcd-352217e7/tTau_27_UL-17607-10_MC.mzML	172784454	point	1	""
+PXD071075-thermo	thermo	/ceph/ibmi/abi/data/PXD/PXD071075/raw/Evosep_WLBSC3_203_062224.raw	37626108	default	1	""
+PXD033100-thermo	thermo	/ceph/ibmi/abi/data/PXD/PXD033100/raw/E_20220110_MR_EFTu-ADr-15.raw	38039224	default	1	""
+PXD011080-thermo	thermo	/ceph/ibmi/abi/data/PXD/PXD011080/raw/101105_Gustavo_TB2666_2_6.RAW	46065918	default	1	""
+PXD042904-thermo	thermo	/ceph/ibmi/abi/data/PXD/PXD042904/raw/Ctrl-19-01.raw	49614902	default	1	""
+PXD031575-thermo	thermo	/ceph/ibmi/abi/data/PXD/PXD031575/raw/L2016032512.raw	63936802	default	1	""
+PXD070049-thermo	thermo	/ceph/ibmi/abi/data/PXD/PXD070049/raw/LFQ_Astral_DDA_5min_250pg_Ecoli_01.raw	66497324	default	1	""
 PXD067072-thermo	thermo	/ceph/ibmi/abi/data/PXD/PXD067072/raw/SG36.raw	68157440	default	0	offset beyond length of file
-PXD067654-thermo	thermo	/ceph/ibmi/abi/data/PXD/PXD067654/raw/20090912_FT_TC_115_SA_009_S05.RAW	75672970	default	1	
-PXD049412-thermo	thermo	/ceph/ibmi/abi/data/PXD/PXD049412/raw/20231211_E0_NEO6_15cmAUR3_trap_LFSCP_run58_Armadillo_blank_H23.raw	78834778	default	1	
-PXD000865-thermo	thermo	/ceph/ibmi/abi/data/PXD/PXD000865/raw/00656_H06_P004938_B0X_A00_R1.raw	79128786	default	1	
-PXD003706-thermo	thermo	/ceph/ibmi/abi/data/PXD/PXD003706/raw/Rui_JPDM13-18_Marine-bact_TMT_200ug_IPG3-10_fr24.raw	82314125	default	1	
-PXD063740-thermo	thermo	/ceph/ibmi/abi/data/PXD/PXD063740/raw/PP_1769_PP_4189-R2.raw	85379427	default	1	
-PXD055395-tdf	tdf	/ceph/ibmi/abi/data/PXD/PXD055395/raw/20230929_PRO1_AN_240_30-0099_StephanKamrad-GutMicrobe-AA2toBB2_P04_BB2-A4.d.Zip	198890991	default	1	
-PXD027359-tdf	tdf	/ceph/ibmi/abi/data/PXD/PXD027359/raw/20210510_TIMS03_EVO03_PaSk_SA_HeLa_50ng_5_6min_DIA_high_speed_S1-B2_1_25186.d.zip	344806819	default	1	
-PXD067551-tdf	tdf	/ceph/ibmi/abi/data/PXD/PXD067551/raw/DDA_EVOSEP_30SPD_FC_48H_PGE2_2_S2-A8_1_20213.d.zip	383937214	default	1	
-PXD074155-tdf	tdf	/ceph/ibmi/abi/data/PXD/PXD074155/raw/IMXP71_S4_IMXP01279_Infliximab_1M_HLA2_ElA_S4-A4_1_7574.d.zip	590294356	default	1	
-PXD056930-thermo	thermo	/ceph/ibmi/abi/data/PXD/PXD056930/raw/Leyuan_20220524_300drugs_V52_P1E3.raw	91003300	default	1	
+PXD067654-thermo	thermo	/ceph/ibmi/abi/data/PXD/PXD067654/raw/20090912_FT_TC_115_SA_009_S05.RAW	75672970	default	1	""
+PXD049412-thermo	thermo	/ceph/ibmi/abi/data/PXD/PXD049412/raw/20231211_E0_NEO6_15cmAUR3_trap_LFSCP_run58_Armadillo_blank_H23.raw	78834778	default	1	""
+PXD000865-thermo	thermo	/ceph/ibmi/abi/data/PXD/PXD000865/raw/00656_H06_P004938_B0X_A00_R1.raw	79128786	default	1	""
+PXD003706-thermo	thermo	/ceph/ibmi/abi/data/PXD/PXD003706/raw/Rui_JPDM13-18_Marine-bact_TMT_200ug_IPG3-10_fr24.raw	82314125	default	1	""
+PXD063740-thermo	thermo	/ceph/ibmi/abi/data/PXD/PXD063740/raw/PP_1769_PP_4189-R2.raw	85379427	default	1	""
+PXD055395-tdf	tdf	/ceph/ibmi/abi/data/PXD/PXD055395/raw/20230929_PRO1_AN_240_30-0099_StephanKamrad-GutMicrobe-AA2toBB2_P04_BB2-A4.d.Zip	198890991	default	1	""
+PXD027359-tdf	tdf	/ceph/ibmi/abi/data/PXD/PXD027359/raw/20210510_TIMS03_EVO03_PaSk_SA_HeLa_50ng_5_6min_DIA_high_speed_S1-B2_1_25186.d.zip	344806819	default	1	""
+PXD067551-tdf	tdf	/ceph/ibmi/abi/data/PXD/PXD067551/raw/DDA_EVOSEP_30SPD_FC_48H_PGE2_2_S2-A8_1_20213.d.zip	383937214	default	1	""
+PXD074155-tdf	tdf	/ceph/ibmi/abi/data/PXD/PXD074155/raw/IMXP71_S4_IMXP01279_Infliximab_1M_HLA2_ElA_S4-A4_1_7574.d.zip	590294356	default	1	""
+PXD056930-thermo	thermo	/ceph/ibmi/abi/data/PXD/PXD056930/raw/Leyuan_20220524_300drugs_V52_P1E3.raw	91003300	default	1	""
