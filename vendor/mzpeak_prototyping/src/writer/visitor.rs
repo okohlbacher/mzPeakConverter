@@ -1628,6 +1628,36 @@ impl ActivationBuilder {
     }
 }
 
+impl ActivationBuilder {
+    /// VENDORED PATCH (mzPeakConverter, Draft 6 `precursor_activation_must`): a spectrum precursor's
+    /// activation group MUST hold MS:1000044 `dissociation method` or a child. A group that is there
+    /// (a parameter other than the smuggled isolation-window ones, or an energy) but states no method
+    /// gets the root term, the broad and honest "some dissociation method", never a specific one or
+    /// an energy. A method counts as stated by mzdata's enum, or by a parameter whose accession is the
+    /// root or any PSI-MS child of it (so a term newer than the enum is not overruled). An empty group
+    /// (an archive's null activation, a source that states none) stays empty. Spectra only: the rule
+    /// does not cover chromatogram precursors.
+    pub fn classify_unstated_method(
+        activation: &mzdata::spectrum::Activation,
+    ) -> Option<mzdata::spectrum::Activation> {
+        let present = (activation.energy.is_finite() && activation.energy != 0.0)
+            || activation
+                .params()
+                .iter()
+                .any(|p| crate::param::restore_precursor_window_param(p).is_none());
+        let stated = !activation.methods().is_empty()
+            || activation
+                .params()
+                .iter()
+                .any(|p| p.curie().is_some_and(|c| crate::param::is_dissociation_method(&c)));
+        (present && !stated).then(|| {
+            let mut a = activation.clone();
+            a.methods_mut().push(DissociationMethodTerm::DissociationMethod);
+            a
+        })
+    }
+}
+
 impl ArrayBuilder for ActivationBuilder {
     anyways!();
 
@@ -3021,6 +3051,13 @@ impl SpectrumBuilder {
                 .as_ref()
                 .and_then(|s| self.id_to_index.get(s))
                 .copied();
+            let classified = ActivationBuilder::classify_unstated_method(&precursor.activation)
+                .map(|activation| {
+                    let mut p = precursor.clone();
+                    p.activation = activation;
+                    p
+                });
+            let precursor = classified.as_ref().unwrap_or(precursor);
             self.precursor
                 .append_value(&(self.spectrum_index_counter, precursor_index, precursor));
             for ion in precursor.iter() {

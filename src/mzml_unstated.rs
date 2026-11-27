@@ -147,6 +147,17 @@ fn mark_scans(descr: &mut SpectrumDescription, stated: Zeros, injection_times: b
 /// known, by `write_source_chromatograms_mzml`).
 pub fn mark_precursors<'a>(precursors: impl Iterator<Item = &'a mut Precursor>, stated: Zeros) {
     for precursor in precursors {
+        // mzdata 0.67 writes only the first typed dissociation method, followed by
+        // the parameter list. Keep any other stated methods in that output list.
+        if precursor.activation.methods().len() > 1 {
+            let activation = &mut precursor.activation;
+            for method in activation.methods_mut().split_off(1) {
+                let param = Param::from(method.to_param());
+                if !activation.params.contains(&param) {
+                    activation.params.push(param);
+                }
+            }
+        }
         if precursor.activation.energy == 0.0 && !stated.states(Zeros::COLLISION_ENERGY) {
             precursor.activation.energy = f32::NAN;
         }

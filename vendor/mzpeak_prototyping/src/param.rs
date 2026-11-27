@@ -27,6 +27,27 @@ pub const ION_MOBILITY_SCAN_TERMS: [mzdata::params::CURIE; 4] = [
 
 pub type CURIE = mzdata::params::CURIE;
 
+/// MS:1000044 `dissociation method`, the root Draft 6's `precursor_activation_must` allows.
+pub const DISSOCIATION_METHOD: CURIE = mzdata::curie!(MS:1000044);
+
+/// VENDORED PATCH (mzPeakConverter): MS:1000044 or any PSI-MS child of it, by accession, from the
+/// vocabulary mzdata bundles, so a term newer than mzdata's `DissociationMethodTerm` enum counts.
+pub fn is_dissociation_method(curie: &CURIE) -> bool {
+    use mzdata::params::CVTraversal;
+    static TERMS: std::sync::OnceLock<std::collections::HashSet<CURIE>> = std::sync::OnceLock::new();
+    TERMS
+        .get_or_init(|| {
+            let cv = mzdata::params::MSVocabulary::init();
+            let mut terms: std::collections::HashSet<CURIE> = cv
+                .get_by_index(&DISSOCIATION_METHOD)
+                .map(|t| cv.children_of_recursive(t.curie()).into_iter().map(|v| v.0).collect())
+                .unwrap_or_default();
+            terms.insert(DISSOCIATION_METHOD);
+            terms
+        })
+        .contains(curie)
+}
+
 /// mzdata 0.67.1 attaches the SpectrumMill accession to Thermo's FAIMS voltage.
 pub const FAIMS_COMPENSATION_VOLTAGE: CURIE = mzdata::curie!(MS:1001581);
 pub const FAIMS_COMPENSATION_VOLTAGE_TEXT: &str = "MS:1001581";

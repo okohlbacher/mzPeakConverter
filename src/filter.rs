@@ -1110,6 +1110,11 @@ where
             } else {
                 out
             };
+            let out = if repair.classify_activation {
+                classify_unstated_activation(&out)?.unwrap_or(out)
+            } else {
+                out
+            };
             accumulate_counts(&out, mode, intensity, &mut rows, &mut points, &mut keys);
             write_row_groups(&mut writer, &mut row_groups, out, None)?;
         }
@@ -1585,6 +1590,110 @@ fn repair_legacy_faims_params(batch: &RecordBatch) -> Result<Option<RecordBatch>
     Ok(Some(RecordBatch::try_new(batch.schema(), columns)?))
 }
 
+/// Draft 6 `precursor_activation_must` for an archive written before 0.19.0-rc.4: a spectrum
+/// precursor's activation group that is there (a parameter, an energy or another promoted value) but
+/// states no dissociation method gets MS:1000044 `dissociation method`, the broad root term, appended
+/// to its `parameters` (as the writer now does, [`mzpeak_prototyping::param::is_dissociation_method`]).
+/// A method counts as stated by any parameter or promoted string column (whatever the mapping names
+/// it) whose accession is the root or a PSI-MS child. A null group, or one with nothing in it, stays
+/// as it is: nothing is invented where the source stated no activation. `None`: nothing to change.
+fn classify_unstated_activation(batch: &RecordBatch) -> Result<Option<RecordBatch>> {
+    use arrow::array::{AsArray, GenericListArray, OffsetSizeTrait, new_null_array};
+    use mzpeak_prototyping::param::{CURIE, DISSOCIATION_METHOD, is_dissociation_method};
+
+    fn method(s: Option<&str>) -> bool {
+        s.and_then(|s| s.parse::<CURIE>().ok()).is_some_and(|c| is_dissociation_method(&c))
+    }
+    fn strings(a: &ArrayRef, i: usize) -> Option<&str> {
+        if a.is_null(i) {
+            return None;
+        }
+        a.as_string_opt::<i32>().map(|s| s.value(i)).or_else(|| a.as_string_opt::<i64>().map(|s| s.value(i)))
+    }
+    fn string_like(dt: &DataType, s: &str) -> ArrayRef {
+        match dt {
+            DataType::LargeUtf8 => Arc::new(arrow::array::LargeStringArray::from(vec![s])),
+            DataType::Utf8 => Arc::new(arrow::array::StringArray::from(vec![s])),
+            dt => new_null_array(dt, 1),
+        }
+    }
+    // A struct without a null buffer (a unit-carrying column) holds a value only if a member does.
+    fn has_value(a: &ArrayRef, row: usize) -> bool {
+        match a.as_struct_opt() {
+            _ if a.is_null(row) => false,
+            Some(s) => s.columns().iter().any(|c| has_value(c, row)),
+            None => true,
+        }
+    }
+    // The writer's parameter for an empty value: a value struct that is there, with null members.
+    fn empty_row(field: &Field) -> ArrayRef {
+        match (field.name().as_str(), field.data_type()) {
+            ("accession" | "curie", dt) => string_like(dt, &DISSOCIATION_METHOD.to_string()),
+            ("name", dt) => string_like(dt, "dissociation method"),
+            (_, DataType::Struct(children)) => {
+                Arc::new(StructArray::new(children.clone(), children.iter().map(|c| empty_row(c)).collect(), None))
+            }
+            (_, dt) => new_null_array(dt, 1),
+        }
+    }
+    fn classify<O: OffsetSizeTrait>(activation: &StructArray, at: usize, list: &GenericListArray<O>) -> Result<Option<ArrayRef>> {
+        let Some(values) = list.values().as_struct_opt() else { return Ok(None) };
+        let Some(accessions) = values.column_by_name("accession").or_else(|| values.column_by_name("curie")) else {
+            return Ok(None);
+        };
+        let promoted: Vec<&ArrayRef> = activation.columns().iter().enumerate().filter(|(j, _)| *j != at).map(|(_, c)| c).collect();
+        let offsets = list.value_offsets();
+        let mut needs = vec![false; list.len()];
+        for (row, need) in needs.iter_mut().enumerate() {
+            if activation.is_null(row) {
+                continue;
+            }
+            let (start, end) = (offsets[row].as_usize(), offsets[row + 1].as_usize());
+            let present = end > start || promoted.iter().any(|c| has_value(c, row));
+            let stated = (start..end).any(|j| method(strings(accessions, j))) || promoted.iter().any(|c| method(strings(c, row)));
+            *need = present && !stated;
+        }
+        if !needs.contains(&true) {
+            return Ok(None);
+        }
+        let DataType::Struct(fields) = values.data_type() else { return Ok(None) };
+        let root = StructArray::try_new(fields.clone(), fields.iter().map(|f| empty_row(f)).collect(), None)?;
+        let mut picks: Vec<(usize, usize)> = Vec::new();
+        let mut new_offsets: Vec<O> = vec![O::usize_as(0)];
+        for (row, need) in needs.iter().enumerate() {
+            picks.extend((offsets[row].as_usize()..offsets[row + 1].as_usize()).map(|j| (0, j)));
+            if *need {
+                picks.push((1, 0));
+            }
+            new_offsets.push(O::usize_as(picks.len()));
+        }
+        let values = arrow::compute::interleave(&[values as &dyn Array, &root as &dyn Array], &picks)?;
+        let (DataType::List(field) | DataType::LargeList(field)) = list.data_type() else { unreachable!() };
+        // A row that gains the term is a list that is there.
+        let nulls = list.nulls().map(|n| arrow::buffer::NullBuffer::from_iter(n.iter().zip(&needs).map(|(v, need)| v || *need)));
+        let list = GenericListArray::<O>::try_new(field.clone(), OffsetBuffer::new(new_offsets.into()), values, nulls)?;
+        let mut columns = activation.columns().to_vec();
+        columns[at] = Arc::new(list);
+        Ok(Some(Arc::new(StructArray::try_new(activation.fields().clone(), columns, activation.nulls().cloned())?)))
+    }
+
+    let Ok(i) = batch.schema().index_of("activation") else { return Ok(None) };
+    let Some(activation) = batch.column(i).as_struct_opt() else { return Ok(None) };
+    let Some(at) = activation.fields().iter().position(|f| f.name() == "parameters") else { return Ok(None) };
+    let list = activation.column(at);
+    let classified = if let Some(l) = list.as_list_opt::<i64>() {
+        classify(activation, at, l)?
+    } else if let Some(l) = list.as_list_opt::<i32>() {
+        classify(activation, at, l)?
+    } else {
+        None
+    };
+    let Some(classified) = classified else { return Ok(None) };
+    let mut columns = batch.columns().to_vec();
+    columns[i] = classified;
+    Ok(Some(RecordBatch::try_new(batch.schema(), columns)?))
+}
+
 fn signal_index_key(entity: &EntityType) -> Option<(&'static str, &'static str)> {
     use mzpeak_prototyping::constants::*;
     match entity {
@@ -1608,6 +1717,8 @@ struct FooterRepair {
     array_index: Option<KeyValue>,
     migrate_grid: bool,
     repair_faims: bool,
+    /// A spectrum precursors facet with an activation group that states no dissociation method.
+    classify_activation: bool,
     open_grid: Option<OpenGridChunk>,
     scale_applied: Cell<bool>,
     source_cv_usage: mzpeak_prototyping::cv_scope::CvUsage,
@@ -1626,6 +1737,19 @@ impl FooterRepair {
                 if repair_legacy_faims_params(&batch?)?.is_some() {
                     repair.repair_faims = true;
                     break;
+                }
+            }
+        } else if matches!((&entry.entity_type, &entry.data_kind), (EntityType::Spectrum, DataKind::Precursors)) {
+            if builder.schema().column_with_name("activation").is_some() {
+                let paths = builder.parquet_schema().columns().iter()
+                    .filter(|col| col.path().parts().first().is_some_and(|root| root == "activation"))
+                    .map(|col| col.path().string()).collect::<Vec<_>>();
+                let projection = ProjectionMask::columns(builder.parquet_schema(), paths.iter().map(String::as_str));
+                for batch in builder.with_projection(projection).build()? {
+                    if classify_unstated_activation(&batch?)?.is_some() {
+                        repair.classify_activation = true;
+                        break;
+                    }
                 }
             }
         } else if matches!(entry.data_kind, DataKind::Peaks | DataKind::DataArray) {
@@ -1717,7 +1841,8 @@ impl FooterRepair {
     }
 
     fn needed(&self) -> bool {
-        self.missing_indexes || self.array_index.is_some() || self.migrate_grid || self.repair_faims || self.open_grid.is_some()
+        self.missing_indexes || self.array_index.is_some() || self.migrate_grid || self.repair_faims
+            || self.classify_activation || self.open_grid.is_some()
     }
 
     fn copy_or_repair(&self, bytes: &[u8]) -> Result<Vec<u8>> {
