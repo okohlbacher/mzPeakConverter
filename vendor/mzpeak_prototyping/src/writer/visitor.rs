@@ -754,7 +754,7 @@ impl ArrayBuilder for CURIEBuilder {
     anyways!();
 }
 
-/// A builder for [`mzdata::params::Value`]-like types that only handles scalar values
+/// Writes parameter scalars and the Draft 6 JSON representation of unpromoted lists.
 #[derive(Debug, Default)]
 pub struct ParamValueBuilder {
     integer: Int64Builder,
@@ -811,7 +811,6 @@ impl StructVisitor<mzdata::params::Value> for ParamValueBuilder {
                 self.boolean.append_null();
                 true
             }
-            mzdata::params::Value::Buffer(_) => todo!(),
             mzdata::params::Value::Boolean(v) => {
                 self.string.append_null();
                 self.integer.append_null();
@@ -826,8 +825,9 @@ impl StructVisitor<mzdata::params::Value> for ParamValueBuilder {
                 self.boolean.append_null();
                 true
             }
-            mzdata::params::Value::List(_values) => {
-                self.string.append_null();
+            mzdata::params::Value::List(_) | mzdata::params::Value::Buffer(_) => {
+                let json = crate::param::value_ref_to_serde_json_value(item.into());
+                self.string.append_value(json.to_string());
                 self.integer.append_null();
                 self.float.append_null();
                 self.boolean.append_null();
@@ -4382,6 +4382,25 @@ mod test {
         let dm = DissociationMethodTerm::from_curie(&dm_curie).unwrap();
         assert_eq!(dm, *activation.method().unwrap());
         Ok(())
+    }
+
+    #[test]
+    fn unpromoted_list_parameters_store_literal_json() {
+        use mzdata::params::Value;
+
+        let list = Value::List(vec![
+            Value::Int(-2),
+            Value::String("quoted \"value\"".into()),
+            Value::List(vec![Value::Boolean(true), Value::Empty, Value::Float(f64::INFINITY)].into()),
+            Value::Buffer(vec![0, 255].into()),
+        ].into());
+        let mut builder = super::ParamValueBuilder::default();
+        super::StructVisitor::append_value(&mut builder, &list);
+        super::StructVisitor::append_value(&mut builder, &Value::List(Vec::new().into()));
+        let values = builder.string.finish();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(values.value(0)).unwrap(),
+                   serde_json::json!([-2, "quoted \"value\"", [true, null, "inf"], [0, 255]]));
+        assert_eq!(values.value(1), "[]");
     }
 
     #[test]

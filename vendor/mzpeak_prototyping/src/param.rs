@@ -577,7 +577,7 @@ impl From<mzdata::params::ControlledVocabulary> for ControlledVocabularyEntry {
     }
 }
 
-fn value_ref_to_serde_json_value(value: mzdata::params::ValueRef<'_>) -> serde_json::Value {
+pub(crate) fn value_ref_to_serde_json_value(value: mzdata::params::ValueRef<'_>) -> serde_json::Value {
     match value {
         mzdata::params::ValueRef::String(x) => serde_json::Value::String(x.to_string()),
         // DELIBERATE DEVIATION: JSON has no NaN or infinity, and `from_f64(..).unwrap()` aborted the
@@ -590,17 +590,11 @@ fn value_ref_to_serde_json_value(value: mzdata::params::ValueRef<'_>) -> serde_j
         mzdata::params::ValueRef::Int(x) => {
             serde_json::Value::Number(serde_json::Number::from_i128(x as i128).unwrap())
         }
-        mzdata::params::ValueRef::Buffer(_) => unimplemented!(),
+        mzdata::params::ValueRef::Buffer(bytes) => serde_json::json!(bytes.as_ref()),
         mzdata::params::ValueRef::Empty => serde_json::Value::Null,
         mzdata::params::ValueRef::Boolean(x) => serde_json::Value::Bool(x),
         mzdata::params::ValueRef::List(values) => serde_json::Value::Array(
-            values
-                .iter()
-                .map(|v| {
-                    let v = v.clone();
-                    serde_json::to_value(v).unwrap()
-                })
-                .collect(),
+            values.iter().map(|v| value_ref_to_serde_json_value(v.into())).collect(),
         ),
     }
 }
