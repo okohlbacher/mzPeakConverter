@@ -125,3 +125,13 @@ the mzdata mzML type supports a fixed set of vocabularies. Reimporting that
 user parameter restores its literal fields. This applies to ordinary
 parameters. Interpreting a signal encoding that depends on an unknown term
 still requires a reader that implements the encoding.
+
+## Software names in legacy rewrites
+
+The rewrite uses controlled accessions to recognize software names. Fields
+unrelated to software and literal labels are retained. If a legacy record has
+no recognized software term, an unambiguous name supplied by the source can
+be recorded as `MS:1000799`. An absent or ambiguous name, or multiple known
+software names, causes the rewrite to fail. If a declared newer PSI-MS
+release contains a term the converter cannot classify, the rewrite preserves
+it and reports that its ancestry could not be verified.

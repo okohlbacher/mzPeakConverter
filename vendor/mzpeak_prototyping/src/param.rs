@@ -643,18 +643,6 @@ fn ensure_cv_term(params: &mut Vec<MetaParam>, accession: CURIE, name: &str) {
     });
 }
 
-/// Supply a generic term to a software list entry with no controlled vocabulary accession.
-fn ensure_cv_term_if_bare(params: &mut Vec<MetaParam>, accession: CURIE, name: &str) {
-    if params.iter().any(|p| p.accession.is_some()) {
-        return;
-    }
-    params.push(MetaParam {
-        name: Some(name.to_string()),
-        accession: Some(accession),
-        value: serde_json::Value::Null,
-        unit: None,
-    });
-}
 
 /// An adaptation of [`mzdata::meta::SourceFile`]
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -869,6 +857,109 @@ impl From<&mzdata::meta::FileDescription> for FileDescription {
     }
 }
 
+const SOFTWARE_ROOT: CURIE = mzdata::curie!(MS:1000531);
+const CUSTOM_SOFTWARE: CURIE = mzdata::curie!(MS:1000799);
+
+#[derive(PartialEq, Eq)]
+enum SoftwareAccession {
+    Software,
+    Other,
+    Unknown,
+}
+
+fn classify_software_accession(accession: CURIE) -> SoftwareAccession {
+    use mzdata::params::{ControlledVocabulary, MSVocabulary};
+
+    if accession.controlled_vocabulary != ControlledVocabulary::MS {
+        return SoftwareAccession::Unknown;
+    }
+    // Software descendant changes between mzdata's embedded PSI-MS 4.1.258 and the
+    // writer's pinned minimum PSI-MS 4.2.18. These are accession changes, not name guesses.
+    match accession.accession {
+        1003871 | 1004032..=1004039 | 1004053 => return SoftwareAccession::Software,
+        1000760 | 1000762 | 1000763 | 1000765 => return SoftwareAccession::Other,
+        _ => {}
+    }
+    MSVocabulary::init_static();
+    if MSVocabulary::is_child_of(accession, SOFTWARE_ROOT) {
+        SoftwareAccession::Software
+    } else if MSVocabulary::get(accession).is_some() {
+        SoftwareAccession::Other
+    } else {
+        SoftwareAccession::Unknown
+    }
+}
+
+fn custom_software_parameter(stated_name: Option<&str>) -> MetaParam {
+    MetaParam {
+        accession: Some(CUSTOM_SOFTWARE),
+        name: Some("custom unreleased software tool".into()),
+        value: stated_name.map(serde_json::Value::from).unwrap_or_default(),
+        unit: None,
+    }
+}
+
+fn stated_software_name<'a>(parameters: impl Iterator<Item = (Option<&'a str>, &'a serde_json::Value)>) -> Option<&'a str> {
+    let parameters: Vec<_> = parameters.collect();
+    let names = parameters.iter().filter_map(|(name, value)| {
+        name.filter(|name| name.eq_ignore_ascii_case("software name"))
+            .and_then(|_| value.as_str())
+            .filter(|value| !value.trim().is_empty())
+    });
+    let distinct = names.collect::<std::collections::HashSet<_>>();
+    if distinct.len() == 1 {
+        distinct.into_iter().next()
+    } else if let [(Some(name), value)] = parameters.as_slice() {
+        // A lone valueless user parameter can name a tool directly. An arbitrary field
+        // carrying a value (e.g. "command line") doesn't identify the software.
+        (value.is_null() && !name.trim().is_empty()
+            && !name.eq_ignore_ascii_case("software identity not stated")).then_some(*name)
+    } else {
+        None
+    }
+}
+
+/// Bring retained legacy software records into the single-name rule using source evidence.
+/// An unknown accession in a newer PSI-MS release may be a valid name. Preserve it and
+/// report that local validation could not establish the ancestry.
+pub fn normalize_legacy_software(metadata: &mut serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+    use serde_json::Value;
+    let future_ms = metadata.get("cv_list").and_then(Value::as_array).into_iter().flatten()
+        .find(|entry| entry["id"] == "MS").and_then(|entry| entry["version"].as_str())
+        .is_some_and(|version| version != MIN_PSI_MS_RELEASE && newer_release(version, MIN_PSI_MS_RELEASE) == version);
+    let Some(software) = metadata.get_mut("software_list") else { return Ok(()) };
+    let software = software.as_array_mut().ok_or("software_list must be an array")?;
+    for entry in software {
+        let id = entry["id"].as_str().unwrap_or("<missing id>").to_owned();
+        let params = entry["parameters"].as_array_mut()
+            .ok_or_else(|| format!("software {id:?} has no parameter list"))?;
+        let mut recognized = 0;
+        let mut uncertain_future_ms = false;
+        for accession in params.iter().filter_map(|p| p["accession"].as_str()) {
+            match parse_curie(accession).map(classify_software_accession).unwrap_or(SoftwareAccession::Unknown) {
+                SoftwareAccession::Software => recognized += 1,
+                SoftwareAccession::Unknown if future_ms && accession.starts_with("MS:") => uncertain_future_ms = true,
+                _ => {}
+            }
+        }
+        if recognized > 1 {
+            return Err(format!("software {id:?} has {recognized} recognized PSI-MS software name terms; expected one"));
+        }
+        if recognized == 1 {
+            continue;
+        }
+        if uncertain_future_ms {
+            log::warn!("software {id:?} uses an unrecognized accession in a newer PSI-MS release; name ancestry not verified");
+            continue;
+        }
+        let name = stated_software_name(params.iter().filter(|p| p["accession"].is_null())
+            .map(|p| (p["name"].as_str(), &p["value"])))
+            .ok_or_else(|| format!("software {id:?} has no recognized PSI-MS software name term or unambiguous stated user name"))?;
+        params.push(serde_json::to_value(custom_software_parameter(Some(name))).map_err(|e| e.to_string())?);
+    }
+    Ok(())
+}
+
 /// An adaptation of [`mzdata::meta::Software`]
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Software {
@@ -894,8 +985,28 @@ impl From<&mzdata::meta::Software> for Software {
     fn from(value: &mzdata::meta::Software) -> Self {
         let mut parameters: Vec<MetaParam> =
             value.iter_params().cloned().map(MetaParam::from).collect();
-        // CvMapping `software_must`: each software entry needs a child of MS:1000531 "software".
-        ensure_cv_term_if_bare(&mut parameters, mzdata::curie!(MS:1000799), "custom unreleased software tool");
+        // Name choice uses accession, not its display name. A recognized, unrelated CV
+        // parameter must not hide an independently stated custom tool name.
+        let mut typed = false;
+        let mut uncertain = false;
+        for param in &parameters {
+            if let Some(accession) = param.accession {
+                match classify_software_accession(accession) {
+                    SoftwareAccession::Software => typed = true,
+                    SoftwareAccession::Unknown => uncertain = true,
+                    SoftwareAccession::Other => {}
+                }
+            } else if param.name.as_deref().is_some_and(|name| LiteralCvParam::decode_name(name).is_some()) {
+                uncertain = true;
+            }
+        }
+        if !typed && !uncertain {
+            let name = stated_software_name(parameters.iter().filter(|p| p.accession.is_none())
+                .map(|p| (p.name.as_deref(), &p.value)));
+            if name.is_some() || parameters.iter().all(|p| p.accession.is_none()) {
+                parameters.push(custom_software_parameter(name));
+            }
+        }
         Self {
             id: value.id.clone(),
             version: value.version.clone(),

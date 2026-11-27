@@ -2422,6 +2422,8 @@ fn carry_index_metadata(
         }
     }
     mzpeak_prototyping::param::normalize_wire_metadata(&mut meta);
+    mzpeak_prototyping::param::normalize_legacy_software(&mut meta)
+        .map_err(anyhow::Error::msg)?;
     for (k, v) in &meta {
         if k == crate::fidelity::BLOCK && signal_rewritten {
             dropped_blocks.push(crate::fidelity::BLOCK);

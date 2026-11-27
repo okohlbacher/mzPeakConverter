@@ -1482,3 +1482,102 @@ fn dictionary_chunk_bounds_of_an_older_archive_are_re_encoded_the_converters_way
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn legacy_software_names_are_validated_by_accession_and_repaired_from_source_names() {
+    use serde_json::{Value, json};
+    let dir = scratch("legacy-software-names");
+    let source = convert(TINY, &dir);
+
+    let named = json!({"name":"software name","value":"Stated acquisition tool"});
+    let custom_named = json!({"name":"An explicitly named toolkit"});
+    let unrelated = json!({"accession":"MS:1000580","name":"not a software term"});
+    let known = json!({"accession":"MS:1000615","name":"Non-canonical display label"});
+    let new_known = json!({"accession":"MS:1004053","name":"Another advisory label"});
+    let unknown = json!({"accession":"MS:1900123","name":"Future extension"});
+
+    let scenarios = [
+        ("repair-combined", json!([unrelated, named]), "4.2.18", Some("Stated acquisition tool")),
+        ("repair-standalone", json!([custom_named]), "4.2.18", Some("An explicitly named toolkit")),
+        ("known", json!([known, unknown]), "4.2.18", None),
+        ("new-known", json!([new_known]), "4.2.18", None),
+        ("future", json!([unknown]), "4.3.0", None),
+    ];
+    let software = |archive: &Path| {
+        let index: Value = serde_json::from_slice(&member(archive, "mzpeak_index.json")).unwrap();
+        index["metadata"]["software_list"].as_array().unwrap().iter()
+            .find(|item| item["id"] == "pwiz").unwrap()["parameters"].clone()
+    };
+    let edit = |case: &str, parameters: &Value, release: &str| {
+        let input = dir.join(format!("{case}.mzpeak"));
+        with_index(&source, &input, |index| {
+            let metadata = &mut index["metadata"];
+            let tool = metadata["software_list"].as_array_mut().unwrap().iter_mut()
+                .find(|item| item["id"] == "pwiz").unwrap();
+            tool["parameters"] = parameters.clone();
+            let cv = metadata["cv_list"].as_array_mut().unwrap().iter_mut()
+                .find(|item| item["id"] == "MS").unwrap();
+            cv["version"] = json!(release);
+            cv["uri"] = json!(format!("https://raw.githubusercontent.com/HUPO-PSI/psi-ms-CV/v{release}/psi-ms.obo"));
+        });
+        input
+    };
+    for (case, parameters, release, fallback) in scenarios {
+        let input = edit(case, &parameters, release);
+        let output = dir.join(format!("{case}-rewritten.mzpeak"));
+        let result = mzpc(&input, &output, &["--rt", "0-999999"]);
+        ok(&result);
+        let stored = software(&output);
+        if let Some(name) = fallback {
+            let stored = stored.as_array().unwrap();
+            let input = parameters.as_array().unwrap();
+            assert_eq!(&stored[..input.len()], input);
+            assert_eq!(stored.len(), input.len() + 1);
+            assert_eq!(stored.last().unwrap()["accession"], "MS:1000799");
+            assert_eq!(stored.last().unwrap()["value"], name);
+        } else {
+            assert_eq!(stored, parameters);
+        }
+        if case == "future" {
+            assert!(String::from_utf8_lossy(&result.stderr).contains("name ancestry not verified"));
+        }
+    }
+
+    for (case, parameters, expected) in [
+        ("multiple", json!([known, new_known]), "2 recognized PSI-MS software name terms"),
+        ("missing", json!([]), "no recognized PSI-MS software name term"),
+        ("unknown", json!([unknown]), "no recognized PSI-MS software name term"),
+        ("unrelated", json!([unrelated]), "no recognized PSI-MS software name term"),
+    ] {
+        let input = edit(case, &parameters, "4.2.18");
+        let output = dir.join(format!("{case}-rewritten.mzpeak"));
+        let result = mzpc(&input, &output, &["--rt", "0-999999"]);
+        assert!(!result.status.success(), "{case} unexpectedly succeeded");
+        assert!(!output.exists());
+        assert!(String::from_utf8_lossy(&result.stderr).contains(expected), "{case}: {:?}", result);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn import_keeps_a_stated_custom_software_name_beside_unrelated_cv_params() {
+    let dir = scratch("source-software-names");
+    let input = dir.join("software.mzML");
+    let mut xml = std::fs::read_to_string(TINY).unwrap();
+    xml = xml[xml.find("<mzML").unwrap()..xml.rfind("</mzML>").unwrap() + "</mzML>".len()].to_owned();
+    xml = xml.replace(
+        r#"<cvParam cvRef="MS" accession="MS:1000615" name="ProteoWizard" value=""/>"#,
+        r#"<cvParam cvRef="MS" accession="MS:1000580" name="not software" value=""/><userParam name="software name" value="Source tool"/>"#,
+    );
+    std::fs::write(&input, xml).unwrap();
+    let output = dir.join("output.mzpeak");
+    ok(&mzpc(&input, &output, &[]));
+    let index: serde_json::Value = serde_json::from_slice(&member(&output, "mzpeak_index.json")).unwrap();
+    let tool = index["metadata"]["software_list"].as_array().unwrap().iter()
+        .find(|item| item["id"] == "pwiz").unwrap()["parameters"].as_array().unwrap();
+    assert!(tool.iter().any(|p| p["accession"] == "MS:1000580"));
+    let names: Vec<_> = tool.iter().filter(|p| p["accession"] == "MS:1000799").collect();
+    assert_eq!(names.len(), 1);
+    assert_eq!(names[0]["value"], "Source tool");
+    std::fs::remove_dir_all(dir).unwrap();
+}
