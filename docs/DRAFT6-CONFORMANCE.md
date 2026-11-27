@@ -27,6 +27,8 @@ affiliations in the dedicated fields, carries the remaining parameters,
 and uses the dedicated fields to restore mzML contact CV terms on export.
 A validator applying `contact_must` to these archives may reject the contact.
 
+An upstream resolution would check the dedicated fields directly when a contact is present and specify whether a contact can omit affiliation. That would let one test case express the permitted representation and field cardinality. Until then the checker rejects the duplicate representation and reports the literal semantic-rule outcome separately. Migration retains advisory labels by accession. Conflicting name or affiliation values produce an error before an existing destination is replaced.
+
 ## Processing references
 
 The archive index carries the run defaults and full processing pipelines. A
