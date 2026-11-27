@@ -1948,6 +1948,7 @@ impl VisitorBase for PrecursorBuilder {
 pub struct SelectedIonBuilder {
     source_index: UInt64Builder,
     precursor_ordinals: bool,
+    has_precursor_ordinals: bool,
     next_ion_index: u64,
     ion_index: UInt64Builder,
     precursor_ordinal: UInt32Builder,
@@ -1965,6 +1966,14 @@ pub struct SelectedIonBuilder {
 impl SelectedIonBuilder {
     fn for_spectra() -> Self {
         Self { precursor_ordinals: true, ..Self::default() }
+    }
+
+    /// The ZIP writer sees the complete selected-ion table before choosing its schema.
+    pub(super) fn omit_unused_precursor_ordinal(&mut self) {
+        if !self.has_precursor_ordinals {
+            self.precursor_ordinals = false;
+            self.precursor_ordinal = UInt32Builder::new();
+        }
     }
 
     pub fn extend_extra_fields(
@@ -2035,6 +2044,7 @@ impl StructVisitor<(u64, Option<u64>, Option<u32>, &mzdata::spectrum::SelectedIo
         self.ion_index.append_value(self.next_ion_index);
         self.next_ion_index += 1;
         if self.precursor_ordinals {
+            self.has_precursor_ordinals |= ordinal.is_some();
             self.precursor_ordinal.append_option(*ordinal);
         }
         self.source_index.append_value(*i);

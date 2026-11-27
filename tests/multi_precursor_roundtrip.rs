@@ -149,9 +149,11 @@ fn unequal_ion_counts_survive_repeated_absent_and_filtered_parents() {
         let index: serde_json::Value = serde_json::from_str(&index_json).unwrap();
         let facet = "spectra_metadata_selected_ions.parquet";
         let entry = index["files"].as_array().unwrap().iter().find(|f| f["name"] == facet).unwrap();
-        assert!(entry["column_mapping"].as_array().unwrap().iter().any(|m|
+        let needs_ordinals = expected.iter().any(|ions| ions.len() != 1);
+        let has_mapping = entry["column_mapping"].as_array().unwrap().iter().any(|m|
             m["name"] == "mzPeakConverter precursor selection ordinal"
-            && m["path"] == "opt_mzpeakconverter_precursor_ordinal"));
+            && m["path"] == "opt_mzpeakconverter_precursor_ordinal");
+        assert_eq!(has_mapping, needs_ordinals, "{case}");
         let mut parquet = Vec::new();
         zip.by_name(facet).unwrap().read_to_end(&mut parquet).unwrap();
         let mut next_id = 0;
@@ -160,6 +162,8 @@ fn unequal_ion_counts_survive_repeated_absent_and_filtered_parents() {
             .unwrap().with_batch_size(1).build().unwrap()
         {
             let batch = batch.unwrap();
+            assert_eq!(batch.column_by_name("opt_mzpeakconverter_precursor_ordinal").is_some(), needs_ordinals,
+                "{case}");
             let ids = batch.column_by_name("selected_ion_index").unwrap()
                 .as_any().downcast_ref::<arrow::array::UInt64Array>().unwrap();
             assert_eq!(ids.values().as_ref(), &[next_id]);

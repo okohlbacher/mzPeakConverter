@@ -1361,6 +1361,7 @@ impl<
     ) -> Result<ZipArchiveWriter<W>, parquet::errors::ParquetError> {
         if self.archive_writer.is_some() {
             self.flush_data_arrays()?;
+            self.spectrum_metadata_buffer.selected_ion_mut().omit_unused_precursor_ordinal();
             // Before the first metadata table is written, so every footer copy of `cv_list` is the
             // index's.
             self.reconcile_cv_scope().map_err(parquet::errors::ParquetError::General)?;
