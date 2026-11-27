@@ -27,6 +27,25 @@ pub const ION_MOBILITY_SCAN_TERMS: [mzdata::params::CURIE; 4] = [
 
 pub type CURIE = mzdata::params::CURIE;
 
+/// mzdata 0.67.1 attaches the SpectrumMill accession to Thermo's FAIMS voltage.
+pub const FAIMS_COMPENSATION_VOLTAGE: CURIE = mzdata::curie!(MS:1001581);
+pub const FAIMS_COMPENSATION_VOLTAGE_TEXT: &str = "MS:1001581";
+pub const LEGACY_FAIMS_ACCESSION: &str = "MS:1001580";
+pub const FAIMS_COMPENSATION_VOLTAGE_NAME: &str = "FAIMS compensation voltage";
+
+pub fn is_legacy_faims_param(param: &mzdata::Param) -> bool {
+    param.curie() == Some(mzdata::curie!(MS:1001580)) && param.name == FAIMS_COMPENSATION_VOLTAGE_NAME
+}
+
+pub fn normalize_faims_scan(scan: &mut mzdata::spectrum::ScanEvent) {
+    if let Some(params) = scan.params.as_mut() {
+        for param in params.iter_mut().filter(|param| is_legacy_faims_param(param)) {
+            param.accession = Some(FAIMS_COMPENSATION_VOLTAGE.accession);
+        }
+    }
+}
+
+
 pub use mzdata::curie;
 
 /// Converter-owned CV prefix for the provisional mzPeak grid/calibration terms (see `cv/mzpeak.obo`).
@@ -90,13 +109,14 @@ pub fn curie_to_string(c: &CURIE) -> String {
 /// parse to a usable CV) and falling back to mzdata for standard prefixes.
 pub fn parse_curie(v: &str) -> Result<CURIE, String> {
     if let Some(rest) = v.strip_prefix("MZP:").or_else(|| v.strip_prefix("MZP_")) {
-        rest.trim()
+        return rest.trim()
             .parse::<u32>()
             .map(|acc| CURIE::new(mzdata::params::ControlledVocabulary::Unknown, acc))
-            .map_err(|e| format!("invalid MZP accession '{rest}': {e}"))
-    } else if let Some((prefix, accession)) = v.split_once(':') {
+            .map_err(|e| format!("invalid MZP accession '{rest}': {e}"));
+    }
+    if let Some((prefix, accession)) = v.split_once(':') {
         use mzdata::params::ControlledVocabulary as CV;
-        // mzdata's CURIE FromStr does not currently recognize these supported namespaces.
+        // mzdata's CURIE parser does not recognize these supported variants.
         let cv = match prefix {
             "BTO" => Some(CV::BTO),
             "NCIT" => Some(CV::NCIT),
@@ -104,17 +124,14 @@ pub fn parse_curie(v: &str) -> Result<CURIE, String> {
             _ => None,
         };
         if let Some(cv) = cv {
-            accession.parse::<u32>().map(|accession| cv.curie(accession)).map_err(|e| e.to_string())
-        } else {
-            v.parse::<CURIE>().map_err(|e| e.to_string()).and_then(|term| {
-                if is_mzp(&term) { Err(format!("unsupported CV prefix in {v:?}")) } else { Ok(term) }
-            })
+            return accession.parse::<u32>().map(|accession| cv.curie(accession)).map_err(|e| e.to_string());
         }
-    } else {
-        v.parse::<CURIE>().map_err(|e| e.to_string()).and_then(|term| {
-                if is_mzp(&term) { Err(format!("unsupported CV prefix in {v:?}")) } else { Ok(term) }
-            })
     }
+    let term = v.parse::<CURIE>().map_err(|e| e.to_string())?;
+    if is_mzp(&term) {
+        return Err(format!("unsupported CV prefix in {v:?}"));
+    }
+    Ok(term)
 }
 
 // Provide a way to JSON-serialize CURIEs as nullable string
@@ -1828,11 +1845,12 @@ mod test {
 
         let mut k = 0;
         for batch in reader.flatten() {
-            assert_eq!(batch.num_columns(), 3);
+            assert_eq!(batch.num_columns(), 4);
             k += batch.num_rows();
-            assert_eq!(batch.column(0).data_type().clone(), DataType::UInt64);
-            assert_eq!(batch.column(1).data_type().clone(), DataType::UInt64);
-            assert_eq!(batch.column(2).data_type().clone(), DataType::Float64);
+            for key in ["source_index", "precursor_index", "selected_ion_index"] {
+                assert_eq!(batch.column_by_name(key).unwrap().data_type(), &DataType::UInt64);
+            }
+            assert_eq!(batch.column_by_name("selected_ion_mz").unwrap().data_type(), &DataType::Float64);
         }
         assert_eq!(k, 34);
         Ok(())
@@ -1899,12 +1917,13 @@ mod test {
 
         let mut k = 0;
         for batch in reader.flatten() {
-            assert_eq!(batch.num_columns(), 4);
+            assert_eq!(batch.num_columns(), 5);
             k += batch.num_rows();
-            assert_eq!(batch.column(0).data_type().clone(), DataType::UInt64);
-            assert_eq!(batch.column(1).data_type().clone(), DataType::UInt64);
-            assert_eq!(batch.column(2).data_type().clone(), DataType::Float64);
-            assert_eq!(batch.column(3).data_type().clone(), DataType::Float32);
+            for key in ["source_index", "precursor_index", "selected_ion_index"] {
+                assert_eq!(batch.column_by_name(key).unwrap().data_type(), &DataType::UInt64);
+            }
+            assert_eq!(batch.column_by_name("selected_ion_mz").unwrap().data_type(), &DataType::Float64);
+            assert_eq!(batch.column_by_name("peak_intensity").unwrap().data_type(), &DataType::Float32);
         }
         assert_eq!(k, 34);
         Ok(())

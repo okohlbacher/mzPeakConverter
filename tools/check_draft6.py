@@ -22,7 +22,8 @@ Checked
             unlisted members -> warning (index-file.md says MUST list,
             conformance.md says extra members MUST NOT cause rejection).
             x-key-space ids unique, x-references resolve (index-file.md).
-            Every CURIE prefix in the index and array indices is in cv_list.
+            Every CURIE prefix in the index and array indices is in cv_list. Used
+            vocabularies identify a version without an explicitly floating branch or placeholder.
             column_mapping time units are UO:0000031; mapping paths resolve (warn).
             Imaging profile declares IMS in cv_list.
   parquet   (known Parquet data kinds only) PAR1 file; for every column chunk of
@@ -388,6 +389,15 @@ def _check(arc, spec, rep):
     for p, n in sorted(prefixes.items()):
         if p not in cv_ids:
             rep.error("cv_undeclared", "mzpeak_index.json", f"CURIE prefix {p!r} used {n}x but not in metadata.cv_list (conformance.md)")
+    for cv in idx.get("metadata", {}).get("cv_list", []):
+        if not isinstance(cv, dict) or cv.get("id") not in prefixes:
+            continue
+        version = str(cv.get("version") or "").strip().lower()
+        uri = str(cv.get("uri") or "").strip()
+        if (version in {"", "unknown", "unspecified", "latest", "current", "n/a", "none"}
+                or not uri or set(uri.split("/")) & {"master", "main", "latest", "HEAD"}):
+            rep.error("cv_release", "mzpeak_index.json",
+                      f"the writer must identify a fixed release of {cv['id']}: {uri!r}, {version!r}")
     rep.counts["cv_prefixes_used"] = len(prefixes)
 
 

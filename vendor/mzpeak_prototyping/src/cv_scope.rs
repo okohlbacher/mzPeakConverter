@@ -169,6 +169,21 @@ impl CvUsage {
 /// This crate's fixed release of a vocabulary, for the prefixes it knows.
 pub fn pinned_cv_entry(prefix: &str) -> Option<ControlledVocabularyEntry> {
     use mzdata::params::ControlledVocabulary as CV;
+    // Older ProteomeXchange mzML files often declare these ontologies as "unknown"
+    // using an obsolete URL. Both releases identify their date in their OBO header.
+    if prefix == "GO" {
+        return Some(ControlledVocabularyEntry::new(
+            "GO", "Gene Ontology", "https://release.geneontology.org/2025-07-22/ontology/go.obo",
+            Some("2025-07-22"),
+        ));
+    }
+    if prefix == "PATO" {
+        return Some(ControlledVocabularyEntry::new(
+            "PATO", "Phenotype and Trait Ontology",
+            "https://raw.githubusercontent.com/pato-ontology/pato/v2025-05-14/pato.obo",
+            Some("2025-05-14"),
+        ));
+    }
     if prefix == MZP_CV_PREFIX {
         return Some(mzp_cv_entry());
     }
@@ -182,21 +197,40 @@ fn stated(v: &Value) -> bool {
     v.as_str().is_some_and(|s| !s.trim().is_empty())
 }
 
+/// Reject explicitly floating URI components or placeholder versions. Other ontologies
+/// can identify releases with opaque handles, so no particular URI layout is required.
+fn identifies_release(cv: &Value) -> bool {
+    if !stated(&cv["uri"]) || !stated(&cv["version"]) {
+        return false;
+    }
+    let version = cv["version"].as_str().unwrap().trim().to_ascii_lowercase();
+    let uri = cv["uri"].as_str().unwrap();
+    !matches!(version.as_str(), "unknown" | "unspecified" | "latest" | "current" | "n/a" | "none")
+        && !uri.split('/').any(|part| matches!(part, "master" | "main" | "latest" | "HEAD"))
+}
+
 /// Complete `cvs` (a `cv_list`) for every prefix in `usage`. A prefix already declared with a `uri`
 /// and `version` keeps its entry (a source's own release of a vocabulary this crate does not know is
 /// retained so); one missing or incomplete gets the pinned release. A prefix with neither is an
 /// error naming each such prefix and where it was used: the archive would not be conformant.
 pub fn reconcile(cvs: &mut Vec<Value>, usage: &CvUsage) -> Result<(), String> {
+    // Normalize known unpinned declarations even when no term from that source CV
+    // was retained. Never replace an extension vocabulary's stated fixed release.
+    for cv in cvs.iter_mut().filter(|cv| !identifies_release(cv)) {
+        if let Some(entry) = cv["id"].as_str().and_then(pinned_cv_entry) {
+            *cv = json!(entry);
+        }
+    }
     let mut refused = Vec::new();
     for (prefix, at) in &usage.0 {
         let declared = cvs.iter().position(|cv| cv["id"] == prefix.as_str());
-        if declared.is_some_and(|i| stated(&cvs[i]["uri"]) && stated(&cvs[i]["version"])) {
+        if declared.is_some_and(|i| identifies_release(&cvs[i])) {
             continue;
         }
         match (pinned_cv_entry(prefix), declared) {
             (Some(entry), Some(i)) => cvs[i] = json!(entry),
             (Some(entry), None) => cvs.push(json!(entry)),
-            (None, Some(_)) => refused.push(format!("`{prefix}` (used at {at}) is declared without both a uri and a version")),
+            (None, Some(_)) => refused.push(format!("`{prefix}` (used at {at}) is declared without an identifiable fixed release and matching version")),
             (None, None) => refused.push(format!("`{prefix}` (used at {at}) is not declared, and no fixed release of it is known")),
         }
     }
@@ -224,6 +258,20 @@ mod tests {
         let mut usage = CvUsage::default();
         usage.json(&json!({"parameters": [{"name": "a:1", "value": "B:2", "accession": "XLMOD:00001", "unit": "UO:0000031"}]}), "t");
         assert_eq!(usage.prefixes().collect::<Vec<_>>(), ["UO", "XLMOD"]);
+    }
+
+    #[test]
+    fn source_placeholders_and_floating_branches_do_not_become_release_pins() {
+        let mut usage = CvUsage::default();
+        usage.json(&json!({"accession": "GO:0005575"}), "sample");
+        let mut cvs: Vec<Value> = ["GO", "PATO", "BTO"].iter().map(|id|
+            json!({"id": id, "uri":"https://example.org/ontology", "version":"unknown"})).collect();
+        reconcile(&mut cvs, &usage).unwrap();
+        assert!(cvs.iter().all(identifies_release));
+        assert_eq!(cvs[0]["version"], "2025-07-22");
+        usage.json(&json!({"accession":"XTEST:123"}), "parameter");
+        cvs.push(json!({"id":"XTEST","uri":"https://raw.githubusercontent.com/org/repo/main/vocab.obo","version":"1.0"}));
+        assert!(reconcile(&mut cvs, &usage).unwrap_err().contains("XTEST"));
     }
 
     #[test]

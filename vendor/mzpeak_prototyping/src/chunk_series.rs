@@ -1632,48 +1632,23 @@ impl ArrowArrayChunk {
         if let Some(fields) = fields.as_ref() {
             for f in fields.iter() {
                 if let Some(f) = BufferName::from_field(main_axis.context, f.clone()) {
-                    fields_of.insert(f.clone(), f.clone());
-                    if f.transform.is_some() {
-                        fields_of.insert(f.clone().with_transform(None), f.clone());
-                    }
-                    // Physical arrays frequently arrive with no unit annotation (e.g. mzML
-                    // intensity carries Unit::Unknown) while the schema field declares the
-                    // canonical unit. BufferName equality/hash include the unit, so without a
-                    // unit-stripped alias the lookup misses, the schema field's Primary priority
-                    // never propagates, and the array is wrongly spilled to a huge *uncompressed*
-                    // auxiliary array in spectra_metadata instead of its own data-facet column.
-                    if !matches!(f.unit, mzdata::params::Unit::Unknown) {
-                        fields_of
-                            .insert(f.clone().with_unit(mzdata::params::Unit::Unknown), f.clone());
-                    }
-                    // Same idea for the DTYPE. The schema is fixed by sampling a few spectra, and a
-                    // secondary array whose decoded width differs from the sampled one (Waters/Agilent
-                    // ion mobility arrives as f64 while the sampler declared f32) hashed to a
-                    // different BufferName, missed the schema lookup, and was spilled into
-                    // `auxiliary_arrays`. The declared column then stayed EMPTY next to a full
-                    // intensity list — a parallel-length violation with the mobility only reachable as
-                    // an opaque blob. Measured: 4,136 such chunk rows across 18 corpus archives.
-                    // Alias the other float widths onto the schema's field so the array lands in its
-                    // own column; the builder casts to the declared width. The integer widths too
-                    // (DELIBERATE DEVIATION, extended for 0.17.0): an integer intensity array of
-                    // another type than the column's missed the lookup the same way and was spilled
-                    // with its facet row left empty ("BUG: signal array ... spilled"); it is cast
-                    // into the column like a float now, and the converter counts and declares what
-                    // the cast changes (`intensity-type-narrowing`, `intensity-f32-rounding`).
-                    for alt in [
+                    // A source may differ from the sampled width and omit both the unit and
+                    // the schema's transform. Compose the aliases so these differences do not
+                    // cause a parallel array to be spilled or lost.
+                    for dtype in [
+                        f.dtype,
                         BinaryDataArrayType::Float32,
                         BinaryDataArrayType::Float64,
                         BinaryDataArrayType::Int32,
                         BinaryDataArrayType::Int64,
                     ] {
-                        if alt != f.dtype {
-                            let mut a = f.clone();
-                            a.dtype = alt;
-                            fields_of.insert(a.clone(), f.clone());
-                            if !matches!(f.unit, mzdata::params::Unit::Unknown) {
-                                fields_of
-                                    .insert(a.with_unit(mzdata::params::Unit::Unknown), f.clone());
+                        for unit in [f.unit, mzdata::params::Unit::Unknown] {
+                            let mut alias = f.clone().with_unit(unit);
+                            alias.dtype = dtype;
+                            if f.transform.is_some() {
+                                fields_of.insert(alias.clone().with_transform(None), f.clone());
                             }
+                            fields_of.insert(alias, f.clone());
                         }
                     }
                 }
@@ -2235,9 +2210,9 @@ mod test {
         );
 
         let f = rendered.column_by_name("mz_chunk_start").unwrap();
-        assert_eq!(f.data_type().clone(), DataType::Float64);
+        assert_eq!(f.data_type(), &DataType::Float32);
         let f = rendered.column_by_name("mz_chunk_end").unwrap();
-        assert_eq!(f.data_type().clone(), DataType::Float64);
+        assert_eq!(f.data_type(), &DataType::Float32);
 
         let f = rendered.column_by_name("mz_chunk_values").unwrap();
         assert_eq!(
@@ -2577,9 +2552,9 @@ mod test {
         assert!(names.contains(&"spectrum_time"));
 
         let f = rendered.column_by_name("mz_chunk_start").unwrap();
-        assert_eq!(f.data_type().clone(), DataType::Float64);
+        assert_eq!(f.data_type(), &DataType::Float32);
         let f = rendered.column_by_name("mz_chunk_end").unwrap();
-        assert_eq!(f.data_type().clone(), DataType::Float64);
+        assert_eq!(f.data_type(), &DataType::Float32);
         let f = rendered.column_by_name("mz_chunk_values").unwrap();
         assert_eq!(
             f.data_type().clone(),

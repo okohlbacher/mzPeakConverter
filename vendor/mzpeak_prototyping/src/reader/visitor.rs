@@ -1349,7 +1349,7 @@ pub trait VisitorBuilderBase<'a, T> {
 // faster local cache.
 #[inline(always)]
 fn string_to_curie_or_value(value: &str, builder: MemParamBuilder) -> MemParamBuilder {
-    if let Ok(acc) = value.parse::<CURIE>() {
+    if let Ok(acc) = crate::param::parse_curie(value) {
         builder.curie(acc)
     } else {
         builder.value(value)

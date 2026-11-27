@@ -3600,6 +3600,9 @@ fn write_mzml_spectrum<W: Write>(
     let time = spec.start_time();
     let time = if stated.states_time(time) { time } else { f64::NAN };
     let descr = spec.description_mut();
+    for scan in descr.acquisition.scans.iter_mut() {
+        mzpeak_prototyping::param::normalize_faims_scan(scan);
+    }
     mzml_unstated::mark_spectrum(descr, stated);
     descr.params.retain(|p| {
         !(matches!(p.curie(), Some(curie!(MS:1000527)) | Some(curie!(MS:1000528))) && p.to_f64().is_ok_and(|v| !v.is_finite()))
@@ -6803,20 +6806,20 @@ fn preserve_literal_mzml_cv(input: &Path) -> Result<Option<TranscodeGuard>> {
     }
     let attribute = |element: &BytesStart<'_>, key: &[u8]| {
         element.attributes().flatten().find(|attr| attr.key.as_ref() == key)
-            .and_then(|a| a.unescape_value().ok().map(|v| v.into_owned()))
+            .and_then(|a| a.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok().map(|v| v.into_owned()))
     };
     let mut source = quick_xml::Reader::from_reader(BufReader::new(fs::File::open(input)?));
     let mut buf = Vec::new();
     let mut foreign = false;
     loop {
         match source.read_event_into(&mut buf)? {
-            Event::Start(e) | Event::Empty(e) if e.name().as_ref() == b"cv" => {
+            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == b"cv" => {
                 foreign |= attribute(&e, b"id").is_some_and(|id| {
                     id != "MZP" && parse_curie(&format!("{id}:1")).is_err()
                 });
             }
-            Event::End(e) if e.name().as_ref() == b"cvList" => break,
-            Event::Start(e) if e.name().as_ref() == b"run" => break,
+            Event::End(e) if e.local_name().as_ref() == b"cvList" => break,
+            Event::Start(e) if e.local_name().as_ref() == b"run" => break,
             Event::Eof => break,
             _ => {}
         }
@@ -6825,47 +6828,77 @@ fn preserve_literal_mzml_cv(input: &Path) -> Result<Option<TranscodeGuard>> {
     if !foreign {
         return Ok(None);
     }
-    // The offsets of an indexed source must be regenerated after replacing its parameters.
-    // Reuse the input-normalization lane's index repair for this uncommon private copy.
-    let mut source = quick_xml::Reader::from_reader(BufReader::new(fs::File::open(input)?));
-    let mut output = quick_xml::Writer::new(Vec::new());
-    let mut replaced = 0;
-    let mut end_cv = false;
+    let unsupported = |element: &BytesStart<'_>| {
+        LiteralCvParam::unsupported(attribute(element, b"accession").as_deref(), None)
+    };
+    // Many exporters declare vocabularies they never reference. Scan the remaining source
+    // before opening a temporary output so those inputs never get a private full-size copy.
     loop {
-        let event = source.read_event_into(&mut buf)?;
-        match event {
-            Event::Start(ref e) | Event::Empty(ref e) if e.name().as_ref() == b"cvParam" => {
-                let accession = attribute(e, b"accession");
-                let unit = attribute(e, b"unitAccession");
-                if LiteralCvParam::unsupported(accession.as_deref(), unit.as_deref()) {
-                    let literal = LiteralCvParam { name: attribute(e, b"name").unwrap_or_default(), accession, unit };
-                    let name = literal.encode_name();
-                    let value = attribute(e, b"value").unwrap_or_default();
-                    let mut user = BytesStart::new("userParam");
-                    user.push_attribute(("name", name.as_str()));
-                    user.push_attribute(("value", value.as_str()));
-                    output.write_event(Event::Empty(user))?;
-                    replaced += 1;
-                    end_cv = matches!(event, Event::Start(_));
-                } else {
-                    output.write_event(event)?;
-                }
-            }
-            Event::End(ref e) if end_cv && e.name().as_ref() == b"cvParam" => end_cv = false,
-            Event::Eof => break,
-            other => output.write_event(other)?,
-        }
         buf.clear();
+        match source.read_event_into(&mut buf)? {
+            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == b"cvParam" && unsupported(&e) => break,
+            Event::Eof => return Ok(None),
+            _ => {}
+        }
     }
-    if replaced == 0 {
-        return Ok(None);
-    }
-    let xml = String::from_utf8(output.into_inner())?;
-    let xml = rebuild_mzml_index(&xml).unwrap_or(xml);
+
     let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("input");
     let (dir, ()) = fresh_temp(".mzpc-cv", stem, |p| fs::create_dir(p))?;
     let guard = TranscodeGuard { dir: dir.clone(), file: dir.join(format!("{stem}.{ext}")) };
-    fs::write(&guard.file, xml)?;
+    let mut source = quick_xml::Reader::from_reader(BufReader::new(fs::File::open(input)?));
+    let mut output = quick_xml::Writer::new(BufWriter::new(fs::File::create(&guard.file)?));
+    let mut replaced = 0;
+    let mut rewritten_cv = false;
+    let mut namespaces = Vec::new();
+    loop {
+        buf.clear();
+        let event = source.read_event_into(&mut buf)?;
+        match event {
+            Event::Start(e) if e.local_name().as_ref() == b"indexedmzML" => {
+                for attr in e.attributes().flatten() {
+                    if attr.key.as_ref() == b"xmlns" || attr.key.as_ref().starts_with(b"xmlns:") {
+                        namespaces.push((attr.key.as_ref().to_vec(), attr.value.into_owned()));
+                    }
+                }
+            }
+            Event::Start(mut e) if e.local_name().as_ref() == b"mzML" => {
+                for (key, value) in &namespaces {
+                    if !e.attributes().flatten().any(|a| a.key.as_ref() == key.as_slice()) {
+                        e.push_attribute((key.as_slice(), value.as_slice()));
+                    }
+                }
+                output.write_event(Event::Start(e))?;
+            }
+            Event::Start(ref e) | Event::Empty(ref e) if e.local_name().as_ref() == b"cvParam" && unsupported(e) => {
+                let literal = LiteralCvParam {
+                    name: attribute(e, b"name").unwrap_or_default(),
+                    accession: attribute(e, b"accession"),
+                    unit: attribute(e, b"unitAccession"),
+                };
+                let name = literal.encode_name();
+                let value = attribute(e, b"value").unwrap_or_default();
+                let tag = e.name();
+                let tag = std::str::from_utf8(tag.as_ref())?;
+                let tag = tag.strip_suffix("cvParam").unwrap_or("");
+                let mut user = BytesStart::new(format!("{tag}userParam"));
+                user.push_attribute(("name", name.as_str()));
+                user.push_attribute(("value", value.as_str()));
+                output.write_event(Event::Empty(user))?;
+                replaced += 1;
+                rewritten_cv = matches!(event, Event::Start(_));
+            }
+            Event::End(ref e) if rewritten_cv && e.local_name().as_ref() == b"cvParam" => rewritten_cv = false,
+            Event::End(ref e) if e.local_name().as_ref() == b"mzML" => {
+                // The private copy is ordinary mzML. Its original index offsets cannot be
+                // reused, and the lane recovers both spectrum and chromatogram offsets.
+                output.write_event(event)?;
+                break;
+            }
+            Event::Eof => break,
+            other => output.write_event(other)?,
+        }
+    }
+    output.into_inner().flush()?;
     if ext.eq_ignore_ascii_case("imzml") {
         link_ibd_beside(input, &dir, stem)?;
     }

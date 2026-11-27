@@ -2314,11 +2314,12 @@ mod test {
         let mut new_reader = MzPeakReader::from_buf(buf.into_inner().into())?;
         assert_eq!(reader.len(), new_reader.len());
         assert!(new_reader.metadata.peak_array_indices().is_some());
-        for s in new_reader.metadata.spectrum_array_indices().iter() {
-            if matches!(s.array_type, ArrayType::MZArray) {
-                assert_eq!(s.sorting_rank, Some(1))
-            }
-        }
+        let ranked: Vec<_> = new_reader.metadata.spectrum_array_indices().iter()
+            .filter(|array| array.sorting_rank == Some(1))
+            .collect();
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].array_type, ArrayType::MZArray);
+        assert_eq!(ranked[0].buffer_format, BufferFormat::Chunk);
         reader.reset();
         new_reader.reset();
         for (a, b) in reader.iter().zip(new_reader.iter()) {

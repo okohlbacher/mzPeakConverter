@@ -1260,6 +1260,14 @@ const BUILTIN_SCAN_PARAMS: &[CURIE] = &[curie!(MS:1000512), curie!(MS:1000616)];
 impl StructVisitor<(u64, u64, &mzdata::spectrum::ScanEvent)> for ScanBuilder {
     fn append_value(&mut self, item: &(u64, u64, &mzdata::spectrum::ScanEvent)) -> bool {
         let (si, sci, item) = item;
+        let mut normalized;
+        let item = if item.params().iter().any(crate::param::is_legacy_faims_param) {
+            normalized = (*item).clone();
+            crate::param::normalize_faims_scan(&mut normalized);
+            &normalized
+        } else {
+            *item
+        };
         self.source_index.append_value(*si);
         self.scan_index.append_value(*sci);
         self.scan_start_time.append_value(item.start_time);

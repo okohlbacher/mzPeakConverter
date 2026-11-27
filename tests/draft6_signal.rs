@@ -381,18 +381,30 @@ fn chunk_codecs_keep_zero_flanks_and_parallel_samples_aligned() {
             .unwrap()
             .unwrap();
         let rows = batch.column(0).as_struct();
+        let used_codec = rows
+            .column_by_name("chunk_encoding")
+            .unwrap()
+            .as_string::<i32>();
+        let expected_codec = mzpeak_prototyping::param::curie_to_string(&encoding.as_curie());
+        assert!(
+            used_codec
+                .iter()
+                .all(|codec| codec == Some(expected_codec.as_str()))
+        );
         let coords = rows
             .column_by_name("mz_chunk_values")
             .unwrap()
             .as_list::<i64>();
         assert_eq!(coords.values().null_count(), axis_nulls, "{encoding:?}");
-        let intensity = rows
-            .columns()
+        let intensity = reader
+            .metadata
+            .spectrum_array_indices()
             .iter()
-            .zip(rows.fields())
-            .find(|(_, field)| field.name().starts_with("intensity_"))
+            .find(|entry| entry.array_type == ArrayType::IntensityArray)
+            .unwrap();
+        let intensity = rows
+            .column_by_name(intensity.path.strip_prefix("chunk.").unwrap())
             .unwrap()
-            .0
             .as_list::<i64>();
         assert_eq!(
             intensity.values().null_count(),

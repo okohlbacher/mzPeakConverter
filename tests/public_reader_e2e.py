@@ -10,6 +10,7 @@ import argparse
 import base64
 from concurrent.futures import ProcessPoolExecutor
 from functools import partial
+import gzip
 import hashlib
 import json
 import os
@@ -26,7 +27,7 @@ PRIMARY = {"MS:1000514", "MS:1000515", "MS:1000595", "MS:1000617"}
 
 
 def signature(values):
-    return (len(values), hashlib.blake2b(values, digest_size=16).digest())
+    return (len(values), hashlib.blake2b(values, digest_size=16).hexdigest())
 
 
 def entities(path):
@@ -96,21 +97,46 @@ def compare(a, b):
     return result
 
 
-def check(path, *, args, sha, tool):
+def file_hash(path):
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def reference_entities(path, cache):
+    # Pin the extraction code as well as the actual local reference export.
+    stat = path.stat()
+    key = [file_hash(Path(__file__)), stat.st_size, stat.st_mtime_ns]
+    if cache.exists():
+        with gzip.open(cache, "rt") as source:
+            saved = json.load(source)
+        if saved["key"] == key:
+            return {(kind, name): (n, {k: tuple(map(tuple, v)) for k, v in a.items()})
+                    for kind, name, n, a in saved["rows"]}
+    rows = entities(path)
+    temp = cache.with_suffix(f".{os.getpid()}.tmp")
+    with gzip.open(temp, "wt", compresslevel=1) as output:
+        json.dump({"key": key, "rows": [[*entity, n, arrays] for entity, (n, arrays) in rows.items()]}, output)
+    temp.replace(cache)
+    return rows
+
+
+def check(path, *, args, sha, tool, tool_sha):
     rel = path.relative_to(args.corpus)
     dest = args.work / rel.with_suffix("")
     dest.mkdir(parents=True, exist_ok=True)
     report = dest / "public-result.json"
-    if report.exists():
+    if report.exists() and not args.prepare_reference:
         old = json.loads(report.read_text())
-        if old.get("binary_sha256") == sha and "comparison" in old:
+        if old.get("binary_sha256") == sha and old.get("harness_sha256") == args.harness_sha and old.get("openms_sha256") == tool_sha and "comparison" in old:
             return old
-    result = {"file": str(rel), "bytes": path.stat().st_size, "binary_sha256": sha}
+    result = {"file": str(rel), "bytes": path.stat().st_size, "input_sha256": file_hash(path),
+              "binary_sha256": sha, "openms_sha256": tool_sha, "harness_sha256": args.harness_sha}
     try:
         output = dest / "release.mzML"
-        with (dest / "release-export.log").open("w") as log:
-            status = subprocess.run([args.binary, path, "-o", output, "--force"], stdout=log, stderr=subprocess.STDOUT)
-        result["candidate_exit"] = status.returncode
+        if not args.prepare_reference:
+            with (dest / "release-export.log").open("w") as log:
+                status = subprocess.run([args.binary, path, "-o", output, "--force"], stdout=log, stderr=subprocess.STDOUT)
+            result["candidate_exit"] = status.returncode
         reference = dest / "independent.mzML"
         legacy = dest / "result.json"
         reusable = legacy.exists() and json.loads(legacy.read_text()).get("openms") == 0
@@ -124,13 +150,19 @@ def check(path, *, args, sha, tool):
                 (dest / "openms.ok").touch()
         else:
             result["independent_exit"] = 0
-        if result["candidate_exit"] or result["independent_exit"]:
+        if result.get("candidate_exit") or result["independent_exit"]:
             raise ValueError("one or both exports failed; see release-export.log and openms.log")
-        result["comparison"] = compare(entities(reference), entities(output))
+        reference_rows = reference_entities(reference, dest / "openms-primary.json.gz")
+        if not args.prepare_reference:
+            comparison = compare(reference_rows, entities(output))
+            result["comparison"] = comparison
+            result["review_required"] = bool(comparison["only_independent"] or comparison["only_candidate"]
+                                              or comparison["identical_primary"] != comparison["common"])
     except Exception as exc:
         result["error"] = repr(exc)
-    report.write_text(json.dumps(result, indent=2) + "\n")
-    print(rel, result.get("error", "compared"), flush=True)
+    if not args.prepare_reference:
+        report.write_text(json.dumps(result, indent=2) + "\n")
+    print(rel, result.get("error", "differences to review" if result.get("review_required") else "ok"), flush=True)
     return result
 
 
@@ -139,7 +171,9 @@ def main():
     for option in ("work", "corpus", "binary", "tools"):
         parser.add_argument("--" + option, type=Path, required=True)
     parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--prepare-reference", action="store_true", help="cache independently decoded OpenMS signatures")
     args = parser.parse_args()
+    args.harness_sha = file_hash(Path(__file__))
     with args.binary.open("rb") as source:
         sha = hashlib.file_digest(source, "sha256").hexdigest()
     tool = json.loads(args.tools.read_text())["openms-fileconverter"]
@@ -147,8 +181,8 @@ def main():
     if not cases:
         raise SystemExit("no mzPeak archives in corpus")
     with ProcessPoolExecutor(args.jobs) as pool:
-        results = list(pool.map(partial(check, args=args, sha=sha, tool=tool), cases, chunksize=1))
-    return int(any("error" in r for r in results))
+        results = list(pool.map(partial(check, args=args, sha=sha, tool=tool, tool_sha=file_hash(Path(tool["path"]))), cases, chunksize=1))
+    return int(any("error" in r or r.get("review_required", False) for r in results))
 
 
 if __name__ == "__main__":

@@ -231,6 +231,17 @@ class CheckDraft6(unittest.TestCase):
         self.assertFails(r, "id_duplicate")
         self.assertIn("fk_unresolved", self.codes(r))
 
+    def test_used_cv_requires_an_identifiable_snapshot(self):
+        p = self.tmp / "cv.mzpeak"
+        idx = build(p, point_members())
+        cv = idx["metadata"]["cv_list"][0]
+        for version, uri in [("unknown", "https://purl.example/ms.obo"),
+                             ("4.0", "https://raw.githubusercontent.com/example/cv/main/ms.obo")]:
+            with self.subTest(version=version):
+                cv.update(version=version, uri=uri)
+                build(p, point_members(), index=idx)
+                self.assertFails(check_draft6.check_archive(p, self.spec), "cv_release")
+
     def test_undeclared_cv_prefix(self):
         p = self.tmp / "a.mzpeak"
         idx = build(p, point_members())

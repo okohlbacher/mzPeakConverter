@@ -93,7 +93,7 @@ fn strings(archive: &Path, name: &str) -> HashSet<String> {
 }
 
 /// A copy of `archive` with its index edited by `edit`, every other member as it was (STORED).
-fn with_index(archive: &Path, out: &Path, edit: impl FnOnce(&mut Value)) {
+fn with_index(archive: &Path, out: &Path, edit: impl Fn(&mut Value)) {
     let mut src = zip::ZipArchive::new(File::open(archive).unwrap()).unwrap();
     let mut dst = zip::ZipWriter::new(File::create(out).unwrap());
     let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored).large_file(true);

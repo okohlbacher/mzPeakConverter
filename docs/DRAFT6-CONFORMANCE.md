@@ -95,3 +95,15 @@ with OpenMS and the converter. It compares decoded arrays per native ID and
 records missing entities, lengths, and differences in m/z, intensity, time and
 wavelength. It reports explicit empty arrays separately from omitted empty
 arrays. Intensity comparison uses the precision exposed by OpenMS.
+
+## Extension vocabulary parameters
+
+The converter preserves unmodeled vocabulary accessions in mzPeak JSON and
+Parquet parameter fields. For mzML sources declaring a vocabulary mzdata
+cannot represent, it preserves the literal accession on import without
+assigning a PSI-MS or MZP meaning. mzML export uses a reversible user
+parameter to carry the original parameter name, accession, and unit because
+the mzdata mzML type supports a fixed set of vocabularies. Reimporting that
+user parameter restores its literal fields. This applies to ordinary
+parameters. Interpreting a signal encoding that depends on an unknown term
+still requires a reader that implements the encoding.

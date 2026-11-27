@@ -1092,6 +1092,11 @@ where
             } else {
                 out
             };
+            let out = if repair.repair_faims {
+                repair_legacy_faims_params(&out)?.unwrap_or(out)
+            } else {
+                out
+            };
             accumulate_counts(&out, mode, intensity, &mut rows, &mut points, &mut keys);
             write_row_groups(&mut writer, &mut row_groups, out, None)?;
         }
@@ -1499,6 +1504,74 @@ fn migrate_grid_column(column: &ArrayRef) -> Result<ArrayRef> {
     }
 }
 
+/// An early Thermo writer paired the FAIMS name with the SpectrumMill accession.
+fn repair_legacy_faims_params(batch: &RecordBatch) -> Result<Option<RecordBatch>> {
+    use arrow::array::{AsArray, GenericListArray, GenericStringArray, OffsetSizeTrait};
+
+    fn repair_list<O: OffsetSizeTrait>(array: &GenericListArray<O>) -> Result<Option<ArrayRef>> {
+        fn repair_accessions<O: OffsetSizeTrait>(
+            names: &ArrayRef,
+            accessions: &GenericStringArray<O>,
+        ) -> Option<ArrayRef> {
+            use mzpeak_prototyping::param::{
+                FAIMS_COMPENSATION_VOLTAGE_NAME, FAIMS_COMPENSATION_VOLTAGE_TEXT, LEGACY_FAIMS_ACCESSION,
+            };
+
+            let small_names = names.as_string_opt::<i32>();
+            let large_names = names.as_string_opt::<i64>();
+            let legacy_name = |i| {
+                if names.is_null(i) {
+                    return None;
+                }
+                small_names.map(|a| a.value(i)).or_else(|| large_names.map(|a| a.value(i)))
+            };
+            let mut changed = false;
+            let accessions: GenericStringArray<O> = accessions.iter().enumerate()
+                .map(|(i, accession)| {
+                    if accession == Some(LEGACY_FAIMS_ACCESSION)
+                        && legacy_name(i) == Some(FAIMS_COMPENSATION_VOLTAGE_NAME)
+                    {
+                        changed = true;
+                        Some(FAIMS_COMPENSATION_VOLTAGE_TEXT)
+                    } else {
+                        accession
+                    }
+                })
+                .collect();
+            changed.then(|| Arc::new(accessions) as ArrayRef)
+        }
+
+        let Some(values) = array.values().as_struct_opt() else { return Ok(None) };
+        let Some(names) = values.column_by_name("name") else { return Ok(None) };
+        let Some(i) = values.fields().iter().position(|f| matches!(f.name().as_str(), "accession" | "curie"))
+            else { return Ok(None) };
+        let current = values.column(i);
+        let corrected = current.as_string_opt::<i32>().and_then(|a| repair_accessions(names, a))
+            .or_else(|| current.as_string_opt::<i64>().and_then(|a| repair_accessions(names, a)));
+        let Some(corrected) = corrected else { return Ok(None) };
+        let mut columns = values.columns().to_vec();
+        columns[i] = corrected;
+        let values = StructArray::try_new(values.fields().clone(), columns, values.nulls().cloned())?;
+        let (DataType::List(field) | DataType::LargeList(field)) = array.data_type() else { unreachable!() };
+        let list = GenericListArray::try_new(field.clone(), array.offsets().clone(), Arc::new(values), array.nulls().cloned())?;
+        Ok(Some(Arc::new(list)))
+    }
+
+    let Some(i) = batch.schema().index_of("parameters").ok() else { return Ok(None) };
+    let column = batch.column(i);
+    let corrected = if let Some(list) = column.as_list_opt::<i32>() {
+        repair_list(list)?
+    } else if let Some(list) = column.as_list_opt::<i64>() {
+        repair_list(list)?
+    } else {
+        None
+    };
+    let Some(corrected) = corrected else { return Ok(None) };
+    let mut columns = batch.columns().to_vec();
+    columns[i] = corrected;
+    Ok(Some(RecordBatch::try_new(batch.schema(), columns)?))
+}
+
 fn signal_index_key(entity: &EntityType) -> Option<(&'static str, &'static str)> {
     use mzpeak_prototyping::constants::*;
     match entity {
@@ -1521,13 +1594,26 @@ struct FooterRepair {
     missing_indexes: bool,
     array_index: Option<KeyValue>,
     migrate_grid: bool,
+    repair_faims: bool,
     source_cv_usage: mzpeak_prototyping::cv_scope::CvUsage,
 }
 
 impl FooterRepair {
     fn inspect_reader<T: ChunkReader + 'static>(builder: ParquetRecordBatchReaderBuilder<T>, entry: &FileEntry) -> Result<Self> {
         let mut repair = Self::inspect(builder.schema(), builder.metadata(), entry)?;
-        if matches!(entry.data_kind, DataKind::Peaks | DataKind::DataArray) {
+        if matches!((&entry.entity_type, &entry.data_kind), (EntityType::Spectrum, DataKind::Scans)) {
+            let paths = builder.parquet_schema().columns().iter()
+                .filter(|col| col.path().parts().first().is_some_and(|root| root == "parameters")
+                    && matches!(col.name(), "name" | "accession" | "curie"))
+                .map(|col| col.path().string()).collect::<Vec<_>>();
+            let projection = ProjectionMask::columns(builder.parquet_schema(), paths.iter().map(String::as_str));
+            for batch in builder.with_projection(projection).build()? {
+                if repair_legacy_faims_params(&batch?)?.is_some() {
+                    repair.repair_faims = true;
+                    break;
+                }
+            }
+        } else if matches!(entry.data_kind, DataKind::Peaks | DataKind::DataArray) {
             if let Some((_, key)) = signal_index_key(&entry.entity_type) {
                 if let Some(index) = axis_index(builder.metadata(), key)? {
                     if index["prefix"] == "chunk" {
@@ -1614,7 +1700,7 @@ impl FooterRepair {
     }
 
     fn needed(&self) -> bool {
-        self.missing_indexes || self.array_index.is_some() || self.migrate_grid
+        self.missing_indexes || self.array_index.is_some() || self.migrate_grid || self.repair_faims
     }
 
     fn copy_or_repair(&self, bytes: &[u8]) -> Result<Vec<u8>> {
@@ -2654,6 +2740,48 @@ mod tests {
         // A software named like a step id, or a step named like the software, is in the way too.
         let crossed = index(serde_json::json!([{"id": "mzpeak_convert_filter", "version": "1"}]), serde_json::json!([{"id": "mzpeak-convert"}]));
         assert_eq!(step(&plan(&crossed)), ("mzpeak_convert_filter_2".to_string(), "mzpeak-convert_2".to_string()));
+    }
+
+    #[test]
+    fn historical_faims_rewrite_only_fixes_the_mismatched_pair() {
+        use arrow::array::{AsArray, ListArray, StringArray};
+        use arrow::datatypes::Schema;
+
+        let params = StructArray::from(vec![
+            (Arc::new(Field::new("name", DataType::Utf8, true)),
+                Arc::new(StringArray::from(vec!["FAIMS compensation voltage", "SpectrumMill:Discriminant Score"])) as ArrayRef),
+            (Arc::new(Field::new("accession", DataType::Utf8, true)),
+                Arc::new(StringArray::from(vec!["MS:1001580", "MS:1001580"])) as ArrayRef),
+            (Arc::new(Field::new("unit", DataType::Utf8, true)),
+                Arc::new(StringArray::from(vec![Some("UO:0000218"), None])) as ArrayRef),
+        ]);
+        let list = ListArray::new(
+            Arc::new(Field::new("element", params.data_type().clone(), false)),
+            OffsetBuffer::new(vec![0, 2].into()),
+            Arc::new(params),
+            None,
+        );
+        let schema = Arc::new(Schema::new(vec![Field::new("parameters", list.data_type().clone(), false)]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(list)]).unwrap();
+        let mut bytes = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut bytes, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let entry = FileEntry::new("scan-info".to_owned(), EntityType::Spectrum, DataKind::Scans);
+        let inspect = |bytes: &[u8]| FooterRepair::inspect_reader(
+            ParquetRecordBatchReaderBuilder::try_new(bytes_of(bytes)).unwrap(), &entry).unwrap();
+
+        let repair = inspect(&bytes);
+        assert!(repair.repair_faims);
+        let rewritten = repair.copy_or_repair(&bytes).unwrap();
+        assert!(!inspect(&rewritten).repair_faims);
+        let data = ParquetRecordBatchReaderBuilder::try_new(bytes_of(&rewritten)).unwrap()
+            .build().unwrap().next().unwrap().unwrap();
+        let values = data.column(0).as_list::<i32>().values().as_struct();
+        let accessions: Vec<_> = values.column_by_name("accession").unwrap().as_string::<i32>().iter().collect();
+        assert_eq!(accessions, [Some("MS:1001581"), Some("MS:1001580")]);
+        let units: Vec<_> = values.column_by_name("unit").unwrap().as_string::<i32>().iter().collect();
+        assert_eq!(units, [Some("UO:0000218"), None]);
     }
 
     /// The kept indices, renumbered: a kept entity's new index is its rank, nothing else maps, and

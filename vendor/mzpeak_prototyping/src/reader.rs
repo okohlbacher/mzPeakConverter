@@ -2937,8 +2937,8 @@ mod test {
             k += batch.num_rows();
         }
         assert!(k > 0);
-        // Drops null points
-        assert_eq!(k, 563);
+        // Includes the reconstructed zero-intensity flanks, just as the chunked layout does.
+        assert_eq!(k, 689);
 
         let (it, _) = reader.query_peaks(
             0.3..0.4,
