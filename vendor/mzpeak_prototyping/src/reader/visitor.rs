@@ -2288,6 +2288,18 @@ pub struct SelectedIonMetadata {
     pub(crate) owner: Option<u32>,
 }
 
+impl From<SelectedIon> for SelectedIonMetadata {
+    fn from(ion: SelectedIon) -> Self {
+        Self { ion, owner: None }
+    }
+}
+
+impl From<SelectedIonMetadata> for SelectedIon {
+    fn from(value: SelectedIonMetadata) -> Self {
+        value.ion
+    }
+}
+
 impl std::ops::Deref for SelectedIonMetadata {
     type Target = SelectedIon;
 

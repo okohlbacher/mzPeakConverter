@@ -2038,6 +2038,12 @@ impl ArrayBuilder for SelectedIonBuilder {
     anyways!();
 }
 
+impl StructVisitor<(u64, Option<u64>, &mzdata::spectrum::SelectedIon)> for SelectedIonBuilder {
+    fn append_value(&mut self, (source, parent, ion): &(u64, Option<u64>, &mzdata::spectrum::SelectedIon)) -> bool {
+        self.append_value(&(*source, *parent, None, *ion))
+    }
+}
+
 impl StructVisitor<(u64, Option<u64>, Option<u32>, &mzdata::spectrum::SelectedIon)> for SelectedIonBuilder {
     fn append_value(&mut self, item: &(u64, Option<u64>, Option<u32>, &mzdata::spectrum::SelectedIon)) -> bool {
         let (i, j, ordinal, item) = item;
