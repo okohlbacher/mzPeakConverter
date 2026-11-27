@@ -5,7 +5,7 @@ use arrow::{
     },
     buffer::NullBuffer,
     datatypes::{
-        DataType, Float32Type, Float64Type, Int8Type, Int32Type, Int64Type, UInt8Type, UInt32Type,
+        DataType, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt32Type,
         UInt64Type,
     },
 };
@@ -314,6 +314,10 @@ impl<'a> MzSpectrumVisitor<'a> {
                             .copied()
                             .zip(self.descriptions.iter_mut())
                         {
+                            if array.is_null(i) {
+                                descr.polarity = ScanPolarity::Unknown;
+                                continue;
+                            }
                             let polarity_val = array.value(i);
                             match polarity_val {
                                 1 => descr.polarity = ScanPolarity::Positive,
@@ -331,7 +335,7 @@ impl<'a> MzSpectrumVisitor<'a> {
 
         downcast_run!(
             Int8Type
-            Int32Type
+            Int16Type
             Int32Type
             Int64Type
         );
@@ -1323,11 +1327,56 @@ pub trait VisitorBuilderBase<'a, T> {
                 convert!(arr);
             }
             DataType::UInt64 => {
-                let arr: &UInt64Array = spec_arr.column(index).as_primitive();
-                convert!(arr);
+                // mzdata's integral parameter is signed. Keep out-of-range counts
+                // in decimal form instead of overflowing into a negative value.
+                let values = arr.as_primitive::<UInt64Type>();
+                for (row, target) in self.iter_instances() {
+                    if values.is_null(row) { continue; }
+                    let v = values.value(row);
+                    let mut p = mzdata::Param::builder().name(name).unit(unit.value(row));
+                    if let Some(c) = accession { p = p.curie(c); }
+                    if !term_marker {
+                        p = match i64::try_from(v) {
+                            Ok(n) => p.value(n),
+                            Err(_) => p.value(mzdata::params::Value::String(v.to_string())),
+                        };
+                    }
+                    target.add_param(p.build());
+                }
             }
             _ => {
-                todo!("Unsupported data type {:?}", arr.data_type())
+                // Promoted metadata may use any Parquet type. Preserve small
+                // integers as numbers and nested lists as Draft 6 JSON text.
+                use arrow::json::writer::{make_encoder, EncoderOptions};
+                let options = EncoderOptions::default().with_explicit_nulls(true);
+                let fields = spec_arr.fields();
+                let mut encoder = make_encoder(&fields[index], arr.as_ref(), &options).ok();
+                let mut buffer = Vec::new();
+                for (row, target) in self.iter_instances() {
+                    if arr.is_null(row) { continue; }
+                    let mut p = mzdata::Param::builder().name(name).unit(unit.value(row));
+                    if let Some(c) = accession { p = p.curie(c); }
+                    if !term_marker {
+                        let value = if let Some(encoder) = encoder.as_mut() {
+                            buffer.clear();
+                            encoder.encode(row, &mut buffer);
+                            let encoded = std::str::from_utf8(&buffer).expect("Arrow JSON is UTF-8");
+                            match serde_json::from_str::<serde_json::Value>(encoded) {
+                                Ok(serde_json::Value::Number(n)) if n.is_i64() => mzdata::params::Value::Int(n.as_i64().unwrap()),
+                                Ok(serde_json::Value::Number(n)) if n.is_f64() => mzdata::params::Value::Float(n.as_f64().unwrap()),
+                                Ok(serde_json::Value::String(v)) => mzdata::params::Value::String(v),
+                                _ => mzdata::params::Value::String(encoded.to_owned()),
+                            }
+                        } else if let Ok(text) = arrow::util::display::array_value_to_string(arr, row) {
+                            mzdata::params::Value::String(text)
+                        } else {
+                            log::warn!("Unable to render promoted parameter {name} of Arrow type {}", arr.data_type());
+                            continue;
+                        };
+                        p = p.value(value);
+                    }
+                    target.add_param(p.build());
+                }
             }
         }
     }
@@ -2583,7 +2632,7 @@ impl<'a> MzChromatogramBuilder<'a> {
 
         downcast_run!(
             Int8Type
-            Int32Type
+            Int16Type
             Int32Type
             Int64Type
         );
@@ -2620,14 +2669,15 @@ impl<'a> MzChromatogramBuilder<'a> {
     }
 
     pub fn visit(&mut self, chrom_arr: &StructArray) -> usize {
-        // Must visit the index first, to infer null spacing
-        self.visit_index(chrom_arr, 0);
-        self.visit_id(chrom_arr, 1);
-
         let names = chrom_arr.column_names();
         let mut visited = vec![false; chrom_arr.num_columns()];
-        visited[0] = true;
-        visited[1] = true;
+        let key = names.iter().position(|name| *name == "index").expect("chromatogram metadata index");
+        self.visit_index(chrom_arr, key);
+        visited[key] = true;
+        if let Some(id) = names.iter().position(|name| *name == "id") {
+            self.visit_id(chrom_arr, id);
+            visited[id] = true;
+        }
 
         for (_, (index, colname)) in visited
             .into_iter()
@@ -2889,5 +2939,47 @@ mod scalar_mobility_tests {
         let unspecified = scalar_mobility_param(&types, 3, 0.0);
         assert!(unspecified.curie().is_none());
         assert_eq!(unspecified.to_f64().unwrap(), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod promoted_parameter_tests {
+    use super::*;
+    use arrow::array::{Int8Array, ListArray};
+    use arrow::datatypes::{Field, Int16Type};
+    use std::sync::Arc;
+
+    #[test]
+    fn chromatogram_keys_are_read_by_name_after_reordering() {
+        let arrays: Vec<(&str, ArrayRef)> = vec![
+            ("opt_sensor", Arc::new(Int8Array::from(vec![6]))),
+            ("id", Arc::new(StringArray::from(vec!["trace-seven"]))),
+            ("index", Arc::new(UInt64Array::from(vec![7]))),
+        ];
+        let table = StructArray::from(arrays.into_iter().map(|(n, a)| (Arc::new(Field::new(n, a.data_type().clone(), false)), a)).collect::<Vec<_>>());
+        let mut traces = [ChromatogramDescription::default()];
+        MzChromatogramBuilder::new(&mut traces, &MetadataMapping::default(), 0).visit(&table);
+        assert_eq!(traces[0].id, "trace-seven");
+        assert_eq!(traces[0].index, 7);
+        assert_eq!(traces[0].params()[0].to_i64().unwrap(), 6);
+    }
+
+    #[test]
+    fn foreign_promoted_metadata_preserves_nested_nulls_and_integer_ranges() {
+        let list = ListArray::from_iter_primitive::<Int16Type, _, _>([Some(vec![Some(-2), None, Some(4)])]);
+        let arrays: Vec<(&str, ArrayRef)> = vec![
+            ("source_index", Arc::new(UInt64Array::from(vec![1]))),
+            ("opt_counts", Arc::new(list)),
+            ("opt_status", Arc::new(Int8Array::from(vec![-99]))),
+            ("opt_big", Arc::new(UInt64Array::from(vec![u64::MAX]))),
+        ];
+        let table = StructArray::from(arrays.into_iter().map(|(n, a)| (Arc::new(Field::new(n, a.data_type().clone(), false)), a)).collect::<Vec<_>>());
+        let mut scans = [Indexed(0, ScanEvent::default())];
+        MzScanVisitor::new(&mut scans, &MetadataMapping::default(), 0, vec![0]).visit(&table);
+        let params = scans[0].1.params();
+        let value = |name: &str| &params.iter().find(|p| p.name == name).unwrap().value;
+        assert_eq!(*value("opt_counts"), mzdata::params::Value::String("[-2,null,4]".into()));
+        assert_eq!(*value("opt_status"), mzdata::params::Value::Int(-99));
+        assert_eq!(*value("opt_big"), mzdata::params::Value::String(u64::MAX.to_string()));
     }
 }
