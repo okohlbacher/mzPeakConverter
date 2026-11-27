@@ -2895,7 +2895,7 @@ fn convert_to_mzml(
     let source_header = scan_lane.then(|| mzml_refs::Header::read(&read_path).ok()).flatten();
     let source_cvs = source_header.iter().flat_map(mzml_refs::Header::extra_vocabularies)
         .map(mzml_header::Cv::from);
-    let mut products = if scan_lane { mzml_products::read(&read_path)? } else { Default::default() };
+    let mut products = if scan_lane { mzml_products::read(&read_path, mzml_chromatogram_offsets(&reader))? } else { Default::default() };
     let queue = mzml_products::Queue::default();
     let sink = mzml_sink(&tmp, ims.then(mzml_header::Cv::ims).into_iter().chain(source_cvs), &run, contacts)?;
     let mut w = mzdata::io::mzml::MzMLWriter::new(Box::new(mzml_products::Splice::new(sink, queue.clone())) as Box<dyn Write>);
@@ -3069,7 +3069,7 @@ fn convert_to_mzml(
             c
         })
         .collect();
-    products.finish_chromatogram_metadata()?;
+    products.report_unmatched_chromatogram_metadata();
     // After the chromatograms' arrays were checked too.
     if let Some(r) = &source_refs {
         r.warn_mzml(input, "source");
@@ -6109,7 +6109,7 @@ fn convert_file(
     let mut n = 0usize;
     let cap = max_spectra();
     // The spectra's SRM/MRM products, which mzdata reads and drops ([`mzml_products`]).
-    let mut products = if scan_lane { mzml_products::read(read_path)? } else { Default::default() };
+    let mut products = if scan_lane { mzml_products::read(read_path, mzml_chromatogram_offsets(&reader))? } else { Default::default() };
     let product_parents = products.parent_indices(reader.get_index(), cap);
     let mut ms1 = Ms1Chroms::default();
     // The fidelity block's source side: points and, for mzML and imzML (whose arrays arrive at
@@ -6310,7 +6310,7 @@ fn convert_file(
         chrom
     });
     let chromatogram_transforms = finish_chromatograms(&mut writer, input, &ms1, source, synth_chroms && time_stated)?;
-    products.finish_chromatogram_metadata()?;
+    products.report_unmatched_chromatogram_metadata();
     warn_unread_chromatograms(input, read_path, read.get());
     if let Some(r) = &source_refs {
         r.restore_scan_configurations(&mut writer);
@@ -7389,6 +7389,15 @@ fn same_elements(path: &Path, read: &mzdata::io::OffsetIndex, scanned: &mzdata::
 /// as detector counts, with nothing said. The accession the element states is noted as the
 /// chromatogram parameter [`INTENSITY_ARRAY_UNIT`], which [`unit_keeping_chromatogram_arrays`]
 /// acts on. An array that states no unit, and any other format's, is left as read.
+fn mzml_chromatogram_offsets(
+    reader: &MZReaderType<fs::File, CentroidPeak, DeconvolutedPeak>,
+) -> Option<&mzdata::io::OffsetIndex> {
+    match reader {
+        MZReaderType::MzML(mzml) => Some(&mzml.chromatogram_index),
+        _ => None,
+    }
+}
+
 fn chromatograms_by_index<'a>(
     reader: &'a mut MZReaderType<fs::File, CentroidPeak, DeconvolutedPeak>,
     read_path: &'a Path,

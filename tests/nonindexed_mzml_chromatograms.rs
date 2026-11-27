@@ -220,6 +220,15 @@ fn a_repeated_id_keeps_both_chromatograms() {
 fn one_unreadable_chromatogram_does_not_hide_the_rest() {
     let dir = scratch("unreadable");
     let input = edited(&dir, "unreadable.mzML", |s| {
+        let mut s = s.to_owned();
+        // Put distinct coisolated ions on both sides of the broken trace. A
+        // whole-file fallback that discards chromatogram metadata loses them.
+        for (id, mzs) in [("System Pressure", [410, 420]), ("(3) ELSD Signal", [610, 620])] {
+            let offset = s.find(&format!("id=\"{id}\"")).unwrap();
+            let arrays = offset + s[offset..].find("<binaryDataArrayList").unwrap();
+            let ions = mzs.into_iter().map(|mz| format!(r#"<selectedIon><cvParam cvRef="MS" accession="MS:1000744" name="selected ion m/z" value="{mz}" unitCvRef="MS" unitAccession="MS:1000040" unitName="m/z"/></selectedIon>"#)).collect::<String>();
+            s.insert_str(arrays, &format!(r#"<precursor><selectedIonList count="2">{ions}</selectedIonList><activation><cvParam cvRef="MS" accession="MS:1000133" name="collision-induced dissociation" value=""/></activation></precursor>"#));
+        }
         let end = s.find(r#"id="A""#).and_then(|a| s[a..].find("</binaryDataArrayList>").map(|b| a + b)).unwrap();
         format!("{}</binaryDataArrayLisX>{}", &s[..end], &s[end + "</binaryDataArrayList>".len()..])
     });
@@ -238,6 +247,21 @@ fn one_unreadable_chromatogram_does_not_hide_the_rest() {
         assert!(chroms.contains(&(id.to_string(), points)), "the mzML lost {id}: {chroms:?}\n{}", log(&r));
     }
     assert!(log(&r).contains("declares 5 chromatograms but only 4"), "{}", log(&r));
+
+    for output in [&mzml, &dir.join("unreadable.roundtrip.mzML")] {
+        if output != &mzml {
+            run(&archive, Some(output));
+        }
+        let xml = std::fs::read_to_string(output).unwrap();
+        for (id, mzs) in [("System Pressure", ["410", "420"]), ("(3) ELSD Signal", ["610", "620"])] {
+            let (_, trace) = xml.split_once(&format!("id=\"{id}\"")).unwrap();
+            let trace = trace.split("</chromatogram>").next().unwrap();
+            assert_eq!(trace.matches("<selectedIon>").count(), 2, "{output:?} {id}");
+            for mz in mzs {
+                assert!(trace.contains(&format!("value=\"{mz}\"")), "{output:?} {id}: missing ion {mz}");
+            }
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

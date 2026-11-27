@@ -15,7 +15,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
-use std::io::{self, BufReader, Write};
+use std::io::{self, BufReader, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -205,14 +205,13 @@ impl Captured {
         }
     }
 
-    pub fn finish_chromatogram_metadata(&self) -> Result<()> {
+    pub fn report_unmatched_chromatogram_metadata(&self) {
         if let Some(id) = self.chromatogram_windows.keys().next() {
-            bail!("unmatched ion mobility isolation window in chromatogram {id:?}");
+            log::warn!("unmatched ion mobility isolation window in unreadable chromatogram {id:?}");
         }
         if let Some(id) = self.chromatogram_ions.keys().next() {
-            bail!("unmatched selected ions in chromatogram {id:?}");
+            log::warn!("unmatched selected ions in unreadable chromatogram {id:?}");
         }
-        Ok(())
     }
 
     /// The products of spectra never taken (spectra after a `MZPC_MAX_SPECTRA` cap, or one
@@ -223,7 +222,7 @@ impl Captured {
 }
 
 /// Capture product windows, precursor mobility terms and selected ions in one streamed XML pass.
-pub fn read(path: &Path) -> Result<Captured> {
+pub fn read(path: &Path, chromatograms: Option<&mzdata::io::OffsetIndex>) -> Result<Captured> {
     let mentioned = crate::imaging::file_mentions(path, [
         "productList", "selectedIonList", "MS:1004014", "MS:1004015", "MS:1004016",
     ]).with_context(|| format!("reading {}", path.display()))?;
@@ -231,7 +230,23 @@ pub fn read(path: &Path) -> Result<Captured> {
         return Ok(Captured::default());
     }
     let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    parse(BufReader::new(file))
+    let mut input = BufReader::new(file);
+    let mut groups = BTreeMap::new();
+    let (mut captured, damaged_chromatogram_list) = parse_xml(&mut input, &mut groups, false)?;
+    if damaged_chromatogram_list && let Some(index) = chromatograms {
+        // Retry each indexed chromatogram independently. The recovered offsets
+        // let valid traces after a broken trace keep their metadata too.
+        captured.chromatogram_ions.clear();
+        captured.chromatogram_windows.clear();
+        for (_, &offset) in index.iter() {
+            input.seek(SeekFrom::Start(offset))?;
+            if let Ok((metadata, false)) = parse_xml(&mut input, &mut groups, true) {
+                captured.chromatogram_ions.extend(metadata.chromatogram_ions);
+                captured.chromatogram_windows.extend(metadata.chromatogram_windows);
+            }
+        }
+    }
+    Ok(captured)
 }
 
 /// Where the pass stands inside a spectrum's product list.
@@ -241,7 +256,16 @@ struct Open {
     in_window: bool,
 }
 
+#[cfg(test)]
 fn parse(input: impl io::BufRead) -> Result<Captured> {
+    parse_xml(input, &mut BTreeMap::new(), false).map(|(captured, _)| captured)
+}
+
+fn parse_xml(
+    input: impl io::BufRead,
+    groups: &mut BTreeMap<String, Vec<ProductParameter>>,
+    one_chromatogram: bool,
+) -> Result<(Captured, bool)> {
     let mut reader = quick_xml::Reader::from_reader(input);
     let mut buf = Vec::new();
     let mut out = Captured::default();
@@ -249,16 +273,20 @@ fn parse(input: impl io::BufRead) -> Result<Captured> {
     let mut spectrum: Option<(usize, String)> = None;
     let mut position = 0usize;
     let mut list: Option<(Vec<Window>, Open)> = None;
-    let mut groups: BTreeMap<String, Vec<ProductParameter>> = BTreeMap::new();
     let mut group: Option<String> = None;
     let mut next_precursor = 0;
     let mut precursor = None;
     let mut chromatogram: Option<String> = None;
+    let mut in_chromatograms = false;
     let mut precursor_window = false;
     let mut ions = Vec::new();
     let mut ion = None;
     loop {
-        let event = reader.read_event_into(&mut buf).context("parsing the source's spectrum product lists")?;
+        let event = match reader.read_event_into(&mut buf) {
+            Ok(event) => event,
+            Err(_) if in_chromatograms && !one_chromatogram => return Ok((out, true)),
+            Err(err) => return Err(err).context("parsing the source's precursor and product metadata"),
+        };
         let (e, empty) = match &event {
             Event::Start(e) => (Some(e.clone()), false),
             Event::Empty(e) => (Some(e.clone()), true),
@@ -286,6 +314,9 @@ fn parse(input: impl io::BufRead) -> Result<Captured> {
                         ions.clear();
                     }
                     b"chromatogram" => {
+                        if one_chromatogram {
+                            return Ok((out, false));
+                        }
                         chromatogram = None;
                         next_precursor = 0;
                     }
@@ -305,13 +336,13 @@ fn parse(input: impl io::BufRead) -> Result<Captured> {
                             open.in_window = false;
                         }
                     }
-                    b"run" => return Ok(out),
+                    b"run" => return Ok((out, one_chromatogram)),
                     _ => {}
                 }
                 buf.clear();
                 continue;
             }
-            Event::Eof => return Ok(out),
+            Event::Eof => return Ok((out, one_chromatogram || in_chromatograms)),
             _ => {
                 buf.clear();
                 continue;
@@ -337,6 +368,7 @@ fn parse(input: impl io::BufRead) -> Result<Captured> {
                     spectrum = None;
                 }
             }
+            b"chromatogramList" if !empty => in_chromatograms = true,
             b"chromatogram" if !empty => chromatogram = value(&e, b"id"),
             b"precursor" if spectrum.is_some() || chromatogram.is_some() => {
                 precursor = (!empty).then_some(next_precursor);
@@ -393,7 +425,7 @@ fn parse(input: impl io::BufRead) -> Result<Captured> {
                 if name == b"product" && empty {
                     windows.push(Window::default());
                 } else {
-                    child(id, name, &e, empty, open, &groups)?;
+                    child(id, name, &e, empty, open, groups)?;
                 }
             }
             _ => {}
