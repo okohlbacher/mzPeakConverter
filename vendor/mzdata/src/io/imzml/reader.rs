@@ -825,29 +825,17 @@ impl<
         })?;
         self.imzml_metadata.data_mode = Some(data_mode);
 
-        let uuid = imzml_metadata.uuid.ok_or_else(|| {
-            MzMLParserError::IncompleteElementError(
-                "Missing required imzML UUID (IMS:1000080)".to_string(),
-                MzMLParserState::FileContents,
-            )
-        })?;
-        self.imzml_metadata.uuid = Some(uuid);
-
-        let checksum = imzml_metadata.ibd_checksum.ok_or_else(|| {
-            MzMLParserError::IncompleteElementError(
-                "Missing required imzML IBD checksum".to_string(),
-                MzMLParserState::FileContents,
-            )
-        })?;
-        let checksum_for_log = checksum.clone();
-        self.imzml_metadata.ibd_checksum = Some(checksum);
+        // Older imzML files may lack sidecar provenance. Preserve the declarations
+        // when present so callers can validate them without excluding those files.
+        self.imzml_metadata.uuid = imzml_metadata.uuid;
+        self.imzml_metadata.ibd_checksum = imzml_metadata.ibd_checksum;
         self.imzml_metadata.ibd_checksum_type = imzml_metadata.ibd_checksum_type;
 
         log::debug!(
-            "Parsed imzML metadata - Mode: {:?}, UUID: {}, Checksum: {}",
+            "Parsed imzML metadata - Mode: {:?}, UUID: {:?}, Checksum: {:?}",
             data_mode,
-            uuid,
-            checksum_for_log
+            self.imzml_metadata.uuid,
+            self.imzml_metadata.ibd_checksum
         );
 
         match self.state {
