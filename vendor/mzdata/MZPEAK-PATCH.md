@@ -1,0 +1,13 @@
+# mzdata 0.68.0 source patch
+
+The Rust sources are from the crates.io [mzdata 0.68.0 release](https://crates.io/crates/mzdata/0.68.0), under Apache-2.0. The published package reports tag `v0.68.0` revision `bc286f4fbcfc86945375c5699b440e98b28f17ae` with a dirty checkout. The `.crate` SHA-256 is `2a19eddf13423e487c44d537db1bc31fa42774480925e3fda8864d52ba096d21`. The vendor directory includes the manifest's build targets and the tutorials included by the library.
+
+The 0.68.0 reader replaced its spectrum and chromatogram element dispatch with a shared lookup table. Comparing the 0.67.1 start and end handlers against this table identifies two missing element names. As a result an mzML product and its isolation window disappear on read. The header parser has a separate dispatcher. This patch restores the two mappings in `src/io/mzml/reading_shared.rs`.
+
+```diff
+     b"precursorList" => MzMLParserState::PrecursorList,
++    b"productList" => MzMLParserState::ProductList,
++    b"product" => MzMLParserState::Product,
+```
+
+Remove the Cargo patch once an mzdata release restores these two tags and passes the converter's chromatogram and spectrum product round trips.

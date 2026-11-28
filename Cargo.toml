@@ -14,7 +14,7 @@ path = "src/main.rs"
 # they drift. Versions mirror mzpeak_prototyping's own Cargo.toml (one unified copy).
 arrow = "=60.2.0"
 parquet = { version = "=60.2.0", features = ["encryption"] }
-zip = "=4.1.0"
+zip = "=4.6.1"
 # In-memory Parquet reads for the mzPeak→mzPeak filter path (ChunkReader over an archive member's
 # bytes). Already in the tree transitively (parquet/arrow); declared here so filter.rs can use it.
 bytes = "1"
@@ -94,6 +94,9 @@ netcorehost = "0.18"
 # unwind tables (the converter is a fail-fast batch tool, nothing catches unwinds). Output is
 # byte-identical — these flags change codegen, not behavior. `cargo test` keeps unwind automatically
 # (Cargo forces panic=unwind for the test/bench profiles, so #[should_panic] still works).
+[patch.crates-io]
+mzdata = { path = "vendor/mzdata" }
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

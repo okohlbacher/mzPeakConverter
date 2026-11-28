@@ -262,9 +262,8 @@ mod tests {
         (stated, hex(&Sha1::digest(&doc.as_bytes()[..open])))
     }
 
-    /// What mzdata writes — offsets at the line break before each element, a checksum of something
-    /// else — and what leaves the sink: each offset at its element, the index list's at
-    /// `<indexList`, the checksum that of the bytes before it. Nothing else changes.
+    /// The writer points to each element's leading line break. The sink moves offsets to the
+    /// element starts and hashes the resulting bytes through the opening checksum tag.
     #[test]
     fn the_offsets_and_the_checksum_are_true() {
         let raw = String::from_utf8(raw(12)).unwrap();
@@ -272,7 +271,7 @@ mod tests {
             assert!(raw[at..].starts_with('\n'), "mzdata's offset of {id}: {:?}", &raw[at..at + 20]);
         }
         let (stated, real) = checksum(&raw);
-        assert_ne!(stated, real, "mzdata's checksum is not the file's");
+        assert_eq!(stated, real, "mzdata 0.68 hashes the original bytes through <fileChecksum>");
 
         let doc = fixed(12);
         let index = offsets(&doc);
