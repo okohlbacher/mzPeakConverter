@@ -83,9 +83,35 @@ fn an_mzml_source_s_default_processing_is_extended_by_the_step() {
     assert_eq!(m.spectrum_list_default, Some(Some(ours.clone())));
     assert_eq!(m.chromatogram_list_default, Some(Some(ours.clone())));
     assert_eq!(methods(&m, &ours), [("pwiz".to_string(), Some(2)), ("mzpeak-convert".to_string(), Some(3))]);
-    // The source's redundant references to its own default are left out, so those arrays inherit
-    // the step that extends it; its references to another entry stay.
-    assert!(!m.data_processing_refs.iter().any(|(_, r)| r == "pwiz_processing"), "{:?}", m.data_processing_refs);
+    // The original mzML names an explicit pipeline for both arrays in TIC and SIC. Those
+    // references still name the original step after the lists' default is extended. Only the
+    // arrays of scan 21 lacked processing references in the source and inherit the new default.
+    let check_scopes = |path: &Path| {
+        let text = std::fs::read_to_string(path).unwrap();
+        let reference = |tag: &str| tag.split_once("dataProcessingRef=\"")
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(id, _)| id.to_owned());
+        let pwiz = Some("pwiz_processing");
+        let compass = Some("CompassXtract_x0020_processing");
+        for (kind, id, entity, array) in [
+            ("spectrum", "scan=19", None, compass),
+            ("spectrum", "scan=20", None, compass),
+            ("spectrum", "scan=21", None, None),
+            ("spectrum", "sample=1 period=1 cycle=22 experiment=1", None, compass),
+            ("chromatogram", "tic", compass, pwiz),
+            ("chromatogram", "sic", None, pwiz),
+        ] {
+            let (_, observation) = text.split_once(&format!(r#"<{kind} id="{id}""#)).unwrap();
+            let (start, body) = observation.split_once('>').unwrap();
+            assert_eq!(reference(start).as_deref(), entity, "{id}: {start}");
+            let (body, _) = body.split_once(&format!("</{kind}>")).unwrap();
+            let arrays: Vec<_> = body.lines().filter(|line| line.contains("<binaryDataArray "))
+                .map(reference).collect();
+            let arrays: Vec<_> = arrays.iter().map(Option::as_deref).collect();
+            assert_eq!(arrays, [array, array], "{id}");
+        }
+    };
+    check_scopes(&once);
 
     let twice = dir.join("twice.mzML");
     convert(&once, &twice, &["--to", "mzml"], &[]);
@@ -94,6 +120,7 @@ fn an_mzml_source_s_default_processing_is_extended_by_the_step() {
     assert_ne!(ours, again);
     assert_eq!(dp_ids(&m), [again.as_str(), ours.as_str(), "CompassXtract_x0020_processing", "pwiz_processing"]);
     assert_eq!(m.spectrum_list_default, Some(Some(again.clone())));
+    check_scopes(&twice);
     assert_eq!(
         methods(&m, &again),
         [("pwiz".to_string(), Some(2)), ("mzpeak-convert".to_string(), Some(3)), ("mzpeak-convert".to_string(), Some(4))]
