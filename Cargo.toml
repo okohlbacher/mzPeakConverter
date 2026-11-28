@@ -2,7 +2,7 @@
 name = "mzpeak-convert"
 version = "0.19.0-rc.8"
 edition = "2024"
-# MSRV floor: 1.88 (time 0.3.55 / serde_with 3.22 via mzdata 0.66; was 1.87 from mzpeak_prototyping).
+# MSRV floor: 1.88 for Arrow/Parquet and the RustCrypto digests.
 rust-version = "1.88"
 
 [[bin]]
@@ -19,7 +19,7 @@ zip = "=4.1.0"
 # bytes). Already in the tree transitively (parquet/arrow); declared here so filter.rs can use it.
 bytes = "1"
 libloading = "0.8"   # vendor native-DLL loading (Bruker BAF, Waters MassLynx); cross-platform compile
-mzdata = { version = "=0.67.1", features = ["imzml", "serde", "bruker_tdf", "thermo", "nalgebra", "zstd", "numpress", "cv"] }
+mzdata = { version = "=0.68.0", features = ["imzml", "serde", "bruker_tdf", "thermo", "nalgebra", "zstd", "numpress", "cv"] }
 # The chromatogram index of an mzML that has none (src/main.rs `scan_chromatogram_index`): the
 # same tokenizer and attribute decoding mzdata reads the elements with, and already in the tree
 # through it. A caret requirement so it resolves to whatever 0.41 mzdata links, never a second copy.
@@ -33,7 +33,8 @@ mzpeak_prototyping = { path = "vendor/mzpeak_prototyping", default-features = fa
 
 # Native Bruker TDF integer-TOF reads for the lossless ims-compact path (same crate mzdata wraps,
 # so we read the raw u32 TOF bins mzdata's API discards). Pinned to mzdata's transitive version.
-timsrust = "=0.4.1"
+# Only the TDF reader is needed; miniTDF pulls in a second Arrow/Parquet stack.
+timsrust = { version = "=0.4.1", default-features = false, features = ["tdf"] }
 # Bruker TSF (line-spectra timsTOF/MALDI): mzdata can't read TSF, and timsrust-tsf 0.1.4 pulls a
 # rusqlite/libsqlite3-sys that conflicts with mzdata's. So we read the TSF SQLite + zstd-chunked
 # tsf_bin directly (ported from BRFP), reusing the versions mzdata already links (one native lib).
@@ -42,7 +43,7 @@ timsrust = "=0.4.1"
 # exactly one rusqlite/libsqlite3-sys in the tree (shared with mzdata + timsrust), so the feature
 # unifies cleanly with no duplicate-symbol risk.
 rusqlite = { version = "0.31", features = ["bundled", "backup"] }
-zstd = "0.12"
+zstd = "0.13.3"
 serde = { version = "1", features = ["derive"] }
 # float_roundtrip: an index that is parsed and written again (the `.mzpeak` -> `.mzpeak` rewrite) must
 # carry its numbers exactly; the default parser can be one unit in the last place off.
@@ -52,21 +53,18 @@ serde_yaml = "0.9"
 flate2 = "1"
 # Direct access to Thermo scan-trailer bags (FAIMS CV, injection time, charge, …) which mzdata's
 # spectrum API doesn't surface, including the `MS<n> Isolation Width` that decides whether a precursor
-# window is kept (src/thermo_isolation.rs). NOT the copy mzdata wraps: mzdata 0.66.6 depends on
-# thermorawfilereader 0.8.0 (dotnetrawfilereader-sys 0.8.0), which builds every spectrum and its
-# isolation window, while this pin resolves to 0.7.2 (sys 0.7.3) and serves only the trailer and
-# status-log facets. Cargo.lock holds both, and a Thermo run boots both .NET bundles. The features are
-# the same, so pinning mzdata's version here would make it one copy.
-thermorawfilereader = { version = "=0.7.2", features = ["net8_0", "nethost-download"] }
+# window is kept (src/thermo_isolation.rs). Match mzdata's exact pin so both paths
+# share the same .NET bundle.
+thermorawfilereader = { version = "=0.8.0", features = ["net8_0", "nethost-download"] }
 
 # Optical-image first-IFD dimension reads (dimensions-only, no codecs) for --image embedding.
 # Pinned to match the mzML2mzPeak prototype exactly.
 tiff = { version = "=0.11.3", default-features = false }
 # SHA-256 over embedded optical-image / SDRF bytes (bounded streamed pass). Already in the tree
 # transitively; declared explicitly here so the embed_aux module can depend on it directly.
-sha2 = "0.10"
-sha1 = "0.10"   # MS:1000569 source-file digest (msconvert parity); already in the lock via mzdata
-md-5 = "0.10"   # an imzML's `.ibd` checksum stated as MD5 (IMS:1000090); RustCrypto, like sha1/sha2
+sha2 = "0.11"
+sha1 = "0.11"   # MS:1000569 source-file digest (msconvert parity); already in the lock via mzdata
+md-5 = "0.11"   # an imzML's `.ibd` checksum stated as MD5 (IMS:1000090); RustCrypto, like sha1/sha2
 
 # RFC 3339 parsing for the Bruker acquisition timestamp -> run.start_time. Already in the tree via
 # mzdata; declared here so main.rs can use it directly.
@@ -78,7 +76,10 @@ rayon = "1"
 anyhow = "1"
 log = "0.4"
 env_logger = "0.11"
-cfb = "0.14"
+cfb = "0.16"
+
+[dev-dependencies]
+hex = "0.4.3"
 
 # Vendor-SDK readers are compiled in automatically on the platforms where the proprietary vendor
 # libraries exist (see the cfg-gated modules in src/main.rs) — no opt-in feature, "on by default

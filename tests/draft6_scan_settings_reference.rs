@@ -325,7 +325,7 @@ fn run_parameters_and_legacy_scan_settings_survive_rewrite_and_mzml_export() {
         let observed = after.split_once('<').unwrap().0;
         assert_eq!(
             observed,
-            format!("{:x}", Sha1::digest(format!("{before}<fileChecksum>")))
+            hex::encode(Sha1::digest(format!("{before}<fileChecksum>")))
         );
         let reimport = dir.join(format!("reimport-{i}.mzpeak"));
         convert(&xml, &reimport, &[]);

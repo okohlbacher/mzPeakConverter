@@ -145,7 +145,7 @@ fn nullable_point_coordinates_are_decoded_before_range_filtering() {
         zip.write_all(&bytes).unwrap();
         files.push(
             json!({"name":name,"entity_type":"spectrum","data_kind":kind,
-            "checksum":format!("{:x}",Sha512::digest(&bytes)),"column_mapping":mapping}),
+            "checksum":hex::encode(Sha512::digest(&bytes)),"column_mapping":mapping}),
         );
     }
     zip.start_file("mzpeak_index.json", options).unwrap();

@@ -99,8 +99,8 @@ fn indexed_mzml(mzml: &str) -> String {
          <index name=\"chromatogram\"><offset idRef=\"source-trace\">{chromatogram_at}</offset></index>\
          </indexList><indexListOffset>{index_at}</indexListOffset><fileChecksum>"
     ));
-    let checksum = Sha1::digest(doc.as_bytes());
-    doc.push_str(&format!("{checksum:x}</fileChecksum></indexedmzML>"));
+    let checksum = hex::encode(Sha1::digest(doc.as_bytes()));
+    doc.push_str(&format!("{checksum}</fileChecksum></indexedmzML>"));
     doc
 }
 

@@ -256,7 +256,7 @@ fn legacy(archive: &Path, target: &Path, f: fn(&StructArray) -> StructArray) {
             let mut index: serde_json::Value = serde_json::from_slice(&data).unwrap();
             for file in index["files"].as_array_mut().unwrap() {
                 if file["name"] == PRECURSORS && file.get("checksum").is_some() {
-                    file["checksum"] = format!("{:x}", Sha512::digest(&facet)).into();
+                    file["checksum"] = hex::encode(Sha512::digest(&facet)).into();
                 }
             }
             data = serde_json::to_vec(&index).unwrap();

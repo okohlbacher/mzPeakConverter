@@ -110,7 +110,7 @@ fn rewrite(source: &[u8], missing_scale: &[u8], valid_producer: bool, path: &Pat
                 .iter_mut()
                 .find(|f| f["name"] == FACET)
                 .unwrap();
-            facet["checksum"] = json!(format!("{:x}", Sha512::digest(missing_scale)));
+            facet["checksum"] = json!(hex::encode(Sha512::digest(missing_scale)));
             let metadata = &mut index["metadata"];
             metadata["run"]["default_data_processing_id"] = json!("original");
             metadata["data_processing_method_list"] = json!([{
