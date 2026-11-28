@@ -1,8 +1,10 @@
-//! Opt-in intensity precision reduction, preserving the floating-point column types.
+//! Opt-in intensity precision reduction, with lossless storage of the rounded values.
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use mzdata::spectrum::MultiLayerSpectrum;
 use mzdata::spectrum::bindata::{ArrayType, BinaryDataArrayType};
+use mzpeak_prototyping::peak_series::{BufferContext, BufferName, INTENSITY_UNITS};
+use mzpeak_prototyping::writer::MzPeakWriterBuilder;
 
 pub const PREFIX: &str = "intensity-rel:";
 
@@ -48,9 +50,17 @@ impl Precision {
             .filter(|arrays| arrays.get(&ArrayType::MZArray).is_some())
             .and_then(|arrays| arrays.get_mut(&ArrayType::IntensityArray))
         {
+            if matches!(
+                array.dtype,
+                BinaryDataArrayType::Float32 | BinaryDataArrayType::Float64
+            ) {
+                array.decode_and_store()?;
+                if !array.data.len().is_multiple_of(array.dtype.size_of()) {
+                    bail!("intensity array ends with an incomplete value");
+                }
+            }
             match array.dtype {
                 BinaryDataArrayType::Float32 if self.bits < 23 => {
-                    array.decode_and_store()?;
                     for bytes in array.data.chunks_exact_mut(4) {
                         let value = u32::from_le_bytes((&*bytes).try_into().unwrap());
                         let rounded = round(value as u64, self.bits, 23, 8) as u32;
@@ -59,7 +69,6 @@ impl Precision {
                     }
                 }
                 BinaryDataArrayType::Float64 if self.bits < 52 => {
-                    array.decode_and_store()?;
                     for bytes in array.data.chunks_exact_mut(8) {
                         let value = u64::from_le_bytes((&*bytes).try_into().unwrap());
                         let rounded = round(value, self.bits, 52, 11);
@@ -89,6 +98,24 @@ impl Precision {
         *intensity = f32::from_bits(rounded);
         bits != rounded
     }
+}
+
+/// Float32 arrays widen exactly. Reserving Float64 for either sampled width also covers a
+/// Float64 intensity array that first occurs after the writer's schema sample.
+pub fn preserve_float_width(mut builder: MzPeakWriterBuilder) -> MzPeakWriterBuilder {
+    for unit in INTENSITY_UNITS {
+        let source = BufferName::new(
+            BufferContext::Spectrum,
+            ArrayType::IntensityArray,
+            BinaryDataArrayType::Float32,
+        )
+        .with_unit(unit);
+        let destination = source.clone().with_dtype(BinaryDataArrayType::Float64);
+        builder = builder
+            .add_spectrum_array_override(source.clone(), destination.clone())
+            .add_spectrum_peak_array_override(source, destination);
+    }
+    builder
 }
 
 /// Round to nearest, ties to even. Keep subnormals (a fixed-bit rounding has no relative bound

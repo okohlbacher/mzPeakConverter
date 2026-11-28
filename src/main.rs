@@ -4810,7 +4810,7 @@ fn convert_file_tof_grid(
         .chain(std::iter::once(transformations_block(&applied)))
         .chain(std::iter::once(lane_fidelity))
         .collect();
-    finish_archive(writer, tmp_guard, output, input, vendor, Some(AuxInputs { images, sdrf }), &index_blocks)
+    finish_archive(writer, tmp_guard, output, input, vendor, Some(AuxInputs { images, sdrf }), &index_blocks, None)
 }
 
 /// Chunk width for grid-encoded facets whose model is per spectrum: one chunk per spectrum.
@@ -5470,7 +5470,7 @@ fn convert_agilent_grid(
         .chain(std::iter::once(transformations_block(&applied)))
         .collect();
     // No aux: this lane has no `--image`/`--sdrf` parameters (`run` refuses both here).
-    finish_archive(writer, tmp_guard, output, input, vendor, None, &index_blocks)
+    finish_archive(writer, tmp_guard, output, input, vendor, None, &index_blocks, None)
 }
 
 /// Integer counts as the Float32 intensity column stores them, counting the values it cannot hold
@@ -5980,10 +5980,13 @@ fn convert_file(
     if lattice {
         builder = builder.add_peak_grid_policies(lattice_fit_grid_policy());
     }
+    if precision.is_some() {
+        builder = intensity_precision::preserve_float_width(builder);
+    }
     builder = builder.sample_array_types_from_spectrum_source(&mut reader);
-    builder = if lossless() {
-        // `--lossless` writes a centroid spectrum's own arrays (see the write loop), so the peak
-        // facet's columns take the binary types the file declares, from the same arrays.
+    builder = if lossless() || precision.is_some() {
+        // Use the declared arrays for an exact or bounded conversion. A centroid peak set holds
+        // Float32 intensities even when the raw mzML arrays are Float64.
         builder.sample_array_types_for_peaks_from_spectra(probes.iter().cloned().map(without_peak_sets))
     } else {
         builder.sample_array_types_for_peaks_from_spectrum_source(&mut reader)
@@ -6213,7 +6216,7 @@ fn convert_file(
         if scan_lane {
             require_typed_arrays(&entry)?;
         }
-        if lossless() {
+        if lossless() || precision.is_some() {
             entry = without_peak_sets(entry);
         }
         if let Some(c) = thermo_centroids.as_mut() {
@@ -6586,7 +6589,7 @@ fn convert_file(
         })))
         .chain(std::iter::once(source_tally.block()))
         .collect();
-    finish_archive(writer, tmp_guard, output, input, vendor, Some(AuxInputs { images, sdrf }), &index_blocks)
+    finish_archive(writer, tmp_guard, output, input, vendor, Some(AuxInputs { images, sdrf }), &index_blocks, precision)
 }
 
 /// The per-frame point account of a TDF read through mzdata's reader
@@ -8145,7 +8148,7 @@ where
         .chain(maldi_blocks)
         .collect();
     // No aux: `--image`/`--sdrf` are refused on the ims-compact lane (`run`).
-    finish_archive(writer, tmp_guard, output, input, vendor, None, &index_blocks)
+    finish_archive(writer, tmp_guard, output, input, vendor, None, &index_blocks, None)
 }
 
 /// Native (timsrust) ims-compact: pure-Rust decoder, default for Bruker TDF.
@@ -8356,6 +8359,7 @@ fn finish_archive(
     vendor: Option<&vendor::VendorPolicy>,
     aux: Option<AuxInputs<'_>>,
     index_blocks: &[(String, serde_json::Value)],
+    precision: Option<intensity_precision::Precision>,
 ) -> Result<()> {
     // The lane's block, its intensity counts resolved against the type each facet's intensity
     // column has in the writer's schema: a spectrum whose array is of another type was cast into it.
@@ -8390,6 +8394,12 @@ fn finish_archive(
         declare(&mut declared, fidelity::DELTA_ULP);
     }
     let (rounded, narrowed) = fidelity::intensities_changed(lane_fidelity);
+    if precision.is_some() && (rounded > 0 || narrowed > 0) {
+        bail!(
+            "--intensity-rel-error cannot preserve the spectrum intensity types in {}; the writer's              output type would round or narrow {} source values independently of the requested              bound. Use --lossless if possible, or normalize the mzML intensity types and retry.",
+            input.display(), rounded + narrowed
+        );
+    }
     if rounded > 0 {
         log::warn!(
             "{rounded} intensities are stored as the nearest float32 of a source value no float32 holds \
@@ -8437,6 +8447,7 @@ fn finish_archive(
             Some(block)
         }
         Err(e) if lossless() => return Err(e.context("--lossless: reading the written signal back")),
+        Err(e) if precision.is_some() => return Err(e.context("--intensity-rel-error: reading the written signal back")),
         Err(e) => {
             log::warn!("fidelity index block not written: {e:#}");
             None
@@ -9297,7 +9308,7 @@ fn convert_sciex_grid(
     // A `.wiff` is a FILE: `vendor::embed_into_archive` walks a vendor DIRECTORY, so this lane has
     // no side-files to embed and passes no policy (hence the `_vendor` parameter). No aux either —
     // `--image`/`--sdrf` are refused on the native lanes (`run`).
-    finish_archive(writer, tmp_guard, output, input, None, None, &index_blocks)
+    finish_archive(writer, tmp_guard, output, input, None, None, &index_blocks, None)
 }
 
 /// Build a gridded SCIEX spectrum: the grid values with the per-spectrum `MS:1003825` model attached
@@ -9886,7 +9897,7 @@ fn convert_vendor_reader_tallied<S: Into<VendorSpectrum>>(
     index_blocks.push(transformations_block(&applied));
     index_blocks.push(source_tally.block());
     // No aux: `--image`/`--sdrf` are refused on the native vendor lanes (`run`).
-    finish_archive(writer, tmp_guard, output, input, vendor, None, &index_blocks)?;
+    finish_archive(writer, tmp_guard, output, input, vendor, None, &index_blocks, None)?;
     Ok(tally)
 }
 
