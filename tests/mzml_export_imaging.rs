@@ -389,3 +389,100 @@ fn an_imaging_archive_without_the_vocabulary_in_its_cv_list_still_declares_it() 
     assert!(!header.contains("<scanSettingsList"), "{header}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn metre_geometry_is_stored_with_equivalent_micrometre_values() {
+    let dir = scratch("metre-geometry");
+    let fixture = std::fs::read_to_string(format!("{IMZML}.imzML")).unwrap();
+    let terms = ["IMS:1000044", "IMS:1000045", "IMS:1000046", "IMS:1000047"];
+    let case_inputs = [
+        ([Some(("0.0003", "UO:0000008", "micrometer")), Some(("0.0003", "UO:0000017", "metre")), Some(("100", "UO:0000017", "micrometer")), Some(("0.0001", "UO:0000008", "meter"))], [Some(300.), Some(300.), Some(100.), Some(100.)], 3),
+        ([Some(("0.0003", "UO:0000008", "meter")), Some(("300", "UO:0000017", "micrometer")), Some(("0.00000001", "UO:0000008", "metre")), None], [Some(300.), Some(300.), Some(100.), Some(100.)], 3),
+        ([Some(("0.0003", "UO:0000008", "micrometer")), Some(("0.0003", "UO:0000008", "meter")), None, None], [Some(300.), Some(300.), None, None], 2),
+        ([None, None, Some(("0.0001", "UO:0000008", "meter")), Some(("0.0001", "UO:0000008", "metre"))], [None, None, Some(100.), Some(100.)], 2),
+        ([None, None, Some(("5e-324", "UO:0000008", "meter")), Some(("5e-324", "UO:0000008", "metre"))], [None, None, Some(f64::from_bits(1) * 1e6), Some(f64::from_bits(1) * 1e6)], 2),
+        ([Some(("3", "UO:0000017", "micrometer")), Some(("300", "UO:0000017", "micrometer")), Some(("1", "UO:0000017", "micrometer")), None], [Some(3.), Some(300.), Some(1.), Some(1.)], 0),
+    ];
+    for (case, (inputs, expected, count)) in case_inputs.into_iter().enumerate() {
+        let source = dir.join(format!("{case}.imzML"));
+        std::fs::copy(format!("{IMZML}.ibd"), source.with_extension("ibd")).unwrap();
+        let mut xml = fixture.clone();
+        for (accession, input) in terms.into_iter().zip(inputs) {
+            let original = tags(&xml, "cvParam").into_iter().find(|t| attr(t, "accession") == Some(accession)).unwrap();
+            let updated = input.map_or_else(String::new, |(value, unit, name)| format!(
+                "<cvParam cvRef=\"IMS\" accession=\"{accession}\" name=\"{}\" value=\"{value}\" unitCvRef=\"UO\" unitAccession=\"{unit}\" unitName=\"{name}\"/>",
+                attr(original, "name").unwrap(),
+            ));
+            xml = xml.replacen(original, &updated, 1);
+        }
+        std::fs::write(&source, xml).unwrap();
+        let archive = source.with_extension("mzpeak");
+        let direct = source.with_extension("mzML");
+        let replay = source.with_extension("replay.mzML");
+        convert(&source, &archive);
+        convert(&source, &direct);
+        convert(&archive, &replay);
+
+        for file in [direct, replay] {
+            let doc = text(&file);
+            let grid = tags(inside(&doc, "scanSettingsList").unwrap(), "cvParam");
+            for (term, expected) in terms.into_iter().zip(expected) {
+                let row = grid.iter().find(|tag| attr(tag, "accession") == Some(term));
+                assert_eq!(row.map(|tag| (attr(tag, "value").unwrap().parse::<f64>().unwrap(), attr(tag, "unitAccession").unwrap())),
+                    expected.map(|value| (value, "UO:0000017")), "{case}: {term}, {}", file.display());
+            }
+        }
+
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&archive).unwrap()).unwrap();
+        let index: serde_json::Value = serde_json::from_reader(zip.by_name("mzpeak_index.json").unwrap()).unwrap();
+        let meta = &index["metadata"];
+        let grid = meta["scan_settings_list"][0]["parameters"].as_array().unwrap();
+        for (term, expected) in terms.into_iter().zip(expected) {
+            let row = grid.iter().find(|p| p["accession"] == term);
+            assert_eq!(row.map(|p| (p["value"].as_f64().or_else(|| p["value"].as_str()?.parse().ok()).unwrap(), p["unit"].as_str().unwrap())),
+                expected.map(|value| (value, "UO:0000017")), "{case}: {term}, {}", archive.display());
+        }
+        let row = &meta["imaging_pixel_size"][0];
+        let records = row["length_unit_rescales"].as_array().unwrap();
+        assert_eq!(records.len(), count, "{case}: {row}");
+        for record in records {
+            assert_eq!(record["interpreted_unit_accession"], "UO:0000008");
+            let source = terms.iter().position(|term| record["source_accession"] == *term).unwrap();
+            let (value, unit, name) = inputs[source].unwrap();
+            assert_eq!(record["source_value"], value);
+            assert_eq!(record["source_unit_accession"], unit);
+            assert_eq!(record["source_unit_name"], name);
+        }
+        if count == 0 {
+            assert!(row["detail"].as_str().unwrap().contains("source dimension is undetermined"));
+        } else {
+            assert!(row["transformations"].as_array().unwrap().iter().any(|t| t == "imzml:length-unit-rescaled-to-micrometer"));
+            assert!(!row["transformations"].as_array().unwrap().iter().any(|t| t == "imzml:unit-accession-replaced-by-name"));
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn unrepresentable_metre_geometry_errors_before_either_output_is_published() {
+    let dir = scratch("metre-overflow");
+    let fixture = std::fs::read_to_string(format!("{IMZML}.imzML")).unwrap();
+    for (case, accession) in ["IMS:1000044", "IMS:1000046"].into_iter().enumerate() {
+        let original = tags(&fixture, "cvParam").into_iter().find(|t| attr(t, "accession") == Some(accession)).unwrap();
+        let replacement = original
+            .replace(&format!("value=\"{}\"", attr(original, "value").unwrap()), "value=\"1e304\"")
+            .replace("UO:0000017", "UO:0000008")
+            .replace("micrometer", "meter");
+        let source = dir.join(format!("{case}.imzML"));
+        std::fs::write(&source, fixture.replacen(original, &replacement, 1)).unwrap();
+        std::fs::copy(format!("{IMZML}.ibd"), source.with_extension("ibd")).unwrap();
+        for ext in ["mzML", "mzpeak"] {
+            let output = source.with_extension(ext);
+            let result = Command::new(env!("CARGO_BIN_EXE_mzpeak-convert")).args([source.as_os_str(), "-o".as_ref(), output.as_os_str()]).output().unwrap();
+            assert!(!result.status.success() && !output.exists(), "invalid {accession} published as {ext}");
+            let error = String::from_utf8_lossy(&result.stderr);
+            assert!(error.contains(&format!("{accession} value \"1e304\" in UO:0000008 cannot be stored as a finite micrometre value")), "{error}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

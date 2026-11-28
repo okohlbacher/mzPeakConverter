@@ -6,7 +6,8 @@
 //!   until 2017). [`pixel_size_fixes`] applies the issue author's rule: x and y with a unit are kept;
 //!   x and y without one are taken as micrometre; a single value is tested against pixel count and
 //!   extent — an area when `√value × count = extent` (written as its square root), a length when
-//!   `value × count = extent` — and anything else is dropped. A lone `IMS:1000046` the rule keeps
+//!   `value × count = extent` — and anything else is dropped. At a same-size area/length tie,
+//!   the square-root calculation is used and the source dimension stays undetermined. A lone `IMS:1000046` the rule keeps
 //!   is also written as `IMS:1000047`: the vocabulary defines it as the y size too when no
 //!   `IMS:1000047` is stated. Nothing changes silently: every change of a value or a unit becomes
 //!   a `transformations` entry and a row of the `imaging_pixel_size` index block. The vocabulary's
@@ -1114,15 +1115,21 @@ pub fn read_scan_settings_from(input: impl BufRead) -> Result<Vec<RawSettings>> 
 
 /// The canonical name of a length unit accession, for the accession/name check, and its size in µm,
 /// for the pixel-size test.
+const LENGTH_UNITS: [(&str, &str, f64); 5] = [
+    ("UO:0000008", "meter", 1e6),
+    ("UO:0000015", "centimeter", 1e4),
+    ("UO:0000016", "millimeter", 1e3),
+    ("UO:0000017", "micrometer", 1.0),
+    ("UO:0000018", "nanometer", 1e-3),
+];
+const LENGTH_UNIT_RESCALED: &str = "imzml:length-unit-rescaled-to-micrometer";
+
 fn length_unit(accession: &str) -> Option<(&'static str, f64)> {
-    Some(match accession {
-        "UO:0000008" => ("meter", 1e6),
-        "UO:0000015" => ("centimeter", 1e4),
-        "UO:0000016" => ("millimeter", 1e3),
-        "UO:0000017" => ("micrometer", 1.0),
-        "UO:0000018" => ("nanometer", 1e-3),
-        _ => return None,
-    })
+    LENGTH_UNITS.iter().find(|(a, _, _)| *a == accession).map(|(_, name, size)| (*name, *size))
+}
+
+fn typed_unit(accession: &str) -> Unit {
+    accession.parse().ok().map(|curie| Unit::from_curie(&curie)).unwrap_or(Unit::Unknown)
 }
 
 fn normalized_unit_name(name: &str) -> String {
@@ -1131,8 +1138,12 @@ fn normalized_unit_name(name: &str) -> String {
 
 /// The unit name is the first length interpretation tried by the imzML pixel-size rule.
 fn written_unit(q: &RawParam) -> Option<String> {
-    let by_name = q.unit_name.as_deref().and_then(|n| Unit::from_name(n).to_curie());
-    by_name.map(|c| c.to_string()).or_else(|| q.unit_accession.clone())
+    q.unit_name.as_deref().and_then(|name| {
+        let normalized = normalized_unit_name(name);
+        LENGTH_UNITS.iter().find(|(_, canonical, _)| *canonical == normalized)
+            .map(|(accession, _, _)| accession.to_string())
+            .or_else(|| Unit::from_name(name).to_curie().map(|c| c.to_string()))
+    }).or_else(|| q.unit_accession.clone())
 }
 
 /// One way of reading a param's unit as a length: the unit's canonical name, its size in µm,
@@ -1163,6 +1174,18 @@ fn readings(q: &RawParam) -> Vec<Reading> {
     out
 }
 
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+struct LengthRescale {
+    source_accession: String,
+    source_value: String,
+    source_unit_accession: Option<String>,
+    source_unit_name: Option<String>,
+    interpreted_unit_accession: String,
+    written_accession: String,
+    written_value: f64,
+    written_unit_accession: &'static str,
+}
+
 /// What the pixel-size rule did to one `<scanSettings>`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PixelSizeFix {
@@ -1190,7 +1213,8 @@ pub struct PixelSizeFix {
     /// [`check_written_units`] replaces it by the unit the writer's param actually carries.
     pub write_units: Vec<Option<String>>,
     /// Extent units supported by the same count and size equation.
-    pub extent_units: Vec<(String, Unit)>,
+    pub extent_units: Vec<(String, Unit, Option<f64>)>,
+    length_unit_rescales: Vec<LengthRescale>,
     /// Unit accession/name disagreements seen on the pixel-size and extent params.
     pub unit_mismatches: Vec<String>,
     /// `(param accession, stated unit accession)` of those params, to compare with what was written.
@@ -1212,15 +1236,17 @@ const PIXEL_NAMES: [(&str, &str); 2] = [(PIXEL_X, "pixel size (x)"), (PIXEL_Y, "
 const AXES: [(&str, &str); 2] = [("IMS:1000042", "IMS:1000044"), ("IMS:1000043", "IMS:1000045")];
 
 fn approx(a: f64, b: f64) -> bool {
-    (a - b).abs() <= 1e-6 * a.abs().max(b.abs()).max(1.0)
+    a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-6 * a.abs().max(b.abs()).max(1.0)
 }
 
 /// Interpret the same equation across the stated unit alternatives. A tie
 /// between area and length at the same physical size keeps the area reading.
 fn match_pixel_geometry(
     value: f64, count: f64, extent: f64, pixels: &[Reading], extents: &[Reading], allow_area: bool,
-) -> Result<Option<(Reading, Reading, bool)>, ()> {
-    let mut first = None;
+) -> Result<Option<(Reading, Reading, bool, bool)>, ()> {
+    let mut first: Option<(f64, f64, (Reading, Reading, bool))> = None;
+    let mut dimension_tie = false;
+    let same_size = |a: f64, b: f64| (a - b).abs() <= 8.0 * f64::EPSILON * a.abs().max(b.abs());
     for &er in extents {
         let extent_um = extent * er.size;
         for &pr in pixels {
@@ -1229,20 +1255,103 @@ fn match_pixel_geometry(
             if !approx(pixel_um * count, extent_um) {
                 continue;
             }
-            if let Some((old_pixel, old_extent, _)) = first {
-                if (pixel_um, extent_um) != (old_pixel, old_extent) {
+            // At equal physical size both computations may fit even with the same unit.
+            dimension_tie |= area && same_size(value.sqrt() * pr.size, value * pr.size);
+            if let Some((old_pixel, old_extent, (_, _, old_area))) = first {
+                if !same_size(pixel_um, old_pixel) || !same_size(extent_um, old_extent) {
                     return Err(());
+                }
+                dimension_tie |= area != old_area;
+                if area && !old_area {
+                    first = Some((pixel_um, extent_um, (er, pr, area)));
                 }
             } else {
                 first = Some((pixel_um, extent_um, (er, pr, area)));
             }
         }
     }
-    Ok(first.map(|(_, _, matched)| matched))
+    Ok(first.map(|(_, _, (er, pr, area))| (er, pr, area, dimension_tie)))
 }
 
-/// The rule for one `<scanSettings>`; `None` when it states no pixel size and no mismatch.
-pub fn pixel_size_fix(s: &RawSettings) -> Option<PixelSizeFix> {
+/// Adjudicate physical geometry, then encode length units where the wire has no native unit.
+fn checked_pixel_size_fix(s: &RawSettings) -> Result<Option<PixelSizeFix>> {
+    let Some((mut fix, selected_extents)) = adjudicate_pixel_size(s) else { return Ok(None) };
+    let get = |acc: &str| s.params.iter().find(|p| p.accession == acc);
+    // Without an accepted extent reading, retain the source accession's physical scale.
+    for (_, acc) in AXES {
+        let Some(raw) = get(acc) else { continue };
+        let selected = selected_extents.iter().find(|(a, _)| a == acc).map(|(_, unit)| *unit);
+        let unit = selected.map(str::to_owned).or_else(|| {
+            raw.unit_accession.as_ref().filter(|u| length_unit(u).is_some()).cloned().or_else(|| written_unit(raw))
+        });
+        let Some(unit) = unit.as_deref() else { continue };
+        let typed = typed_unit(unit);
+        if typed == Unit::Unknown {
+            let Some((_, scale)) = length_unit(unit) else { continue };
+            let value = raw.value.trim().parse::<f64>().unwrap_or(f64::NAN) * scale;
+            fix.record_rescale(raw, acc, unit, value)?;
+            fix.extent_units.push((acc.to_string(), Unit::Micrometer, Some(value)));
+        } else if selected.is_some() {
+            fix.extent_units.push((acc.to_string(), typed, None));
+        }
+    }
+    for index in 0..fix.write.len() {
+        let (acc, value, _) = fix.write[index];
+        let Some(raw) = get(acc).or_else(|| get(PIXEL_X)) else { continue };
+        let by_accession = fix.by_accession.contains(&acc);
+        let selected = if by_accession { &raw.unit_accession } else { &fix.write_units[index] };
+        let Some(unit) = selected.clone() else { continue };
+        let Some((_, scale)) = length_unit(&unit).filter(|_| typed_unit(&unit) == Unit::Unknown) else { continue };
+        let written = if by_accession { value } else { value * scale };
+        fix.record_rescale(raw, acc, &unit, written)?;
+        fix.write[index].1 = written;
+        fix.write_units[index] = Some("UO:0000017".into());
+    }
+    Ok(Some(fix).filter(|f| f.single || !f.transformations.is_empty() || !f.unit_mismatches.is_empty() || !f.extent_mismatches.is_empty()))
+}
+
+#[cfg(test)]
+fn pixel_size_fix(s: &RawSettings) -> Option<PixelSizeFix> {
+    checked_pixel_size_fix(s).unwrap()
+}
+
+impl PixelSizeFix {
+    fn record_rescale(&mut self, raw: &RawParam, accession: &str, unit: &str, value: f64) -> Result<()> {
+        if !value.is_finite() {
+            bail!("imzML scan settings {}: {} value {:?} in {unit} cannot be stored as a finite micrometre value", self.settings_id, raw.accession, raw.value);
+        }
+        if self.length_unit_rescales.is_empty() {
+            self.transformations.push(LENGTH_UNIT_RESCALED);
+        }
+        if !self.detail.is_empty() {
+            self.detail.push_str("; ");
+        }
+        self.detail.push_str(&format!(
+            "{accession}={:?} (source unit accession {:?}, name {:?}), interpreted as {unit} and written as {value} micrometer",
+            raw.value, raw.unit_accession, raw.unit_name,
+        ));
+        self.length_unit_rescales.push(LengthRescale {
+            source_accession: raw.accession.clone(),
+            source_value: raw.value.clone(),
+            source_unit_accession: raw.unit_accession.clone(),
+            source_unit_name: raw.unit_name.clone(),
+            interpreted_unit_accession: unit.into(),
+            written_accession: accession.into(),
+            written_value: value,
+            written_unit_accession: "UO:0000017",
+        });
+        Ok(())
+    }
+}
+
+fn selected_extent_unit(reading: Reading) -> Option<&'static str> {
+    if reading.assumed { return None; }
+    LENGTH_UNITS.iter().find(|(_, name, _)| *name == reading.unit).map(|(acc, _, _)| *acc)
+}
+
+type SelectedExtents = Vec<(String, &'static str)>;
+
+fn adjudicate_pixel_size(s: &RawSettings) -> Option<(PixelSizeFix, SelectedExtents)> {
     let get = |acc: &str| s.params.iter().find(|p| p.accession == acc);
     let num = |acc: &str| get(acc).and_then(|p| p.value.trim().parse::<f64>().ok()).filter(|v| v.is_finite());
     let unit_mismatches: Vec<String> = ["IMS:1000044", "IMS:1000045", PIXEL_X, PIXEL_Y]
@@ -1266,7 +1375,7 @@ pub fn pixel_size_fix(s: &RawSettings) -> Option<PixelSizeFix> {
         })
         .collect();
     let (x, y) = (get(PIXEL_X), get(PIXEL_Y));
-    let fix = |case, transformations: Vec<&'static str>, write: Vec<(&'static str, f64, bool)>, detail: String| PixelSizeFix {
+    let fix = |case, transformations: Vec<&'static str>, write: Vec<(&'static str, f64, bool)>, detail: String| (PixelSizeFix {
         settings_id: s.id.clone(),
         case,
         transformations,
@@ -1277,6 +1386,7 @@ pub fn pixel_size_fix(s: &RawSettings) -> Option<PixelSizeFix> {
             .collect(),
         write,
         extent_units: Vec::new(),
+        length_unit_rescales: Vec::new(),
         by_accession: Vec::new(),
         single: false,
         unit_mismatches: unit_mismatches.clone(),
@@ -1284,15 +1394,14 @@ pub fn pixel_size_fix(s: &RawSettings) -> Option<PixelSizeFix> {
         written_units: Vec::new(),
         extent_mismatches: Vec::new(),
         detail,
-    };
+    }, Vec::new());
     // The axis to test a value against: its count and max dimension where the file states both.
     let testable = |(c, e): (&str, &str)| {
         let (count, extent) = (num(c)?, num(e)?);
         (count > 0.0 && extent > 0.0).then_some((count, extent, get(e)?))
     };
     match (x, y) {
-        (None, None) => (!unit_mismatches.is_empty())
-            .then(|| fix("no pixel size stated", vec![], vec![], String::new())),
+        (None, None) => Some(fix("no pixel size stated", vec![], vec![], String::new())),
         (Some(px), Some(py)) => {
             let (Some(vx), Some(vy)) = (num(PIXEL_X), num(PIXEL_Y)) else {
                 return Some(fix("x and y not numeric", vec![DROPPED], vec![], format!("x={:?} y={:?}", px.value, py.value)));
@@ -1312,7 +1421,7 @@ pub fn pixel_size_fix(s: &RawSettings) -> Option<PixelSizeFix> {
             let mut write = Vec::new();
             let mut by_accession = Vec::new();
             let mut extent_mismatches = Vec::new();
-            let mut extent_units = Vec::new();
+            let mut selected_extents = Vec::new();
             let mut details = Vec::new();
             let mut dropped: Option<(&'static str, String)> = None;
             for ((p, v, acc), axis) in [(px, vx, PIXEL_X), (py, vy, PIXEL_Y)].into_iter().zip(AXES) {
@@ -1335,9 +1444,9 @@ pub fn pixel_size_fix(s: &RawSettings) -> Option<PixelSizeFix> {
                     dropped = Some(("x and y: pixel and extent admit multiple physical scales", format!(
                         "{acc}={v} and {}={extent} admit more than one physical pixel and extent scale at count {count}; both sizes dropped", e.accession
                     )));
-                } else if let Ok(Some((er, r, _))) = matched {
-                    if !er.assumed {
-                        extent_units.push((e.accession.clone(), Unit::from_name(er.unit)));
+                } else if let Ok(Some((er, r, _, _))) = matched {
+                    if let Some(unit) = selected_extent_unit(er) {
+                        selected_extents.push((e.accession.clone(), unit));
                     }
                     if r.by_accession {
                         write.push((acc, v * r.size, true));
@@ -1373,9 +1482,8 @@ pub fn pixel_size_fix(s: &RawSettings) -> Option<PixelSizeFix> {
                 (true, false) => "x and y without a unit: micrometre assumed; one read by its unit accession",
             };
             let detail = if transformations.is_empty() { String::new() } else { std::iter::once(format!("x={vx} y={vy}")).chain(details).collect::<Vec<_>>().join("; ") };
-            let f = fix(case, transformations, write, detail);
-            let f = PixelSizeFix { extent_mismatches, extent_units, by_accession, ..f };
-            Some(f).filter(|f| !f.transformations.is_empty() || !f.unit_mismatches.is_empty() || !f.extent_mismatches.is_empty())
+            let (f, _) = fix(case, transformations, write, detail);
+            Some((PixelSizeFix { extent_mismatches, by_accession, ..f }, selected_extents))
         }
         (Some(p), None) | (None, Some(p)) => {
             let acc: &'static str = if p.accession == PIXEL_X { PIXEL_X } else { PIXEL_Y };
@@ -1416,7 +1524,7 @@ pub fn pixel_size_fix(s: &RawSettings) -> Option<PixelSizeFix> {
                 Err(()) => return Some(fix("one value: pixel and extent admit multiple physical scales", vec![DROPPED], vec![],
                     format!("{acc}={v} and {}={extent} admit more than one physical pixel and extent scale at count {count}; size dropped", e.accession))),
             };
-            let Some((er, r, area)) = passed else {
+            let Some((er, r, area, dimension_tie)) = passed else {
                 let eu = extent_tries[0].unit;
                 let note = assumed_length_note([(p, tries[0]), (e, extent_tries[0])]);
                 let both = if tries.len() > 1 { format!("; neither as {} (the unit name) nor as {} (the unit accession)", tries[0].unit, tries[1].unit) } else { String::new() };
@@ -1437,7 +1545,7 @@ pub fn pixel_size_fix(s: &RawSettings) -> Option<PixelSizeFix> {
                 let transformations = if area { vec![AREA_TO_LENGTH, UNIT_FROM_ACCESSION] } else { vec![UNIT_FROM_ACCESSION] };
                 let case = if area { "one value: an area (√value × count = extent), by its unit accession" } else { "one value: a length (value × count = extent), by its unit accession" };
                 let equation = if area { format!("√({v} {vu}²) × {count} = {extent} {eu}") } else { format!("{v} {vu} × {count} = {extent} {eu}") };
-                let f = fix(
+                let (f, _) = fix(
                     case,
                     transformations,
                     kept(length, true),
@@ -1452,8 +1560,8 @@ pub fn pixel_size_fix(s: &RawSettings) -> Option<PixelSizeFix> {
                     // of (µm² → µm, mm² → mm): a stated length unit stays, anything else was
                     // tested as µm² and becomes µm.
                     kept(v.sqrt(), r.assumed),
-                    format!("{acc}={v} as area; √({v} {vu}²) × {count} = {extent} {eu}{note}{also_y}"),
-                )
+                    format!("{acc}={v}; √({v} {vu}²) × {count} = {extent} {eu}{note}{also_y}"),
+                ).0
             } else {
                 // A stated unit stays even when it is no length, as in the two-value case:
                 // micrometre is written only where none is stated.
@@ -1463,10 +1571,15 @@ pub fn pixel_size_fix(s: &RawSettings) -> Option<PixelSizeFix> {
                     if unit_assumed { vec![UNIT_ASSUMED] } else { vec![] },
                     kept(v, unit_assumed),
                     format!("{acc}={v}; {v} {vu} × {count} = {extent} {eu}{note}{also_y}"),
-                )
+                ).0
             };
-            let extent_units = if er.assumed { Vec::new() } else { vec![(e.accession.clone(), Unit::from_name(er.unit))] };
-            Some(PixelSizeFix { single: true, extent_units, ..f })
+            let mut f = PixelSizeFix { single: true, ..f };
+            if dimension_tie {
+                f.case = "one value: area and length give the same physical size";
+                f.detail.push_str(" Both area and length give the same physical size. The square-root calculation was retained. The source dimension is undetermined.");
+            }
+            let extent = selected_extent_unit(er).map(|unit| (e.accession.clone(), unit));
+            Some((f, extent.into_iter().collect()))
         }
     }
 }
@@ -1493,8 +1606,8 @@ impl PixelSizeFix {
 }
 
 /// All fixes for a header.
-pub fn pixel_size_fixes(settings: &[RawSettings]) -> Vec<PixelSizeFix> {
-    settings.iter().filter_map(pixel_size_fix).collect()
+pub fn pixel_size_fixes(settings: &[RawSettings]) -> Result<Vec<PixelSizeFix>> {
+    settings.iter().filter_map(|s| checked_pixel_size_fix(s).transpose()).collect()
 }
 
 /// Apply a fix to the writer's copy of the same `<scanSettings>`: the pixel-size params become
@@ -1533,9 +1646,12 @@ pub fn apply(fix: &PixelSizeFix, settings: &mut ScanSettings) {
             }
         }
     }
-    for (acc, unit) in &fix.extent_units {
+    for (acc, unit, value) in &fix.extent_units {
         if let Some(i) = at(settings, acc) && *unit != Unit::Unknown {
             settings.params[i].unit = *unit;
+            if let Some(value) = value {
+                settings.params[i].value = (*value).into();
+            }
         }
     }
     if !fix.single {
@@ -1562,7 +1678,8 @@ pub fn check_written_units(fix: &mut PixelSizeFix, settings: &ScanSettings) -> b
     for (acc, stated) in &fix.mismatched {
         let Some(p) = param(acc) else { continue };
         let written = p.unit.to_curie().map(|c| c.to_string()).unwrap_or_else(|| "none".into());
-        replaced |= written != *stated && !fix.by_accession.contains(&acc.as_str());
+        replaced |= written != *stated && !fix.by_accession.contains(&acc.as_str())
+            && !fix.length_unit_rescales.iter().any(|r| r.written_accession == *acc);
         fix.written_units.push(format!("{acc}: stated {stated}, written {written}"));
     }
     for ((acc, _, _), unit) in fix.write.iter().zip(fix.write_units.iter_mut()) {
@@ -1607,6 +1724,7 @@ pub fn fix_json(f: &PixelSizeFix) -> serde_json::Value {
         "unit_mismatches": f.unit_mismatches,
         "written_units": f.written_units,
         "extent_mismatches": f.extent_mismatches,
+        "length_unit_rescales": f.length_unit_rescales,
         "detail": f.detail,
     })
 }
@@ -2730,6 +2848,30 @@ mod tests {
     }
 
     #[test]
+    fn imaging_length_units_have_consistent_scales_and_wire_encodings() {
+        for (accession, name, factor, supported) in [
+            ("UO:0000008", "metre", 1e6, Unit::Unknown),
+            ("UO:0000015", "centimetre", 1e4, Unit::Centimeter),
+            ("UO:0000016", "millimetre", 1e3, Unit::Millimeter),
+            ("UO:0000017", "µm", 1.0, Unit::Micrometer),
+            ("UO:0000018", "nanometre", 1e-3, Unit::Nanometer),
+        ] {
+            let named = RawParam { accession: PIXEL_X.into(), value: "1".into(),
+                unit_accession: None, unit_name: Some(name.into()) };
+            assert_eq!(written_unit(&named).as_deref(), Some(accession));
+            assert_eq!(length_unit(accession).unwrap().1, factor);
+            assert_eq!(typed_unit(accession), supported);
+        }
+
+        let opposite_reading = pixel_size_fix(&settings(&[
+            (PIXEL_X, "1000000", Some(("UO:0000018", "micrometer"))),
+            ("IMS:1000042", "3", None), ("IMS:1000044", "3000", UM),
+        ])).unwrap();
+        assert_eq!(opposite_reading.write, [(PIXEL_X, 1000.0, false), (PIXEL_Y, 1000.0, false)]);
+        assert!(opposite_reading.detail.contains("source dimension is undetermined"));
+    }
+
+    #[test]
     fn header_params_come_with_units_and_expanded_groups() {
         let xml = r#"<?xml version="1.0"?><mzML><referenceableParamGroupList count="1">
             <referenceableParamGroup id="px"><cvParam cvRef="IMS" accession="IMS:1000046" name="pixel size" value="100" unitCvRef="UO" unitAccession="UO:0000015" unitName="micrometer"/></referenceableParamGroup>
@@ -2762,6 +2904,7 @@ mod tests {
             single: false,
             write_units: vec![],
             extent_units: vec![],
+            length_unit_rescales: vec![],
             unit_mismatches: vec![],
             mismatched: vec![],
             written_units: vec![],

@@ -989,21 +989,26 @@ The header's **`<contact>`** is dropped unless `--keep-contact` (§4.1). The pix
 issue author's rule (x and y with a unit are kept; without one, micrometre is assumed; x and y of
 which one is zero or negative are no pixel size and are dropped; a single value
 is tested against its own axis's count and extent — the other axis's when its own states none — both
-converted to one length unit, each by the unit it is written in (its unit name's when mzdata knows the
-name, which then overrides the accession, else its unit accession), micrometre where that is no length
-unit: it is an area when `√value × count = extent` and written as its square root, in the unit the
+compared in micrometres using the stated length units, with micrometres assumed where no
+length unit is stated: it is an area when `√value × count = extent` and written as its square root, in the unit the
 area is the square of, a length when `value × count = extent`, and otherwise dropped — `one value,
 untestable` when the header lacks the count or the max dimension to test it against, which the row's
 detail names; a value whose unit accession and unit name disagree — `UO:0000015`, centimetre, named
-"micrometer" in 31 of 479 public headers — is read both ways, the name's reading first and then the
-accession's, each against the extent: the reading that passes is written, in micrometres and declared
+"micrometer" in 31 of 479 public headers in the [Thyra D4 survey](https://m4i-imaging-mass-spectrometry.github.io/thyra/design-decisions/), all with one pixel size and a count but no extent — is read both ways, the name's reading first and then the accession's, each against the extent: the unique physical scale that passes is written, in micrometres and declared
 `imzml:pixel-size-unit-from-accession` when it is the accession's (0.005 cm × 3 = 150 µm is a 50 µm
 pixel; through 0.17.0-rc.2 only the name's reading was tested and that value was dropped), and a
 value neither reading fits, or that no extent tests — the issue author's `unit_contradiction` fixture
-— is dropped, whether stated alone or with the other axis), each action
+— is dropped, whether stated alone or with the other axis. If more than one physical scale passes,
+the pixel size is dropped. If area and length both give the same physical size, the square-root
+calculation is used and the source dimension stays undetermined), each action
 declared and listed in the `imaging_pixel_size` index block (each row's `transformations` lists all
 it declares, `transformation` the first) together with any unit accession that
-disagrees with its unit name; and the obsolete "one way" is written as flyback. A single
+disagrees with its unit name. If the selected length unit cannot be encoded in scan settings (currently
+metre), its pixel size or extent is numerically rescaled to micrometres. An extent with no confirmed
+reading keeps the physical scale stated by its accession. The row's `length_unit_rescales` records
+the literal value and unit labels, the interpreted unit and the written value for each rescaled
+parameter. Conversion fails with the source value and unit if the equivalent micrometre value
+cannot be represented as a finite number. The obsolete "one way" is written as flyback. A single
 `IMS:1000046` the rule keeps is written under the vocabulary's names as both `IMS:1000046` ("pixel
 size (x)") and `IMS:1000047` ("pixel size y"), same value and unit: the vocabulary defines
 `IMS:1000046` as the y size too when no `IMS:1000047` is stated, so this declares nothing; a single
@@ -1452,10 +1457,11 @@ The vocabulary:
 | `sciex:clamp-intensity-to-f32` | at least one intensity beyond ±`f32::MAX` (±Inf included) was clamped to it when narrowed to the schema's f32 | native SciEX `.wiff` |
 | `sciex:truncate-unequal-arrays` | Clearcore2 returned m/z and intensity arrays of different lengths for at least one spectrum, and the longer was cut to the shorter | native SciEX `.wiff` |
 | `imzml:pixel-size-unit-assumed-um` | an imzML pixel size stated without a unit was taken as micrometre (§8, imaging) | imzML |
-| `imzml:pixel-size-area-to-length` | a single imzML pixel size tested as an area (`√value × count = extent`) and was written as its square root, in the unit the area is the square of (micrometre when no length unit is stated) | imzML |
+| `imzml:pixel-size-area-to-length` | a single imzML pixel size was written using the square-root calculation (`√value × count = extent`). When area and length both yield the same physical size, this records the calculation and the source dimension remains undetermined | imzML |
 | `imzml:pixel-size-dropped` | an imzML pixel size tested as neither area nor length, was not numeric, or (x and y both stated) was zero or negative on an axis, and was not written | imzML |
-| `imzml:unit-accession-replaced-by-name` | a pixel-size or extent param's unit accession and unit name disagreed and the unit written is not the stated accession (mzdata takes the unit name when it names a unit mzdata knows, whatever the attribute order) | imzML |
-| `imzml:pixel-size-unit-from-accession` | a pixel-size param's unit accession and unit name disagreed (`UO:0000015`, centimetre, named "micrometer") and only the accession's reading passed the extent test (`value × count = max dimension`, or `√value × count` for an area): the value was written in micrometres from the accession's unit. The name's reading is tried first and kept as it was when it passes; neither passing, or no extent to test against, drops the size (`imzml:pixel-size-dropped`) (§8, imaging) | imzML |
+| `imzml:unit-accession-replaced-by-name` | a pixel-size or extent param's unit accession and unit name disagreed and the unit-name reading is used in the output without a numeric unit conversion | imzML |
+| `imzml:pixel-size-unit-from-accession` | a pixel-size param's unit accession and unit name disagreed (`UO:0000015`, centimetre, named "micrometer") and only the accession's reading passed the extent test (`value × count = max dimension`, or `√value × count` for an area): the value was written in micrometres from the accession's unit. The name's reading is tried first. Multiple physical scales passing, neither reading passing, or no extent to test against drops the size (`imzml:pixel-size-dropped`) (§8, imaging) | imzML |
+| `imzml:length-unit-rescaled-to-micrometer` | a pixel size or extent was numerically rescaled from a known length unit unavailable in the scan-settings writer. The source value and labels and the output value appear in `imaging_pixel_size.length_unit_rescales` | imzML |
 | `imaging:pixel-size-user-supplied` | the pixel size is the one `--pixel-size` supplied (§4): written where the source settled none (the max dimension from the pixel counts), or — under `--force` — over a stated size that differed, or beside a stated max dimension it did not give (recomputed from the counts), which the `imaging_pixel_size` row records (`stated`, `overridden`, `max_dimension`) | imzML, mzML with `IMS:1000050/51`, Bruker MALDI, native Waters `.raw` with laser positions, `.mzpeak` rewrite (§4.2) |
 | `imzml:one-way-as-flyback` | the obsolete scan term "one way" (`IMS:1000411`) was written as its stated replacement, flyback (`IMS:1000413`) | imzML |
 | `imzml:obsolete-integer-type-as-psi-ms` | a binary array's data type was declared with the imaging vocabulary's obsolete `IMS:1000141` ("32-bit integer") or `IMS:1000142` ("64-bit integer") and was read as `MS:1000519` / `MS:1000522`, the PSI-MS terms that replaced them; the values are the ones the `.ibd` holds | imzML |

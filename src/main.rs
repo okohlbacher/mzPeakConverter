@@ -2987,7 +2987,7 @@ fn convert_to_mzml(
     // and the export of the archive state the same.
     if let Some(content) = &imzml_content {
         w.file_description_mut().contents.extend(imaging::provenance_params(content));
-        imzml_scan_settings_for_mzml(input, &read_path, &mut w.scan_settings);
+        imzml_scan_settings_for_mzml(input, &read_path, &mut w.scan_settings)?;
     }
     prepare_mzml_header(&mut w, input, wall_clock, &run);
     if let Some(refs) = &source_refs {
@@ -3161,11 +3161,14 @@ fn product_report(products: &mzml_products::Captured, capped: bool) -> Result<()
 
 /// Apply the same physical pixel-size and obsolete-term rules as the archive lane.
 /// Direct mzML exports report the changes in warnings.
-fn imzml_scan_settings_for_mzml(input: &Path, read_path: &Path, list: &mut [mzdata::meta::ScanSettings]) {
-    let mut fixes = imaging::read_scan_settings(read_path).map(|s| imaging::pixel_size_fixes(&s)).unwrap_or_else(|e| {
-        log::warn!("imzML pixel-size check skipped: {e:#}");
-        Vec::new()
-    });
+fn imzml_scan_settings_for_mzml(input: &Path, read_path: &Path, list: &mut [mzdata::meta::ScanSettings]) -> Result<()> {
+    let mut fixes = match imaging::read_scan_settings(read_path) {
+        Ok(settings) => imaging::pixel_size_fixes(&settings)?,
+        Err(e) => {
+            log::warn!("imzML pixel-size check skipped: {e:#}");
+            Vec::new()
+        }
+    };
     let mut applied: Vec<&'static str> = Vec::new();
     for settings in list.iter_mut() {
         if let Some(f) = fixes.iter_mut().find(|f| f.settings_id == settings.id) {
@@ -3194,6 +3197,7 @@ fn imzml_scan_settings_for_mzml(input: &Path, read_path: &Path, list: &mut [mzda
             applied.join(", ")
         );
     }
+    Ok(())
 }
 
 /// The mzPeak-INPUT filter path with an mzML output. Reads the `.mzpeak` with the sync `MzPeakReader`
@@ -6076,7 +6080,7 @@ fn convert_file(
         let mut fixes = match imaging::read_scan_settings(read_path) {
             Ok(s) => {
                 pixel_size_checked = true;
-                imaging::pixel_size_fixes(&s)
+                imaging::pixel_size_fixes(&s)?
             }
             Err(e) => {
                 log::warn!("imzML pixel-size check skipped: {e:#}");
