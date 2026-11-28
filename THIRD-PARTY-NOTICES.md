@@ -12,6 +12,7 @@ attached to each [release](https://github.com/okohlbacher/mzPeakConverter/releas
 | Component | Location | License |
 |---|---|---|
 | **`mzpeak_prototyping`** | `vendor/mzpeak_prototyping/` | **not declared upstream** |
+| **`mzdata`** | `vendor/mzdata/` | [Apache-2.0](vendor/mzdata/LICENSE) |
 
 `mzpeak_prototyping` is the HUPO-PSI reference mzPeak writer by Joshua Klein
 (<https://github.com/mobiusklein>). A snapshot is **vendored** into this
@@ -45,7 +46,7 @@ runtime. The bundle holds code under three licenses:
 
 | Crate | Role | License | Source |
 |---|---|---|---|
-| [`mzdata`](https://github.com/mobiusklein/mzdata) | format readers (mzML/imzML/Thermo/TDF) | Apache-2.0 | crates.io 0.68.0 source with a local [`product` dispatch patch](vendor/mzdata/MZPEAK-PATCH.md) (with the `cv` feature the vendored reference implementation needs; 0.66.7 was the first release carrying the isolation-window reader fix of [mobiusklein/mzdata#58](https://github.com/mobiusklein/mzdata/pull/58), which 0.12.4–0.13.0 linked as a git fork of 0.66.6 through `[patch.crates-io]`) |
+| [`mzdata`](https://github.com/mobiusklein/mzdata) | format readers (mzML/imzML/Thermo/TDF) | Apache-2.0 | crates.io 0.68.0 source with local [product-dispatch and imzML compatibility patches](vendor/mzdata/MZPEAK-PATCH.md) (with the `cv` feature the vendored reference implementation needs; 0.66.7 was the first release carrying the isolation-window reader fix of [mobiusklein/mzdata#58](https://github.com/mobiusklein/mzdata/pull/58), which 0.12.4–0.13.0 linked as a git fork of 0.66.6 through `[patch.crates-io]`) |
 | [`mzpeaks`](https://github.com/mobiusklein/mzpeaks) | peak/centroid models | Apache-2.0 | crates.io |
 | [`arrow`](https://github.com/apache/arrow-rs), [`parquet`](https://github.com/apache/arrow-rs) | columnar storage | Apache-2.0 | crates.io |
 | [`timsrust`](https://github.com/MannLabs/timsrust) | native Bruker TDF integer-TOF | Apache-2.0 | crates.io |
