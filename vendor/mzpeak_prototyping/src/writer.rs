@@ -7,7 +7,7 @@ use std::{
 };
 
 use arrow::{
-    array::{Array, ArrayBuilder, AsArray, RecordBatch},
+    array::{Array, ArrayBuilder, ArrayRef, AsArray, LargeStringArray, RecordBatch, StringArray},
     datatypes::{Field, FieldRef, Schema},
 };
 use mzpeaks::{CentroidPeak, DeconvolutedPeak};
@@ -49,6 +49,33 @@ use crate::{
     },
     validation::SHA512HashingStream,
 };
+
+/// Entity metadata inherits the run's processing history when its row reference is null.
+pub fn omit_default_entity_processing(
+    batch: &RecordBatch,
+    default: &str,
+) -> Result<Option<RecordBatch>, arrow::error::ArrowError> {
+    let Some((index, _)) = batch.schema().column_with_name("data_processing_id") else {
+        return Ok(None);
+    };
+    let array = batch.column(index);
+    let replace = if let Some(values) = array.as_any().downcast_ref::<LargeStringArray>() {
+        values.iter().any(|id| id == Some(default)).then(|| {
+            Arc::new(values.iter().map(|id| id.filter(|id| *id != default)).collect::<LargeStringArray>()) as ArrayRef
+        })
+    } else if let Some(values) = array.as_any().downcast_ref::<StringArray>() {
+        values.iter().any(|id| id == Some(default)).then(|| {
+            Arc::new(values.iter().map(|id| id.filter(|id| *id != default)).collect::<StringArray>()) as ArrayRef
+        })
+    } else {
+        None
+    };
+    replace.map(|array| {
+        let mut columns = batch.columns().to_vec();
+        columns[index] = array;
+        RecordBatch::try_new(batch.schema(), columns)
+    }).transpose()
+}
 
 mod array_buffer;
 mod base;
@@ -1302,6 +1329,17 @@ impl<
         Ok(())
     }
 
+    fn write_entity_metadata(&mut self, arrays: Arc<dyn Array>) -> io::Result<()> {
+        let batch = RecordBatch::from(arrays.as_struct());
+        let batch = if let Some(default) = self.run_description().and_then(|run| run.default_data_processing_id.as_deref()) {
+            omit_default_entity_processing(&batch, default).map_err(io::Error::other)?.unwrap_or(batch)
+        } else {
+            batch
+        };
+        self.archive_writer.as_mut().unwrap().write(&batch)?;
+        Ok(())
+    }
+
     /// `row_groups`: the facet's row and byte caps (DELIBERATE DEVIATION, see `row_group`).
     fn flush_chromatogram_data_records(&mut self, row_groups: &mut RowGroupCutter) -> io::Result<()> {
         for batch in self.chromatogram_data_buffers.drain() {
@@ -1420,7 +1458,7 @@ impl<
                     encryption_props,
                 )?);
                 let s = self.spectrum_metadata_buffer.finish_spectrum();
-                self.write_struct_arrays(s)?;
+                self.write_entity_metadata(s)?;
                 self.append_metadata();
                 self.append_key_value_metadata(
                     SPECTRUM_COUNT.into(),
@@ -1578,7 +1616,7 @@ impl<
                 self.append_metadata();
 
                 let arrays = self.wavelength_spectrum_metadata_buffer.finish_spectrum();
-                self.write_struct_arrays(arrays)?;
+                self.write_entity_metadata(arrays)?;
                 (checksum, writer) = self.take_writer()?.unwrap();
                 self.digest_summaries.push(checksum);
 
@@ -1721,7 +1759,7 @@ impl<
                 )?);
 
                 let s = self.chromatogram_metadata_buffer.finish_chromatogram();
-                self.write_struct_arrays(s)?;
+                self.write_entity_metadata(s)?;
 
                 self.append_key_value_metadata(
                     CHROMATOGRAM_COUNT.into(),

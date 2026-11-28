@@ -19,7 +19,7 @@ use crate::{
         AbstractMzPeakWriter, ArrayBufferWriter, ArrayBufferWriterVariants, ArrayBuffersBuilder,
         ChromatogramBuilder, MiniPeakWriterType, SpectrumBuilder, VisitorBase,
         WavelengthSpectrumBuilder, WriteBatchConfig, base::GenericDataArrayWriter,
-        builder::SpectrumFieldVisitors, implement_mz_metadata,
+        builder::SpectrumFieldVisitors, implement_mz_metadata, omit_default_entity_processing,
     }
 };
 
@@ -378,6 +378,11 @@ impl<C: CentroidLike + ToMzPeakDataSeries, D: DeconvolutedCentroidLike + ToMzPea
 
     fn flush_spectrum_metadata_records(&mut self) -> io::Result<()> {
         let batch = RecordBatch::from(self.spectrum_metadata_buffer.finish().as_struct());
+        let batch = if let Some(default) = self.run_description().and_then(|run| run.default_data_processing_id.as_deref()) {
+            omit_default_entity_processing(&batch, default).map_err(io::Error::other)?.unwrap_or(batch)
+        } else {
+            batch
+        };
         self.spectrum_metadata_writer.write(&batch)?;
         Ok(())
     }
@@ -387,6 +392,11 @@ impl<C: CentroidLike + ToMzPeakDataSeries, D: DeconvolutedCentroidLike + ToMzPea
         writer: &mut ArrowWriter<W>,
     ) -> io::Result<()> {
         let batch = RecordBatch::from(self.chromatogram_metadata_buffer.finish().as_struct());
+        let batch = if let Some(default) = self.run_description().and_then(|run| run.default_data_processing_id.as_deref()) {
+            omit_default_entity_processing(&batch, default).map_err(io::Error::other)?.unwrap_or(batch)
+        } else {
+            batch
+        };
         writer.write(&batch)?;
         Ok(())
     }

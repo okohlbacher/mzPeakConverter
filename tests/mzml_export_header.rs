@@ -502,3 +502,83 @@ fn extra_sample_vocabularies_keep_their_prefix_and_declaration() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn entity_processing_defaults_are_null_on_new_writes_and_archive_rewrites() {
+    use arrow::array::{Array, LargeStringArray};
+    use mzdata::{params::ParamDescribed, prelude::{MSDataFileMetadata, SpectrumSource}, MzMLReader};
+    use mzpeak_prototyping::{writer::AbstractMzPeakWriter, MzPeakWriter};
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use std::io::Write;
+
+    fn entity_refs(path: &Path, table_name: &str) -> Vec<Option<String>> {
+        let mut zip = zip::ZipArchive::new(File::open(path).unwrap()).unwrap();
+        let mut table = Vec::new();
+        zip.by_name(table_name).unwrap().read_to_end(&mut table).unwrap();
+        ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(table)).unwrap()
+            .build().unwrap().flat_map(|batch| {
+                batch.unwrap().column_by_name("data_processing_id").unwrap()
+                    .as_any().downcast_ref::<LargeStringArray>().unwrap()
+                    .iter().map(|id| id.map(str::to_owned)).collect::<Vec<_>>()
+            }).collect()
+    }
+
+    let dir = scratch("processing-defaults");
+    let path = dir.join("new.mzpeak");
+    let mut source: MzMLReader<_> = MzMLReader::new_indexed(File::open(TINY).unwrap());
+    let mut writer = MzPeakWriter::<File>::builder().build(File::create(&path).unwrap(), false);
+    writer.copy_metadata_from(&source);
+    writer.run_description_mut().unwrap().default_data_processing_id = Some("pwiz_processing".into());
+    let names = ["pwiz_processing", "CompassXtract_x0020_processing"];
+    for (idx, name) in names.into_iter().enumerate() {
+        let mut spectrum = source.get_spectrum_by_index(idx).unwrap();
+        spectrum.add_param(mzdata::Param::new_key_value(
+            mzpeak_prototyping::param::ENTITY_PROCESSING_PARAM, mzdata::params::Value::String(name.into()),
+        ));
+        writer.write_spectrum(&spectrum).unwrap();
+    }
+    for (idx, name) in names.into_iter().enumerate() {
+        let mut trace = source.get_chromatogram_by_index(idx).unwrap();
+        trace.add_param(mzdata::Param::new_key_value(
+            mzpeak_prototyping::param::ENTITY_PROCESSING_PARAM, mzdata::params::Value::String(name.into()),
+        ));
+        writer.write_chromatogram(&trace).unwrap();
+    }
+    writer.finish().unwrap();
+    drop(writer);
+    let vendor_override = Some("CompassXtract_x0020_processing".to_owned());
+    let tables = ["chromatograms_metadata.parquet", "spectra_metadata.parquet"];
+    for table in tables {
+        assert_eq!(entity_refs(&path, table), [None, vendor_override.clone()]);
+    }
+    assert_eq!(index_metadata(&path)["run"]["default_data_processing_id"], "pwiz_processing");
+
+    // Model an older archive with a redundant default in its second row while retaining the
+    // original Parquet members, including their page indexes and signal.
+    let legacy = dir.join("legacy.mzpeak");
+    let rewritten = dir.join("rewrite.mzpeak");
+    let mut zip = zip::ZipArchive::new(File::open(&path).unwrap()).unwrap();
+    let mut output = zip::ZipWriter::new(File::create(&legacy).unwrap());
+    for i in 0..zip.len() {
+        let mut member = zip.by_index(i).unwrap();
+        if member.name() == "mzpeak_index.json" {
+            let mut text = String::new();
+            member.read_to_string(&mut text).unwrap();
+            let mut index: serde_json::Value = serde_json::from_str(&text).unwrap();
+            index["metadata"]["run"]["default_data_processing_id"] =
+                serde_json::json!("CompassXtract_x0020_processing");
+            output.start_file("mzpeak_index.json", zip::write::SimpleFileOptions::default()).unwrap();
+            output.write_all(&serde_json::to_vec(&index).unwrap()).unwrap();
+        } else {
+            output.raw_copy_file(member).unwrap();
+        }
+    }
+    output.finish().unwrap();
+    convert(&legacy, &rewritten, &[]);
+    for table in tables {
+        assert_eq!(entity_refs(&legacy, table), [None, vendor_override.clone()]);
+        assert_eq!(entity_refs(&rewritten, table), [None, None]);
+    }
+    assert_eq!(index_metadata(&rewritten)["run"]["default_data_processing_id"], "CompassXtract_x0020_processing");
+    let _ = std::fs::remove_dir_all(&dir);
+}

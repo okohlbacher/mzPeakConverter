@@ -280,10 +280,11 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
     }
 
     let omit_wavelength = wavelength_survivors.as_ref().is_some_and(Renumber::is_empty);
+    let default_processing = index.pointer("/metadata/run/default_data_processing_id").and_then(|id| id.as_str());
     let mut repairs = HashMap::new();
     for (name, file) in &orig_files {
         if !dropped_by_request(name) && known_parquet(file) && !(omit_wavelength && file.entity_type == EntityType::WavelengthSpectrum) {
-            let repair = archive.inspect_parquet(input, file, allow_legacy_scale).with_context(|| format!("checking facet {name}"))?;
+            let repair = archive.inspect_parquet(input, file, allow_legacy_scale, default_processing).with_context(|| format!("checking facet {name}"))?;
             grid_migrated |= repair.migrate_grid;
             repairs.insert(name.clone(), repair);
         }
@@ -1250,6 +1251,11 @@ where
             } else {
                 out
             };
+            let out = if let Some(default) = repair.default_entity_processing.as_deref() {
+                mzpeak_prototyping::writer::omit_default_entity_processing(&out, default)?.unwrap_or(out)
+            } else {
+                out
+            };
             accumulate_counts(&out, mode, intensity, &mut rows, &mut points, &mut keys);
             write_row_groups(&mut writer, &mut row_groups, out, None)?;
         }
@@ -1973,6 +1979,7 @@ struct FooterRepair {
     migrate_grid: bool,
     repair_faims: bool,
     ion_ownership: Option<IonOwnershipRepair>,
+    default_entity_processing: Option<String>,
     /// A spectrum precursors facet with an activation group that states no dissociation method.
     classify_activation: bool,
     open_grid: Option<OpenGridChunk>,
@@ -1981,7 +1988,7 @@ struct FooterRepair {
 }
 
 impl FooterRepair {
-    fn inspect_reader<T: ChunkReader + 'static>(builder: ParquetRecordBatchReaderBuilder<T>, entry: &FileEntry, allow_legacy_scale: bool) -> Result<Self> {
+    fn inspect_reader<T: ChunkReader + 'static>(builder: ParquetRecordBatchReaderBuilder<T>, entry: &FileEntry, allow_legacy_scale: bool, default_processing: Option<&str>) -> Result<Self> {
         let mut repair = Self::inspect(builder.schema(), builder.metadata(), entry)?;
         if matches!((&entry.entity_type, &entry.data_kind), (EntityType::Spectrum, DataKind::Scans)) {
             let paths = builder.parquet_schema().columns().iter()
@@ -2004,6 +2011,21 @@ impl FooterRepair {
                 for batch in builder.with_projection(projection).build()? {
                     if classify_unstated_activation(&batch?)?.is_some() {
                         repair.classify_activation = true;
+                        break;
+                    }
+                }
+            }
+        } else if entry.data_kind == DataKind::Metadata && matches!(entry.entity_type,
+            EntityType::Spectrum | EntityType::Chromatogram | EntityType::WavelengthSpectrum)
+        {
+            // Only read the reference column. Already conforming metadata keeps all its member bytes.
+            if let (Some(default), Some((index, _))) =
+                (default_processing, builder.schema().column_with_name("data_processing_id"))
+            {
+                let mask = ProjectionMask::roots(builder.parquet_schema(), [index]);
+                for batch in builder.with_projection(mask).build()? {
+                    if mzpeak_prototyping::writer::omit_default_entity_processing(&batch?, default)?.is_some() {
+                        repair.default_entity_processing = Some(default.to_owned());
                         break;
                     }
                 }
@@ -2098,7 +2120,7 @@ impl FooterRepair {
 
     fn needed(&self) -> bool {
         self.missing_indexes || self.array_index.is_some() || self.migrate_grid || self.repair_faims
-            || self.classify_activation || self.open_grid.is_some()
+            || self.classify_activation || self.open_grid.is_some() || self.default_entity_processing.is_some()
     }
 
     fn copy_or_repair(&self, bytes: &[u8]) -> Result<Vec<u8>> {
@@ -3082,7 +3104,7 @@ impl RewriteInput {
         Ok(bytes)
     }
 
-    fn inspect_parquet(&mut self, archive_path: &Path, entry: &FileEntry, allow_legacy_scale: bool) -> Result<FooterRepair> {
+    fn inspect_parquet(&mut self, archive_path: &Path, entry: &FileEntry, allow_legacy_scale: bool, default_processing: Option<&str>) -> Result<FooterRepair> {
         use mzpeak_prototyping::archive::ArchiveFacetReader;
 
         let name = &entry.name;
@@ -3092,7 +3114,7 @@ impl RewriteInput {
                 if zip_member.compression() != zip::CompressionMethod::Stored {
                     drop(zip_member);
                     let bytes = bytes::Bytes::from(self.read(name)?);
-                    let mut repair = FooterRepair::inspect_reader(ParquetRecordBatchReaderBuilder::try_new(bytes.clone())?, entry, allow_legacy_scale)?;
+                    let mut repair = FooterRepair::inspect_reader(ParquetRecordBatchReaderBuilder::try_new(bytes.clone())?, entry, allow_legacy_scale, default_processing)?;
                     repair.source_cv_usage = parquet_cv_usage(bytes, entry)?;
                     return Ok(repair);
                 }
@@ -3105,7 +3127,7 @@ impl RewriteInput {
             }
         };
         let builder = ParquetRecordBatchReaderBuilder::try_new(member.try_clone()?)?;
-        let mut repair = FooterRepair::inspect_reader(builder, entry, allow_legacy_scale)?;
+        let mut repair = FooterRepair::inspect_reader(builder, entry, allow_legacy_scale, default_processing)?;
         repair.source_cv_usage = parquet_cv_usage(member, entry)?;
         Ok(repair)
     }
@@ -3366,7 +3388,7 @@ mod tests {
         writer.close().unwrap();
         let entry = FileEntry::new("scan-info".to_owned(), EntityType::Spectrum, DataKind::Scans);
         let inspect = |bytes: &[u8]| FooterRepair::inspect_reader(
-            ParquetRecordBatchReaderBuilder::try_new(bytes_of(bytes)).unwrap(), &entry, false).unwrap();
+            ParquetRecordBatchReaderBuilder::try_new(bytes_of(bytes)).unwrap(), &entry, false, None).unwrap();
 
         let repair = inspect(&bytes);
         assert!(repair.repair_faims);
@@ -3767,7 +3789,7 @@ mod tests {
 
         let entry = FileEntry::new("profile".into(), EntityType::Spectrum, DataKind::DataArray);
         let inspect = |data: &[u8], allowed| FooterRepair::inspect_reader(
-            ParquetRecordBatchReaderBuilder::try_new(bytes_of(data)).unwrap(), &entry, allowed);
+            ParquetRecordBatchReaderBuilder::try_new(bytes_of(data)).unwrap(), &entry, allowed, None);
         let correctly_scaled_end = (0.5_f64 + 4.0 * 0.01).powi(2) / 0.0005;
         let legacy = [0.5, 0.01];
         let explicit = [0.5, 0.01, 0.0005];
@@ -3886,13 +3908,13 @@ mod tests {
         ] {
             let bytes = facet(params, hi, encoded);
             let builder = ParquetRecordBatchReaderBuilder::try_new(bytes_of(&bytes)).unwrap();
-            assert!(FooterRepair::inspect_reader(builder, &entry, false).is_err());
+            assert!(FooterRepair::inspect_reader(builder, &entry, false, None).is_err());
         }
         let original = facet(coefficients, Some(130.0), codec);
         let builder = ParquetRecordBatchReaderBuilder::try_new(bytes_of(&original)).unwrap();
         let before = builder.build().unwrap().next().unwrap().unwrap();
         let repair = FooterRepair::inspect_reader(
-            ParquetRecordBatchReaderBuilder::try_new(bytes_of(&original)).unwrap(), &entry, false).unwrap();
+            ParquetRecordBatchReaderBuilder::try_new(bytes_of(&original)).unwrap(), &entry, false, None).unwrap();
         assert!(repair.migrate_grid);
         let upgraded = repair.copy_or_repair(&original).unwrap();
         let builder = ParquetRecordBatchReaderBuilder::try_new(bytes_of(&upgraded)).unwrap();
