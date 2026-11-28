@@ -27,7 +27,8 @@ fn main() -> io::Result<()> {
         for segment in validation::segment_signature_from_record_batch(&batch)? {
             let mut stream = reader.open_stream(&segment.filename)?;
             let digest = segment.read_digest_from(&mut stream)?;
-            if !segment.verify_against(&digest).map_err(io::Error::other)? {
+            let status = segment.verify_against(&digest).map_err(io::Error::other)?;
+            if !status {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("Invalid signature for {}", segment.filename),
