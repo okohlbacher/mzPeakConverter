@@ -188,3 +188,14 @@ the original ownership.
 
 An explicit zero selected-ion intensity from mzML is stored as a numeric zero. An unstated
 intensity is stored as null and omitted on mzML export.
+
+## Testing the unmodified Rust reference implementation
+
+With a clean HUPO-PSI reference checkout at `d094bc2456a1035ee5ddb4b6c979e9e650b2509b` and the release converter built, run the comparison on the upstream `small.mzML` acquisition. The script builds the upstream writer and links a small mzML export adapter to the exact Rust libraries Cargo selected. The eight cases cover four upstream writing modes and four converter modes. Each case compares native IDs, point counts and ordered primary-array fingerprints for spectra and chromatograms through both readers. The converter's lossless output also compares directly to the original.
+
+```sh
+python -m pip install numpy lxml
+python tests/upstream_reference_e2e.py --reference /path/to/HUPO-PSI-mzPeak \
+  --converter target/release/mzpeak-convert --target /tmp/mzpeak-reference-target \
+  --output /tmp/mzpeak-reference-comparison
+```
