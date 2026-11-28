@@ -547,7 +547,10 @@ def _check(arc, spec, rep, ontology, deep_ctx=None):
     ranges = {}
     order = sorted((f for f in files if f["name"] in names and f.get("data_kind") in PARQUET_KINDS),
                    key=lambda f: f.get("data_kind") != "metadata")
-    ctx = {"spec": spec, "ranges": ranges, "spaces": spaces, "counts": {}, "count_unknown": {},
+    run = meta.get("run")
+    default_processing = run.get("default_data_processing_id") if isinstance(run, dict) else None
+    ctx = {"spec": spec, "ranges": ranges, "spaces": spaces, "default_processing": default_processing,
+           "counts": {}, "count_unknown": {},
            "ontology": ontology, **(deep_ctx or {})}
     for f in order:
         pf = open_parquet(arc, f, rep)
@@ -756,6 +759,10 @@ def check_metadata(pf, f, ctx, rep):
             else:
                 vals = {str(x) for x in a.drop_null().unique().to_pylist()}
                 rep.counts[f"fk_checked:{col}"] += len(vals)
+                if (col == "data_processing_id" and kind == "metadata" and ent in ("spectrum", "chromatogram")
+                        and ctx.get("default_processing") in vals):
+                    rep.error("redundant_processing_id", name,
+                              f"{ent} data_processing_id must be null when it equals the run default")
                 missing = vals - known[tgt]
                 if missing:
                     rep.error(f"fk_{col}", name, f"unknown {tgt} ids {sorted(missing)[:5]}")

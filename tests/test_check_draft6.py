@@ -230,6 +230,30 @@ class CheckDraft6(unittest.TestCase):
         build(p, point_members(), index=idx)
         self.assertFails(check_draft6.check_archive(p, self.spec), "index_schema")
 
+    def test_entity_processing_id_only_records_overrides(self):
+        for entity in ("spectrum", "chromatogram"):
+            for reference, redundant in [(None, False), ("specific", False), ("default", True)]:
+                with self.subTest(entity=entity, reference=reference):
+                    table = metadata_table([0], [0]).append_column(
+                        "data_processing_id", pa.array([reference], type=pa.string()))
+                    members = {"rows.parquet": (entity, "metadata", parquet_bytes(table))}
+                    path = self.tmp / "processing.mzpeak"
+                    idx = build(path, members)
+                    idx["metadata"]["run"] = {"id": "run", "default_data_processing_id": "default",
+                                              "default_instrument_configuration_id": 0, "default_source_file_id": "source"}
+                    idx["metadata"]["instrument_configuration_list"] = [
+                        {"id": 0, "components": [], "parameters": [], "software_reference": "conv"}]
+                    idx["metadata"]["file_description"] = {"contents": [], "source_files": [
+                        {"id": "source", "name": "input", "location": "file:///input", "parameters": []}]}
+                    idx["metadata"]["data_processing_method_list"] = [
+                        {"id": value, "methods": [{"order": 1, "software_reference": "conv",
+                                                   "parameters": []}]} for value in ("default", "specific")
+                    ]
+                    build(path, members, index=idx)
+                    report = check_draft6.check_archive(path, self.spec)
+                    self.assertEqual(self.codes(report), {"redundant_processing_id"} if redundant else set(),
+                                     report["errors"])
+
     def test_duplicate_id_and_dangling_reference(self):
         p = self.tmp / "a.mzpeak"
         idx = build(p, point_members())
