@@ -4294,8 +4294,9 @@ fn unit_keeping_chromatogram_arrays(mut chrom: Chromatogram, for_mzml: bool) -> 
     let Some(mut array_unit) = chrom.arrays.get(&ArrayType::IntensityArray).map(|a| a.unit) else {
         return chrom;
     };
+    use mzpeak_prototyping::param::known_unit_from_accession;
     let mut noted = chrom.params().iter().find(|p| !p.is_controlled() && p.name == INTENSITY_ARRAY_UNIT).map(|p| p.value.to_string());
-    if let Some(unit) = noted.as_deref().map(Unit::from_accession).filter(|u| *u != Unit::Unknown) {
+    if let Some(unit) = noted.as_deref().map(known_unit_from_accession).filter(|u| *u != Unit::Unknown) {
         if !for_mzml && matches!(array_unit, Unit::Unknown | Unit::DetectorCounts) {
             chrom.arrays.get_mut(&ArrayType::IntensityArray).expect("checked above").unit = unit;
             chrom.description_mut().params.retain(|p| p.is_controlled() || p.name != INTENSITY_ARRAY_UNIT);
@@ -4303,7 +4304,7 @@ fn unit_keeping_chromatogram_arrays(mut chrom: Chromatogram, for_mzml: bool) -> 
         }
     }
     let (unit, stated) = match (array_unit, &noted) {
-        (Unit::Unknown, Some(accession)) => (Unit::from_accession(accession), true),
+        (Unit::Unknown, Some(accession)) => (known_unit_from_accession(accession), true),
         (unit, _) => (unit, unit != Unit::Unknown),
     };
     if !stated || unit == Unit::DetectorCounts {
@@ -4326,9 +4327,8 @@ fn unit_keeping_chromatogram_arrays(mut chrom: Chromatogram, for_mzml: bool) -> 
         );
     if an_intensity || chrom.arrays.has_array(&kind) {
         // The array's unit is a unit mzdata knows here; an archive's column declares it.
-        if for_mzml && noted.is_none() {
-            let accession = unit.for_param().0.to_string();
-            chrom.description_mut().add_param(Param::new_key_value(INTENSITY_ARRAY_UNIT, mzdata::params::Value::String(accession)));
+        if for_mzml && noted.is_none() && let Some(curie) = unit.to_curie() {
+            chrom.description_mut().add_param(Param::new_key_value(INTENSITY_ARRAY_UNIT, mzdata::params::Value::String(curie.to_string())));
         }
         return chrom;
     }
@@ -7547,7 +7547,7 @@ fn stated_intensity_unit(source: &mut BufReader<fs::File>, at: u64) -> Option<St
                     e.attributes().flatten().find(|a| a.key.as_ref() == key).map(|a| String::from_utf8_lossy(&a.value).trim().to_string())
                 };
                 if attr(b"accession").as_deref() == Some("MS:1000515") {
-                    return attr(b"unitAccession").filter(|u| !u.is_empty() && Unit::from_accession(u) == Unit::Unknown);
+                    return attr(b"unitAccession").filter(|u| !u.is_empty() && mzpeak_prototyping::param::known_unit_from_accession(u) == Unit::Unknown);
                 }
             }
             Event::End(e) if matches!(e.name().as_ref(), b"chromatogram" | b"chromatogramList" | b"run") => return None,
@@ -12358,6 +12358,8 @@ mod tests {
                 (chromatogram("Column oven", C::TemperatureChromatogram, Unit::Celsius), ArrayType::TemperatureArray),
                 (chromatogram("UV 272 nm", C::AbsorptionChromatogram, Unit::AbsorbanceUnit), ArrayType::nonstandard("UV 272 nm")),
                 (chromatogram("Solvent B", C::Unknown, Unit::Percent), ArrayType::nonstandard("Solvent B")),
+                (chromatogram("Speed", C::Unknown, Unit::Hertz), ArrayType::nonstandard("Speed")),
+                (chromatogram("Mass monitor", C::Unknown, Unit::Mass), ArrayType::nonstandard("Mass monitor")),
                 (chromatogram("", C::Unknown, Unit::Percent), ArrayType::nonstandard("trace")),
             ]
         };
@@ -12388,13 +12390,14 @@ mod tests {
             (chromatogram("relative", C::Unknown, Unit::PercentBasePeak), "MS:1000132"),
             (chromatogram("relative x100", C::Unknown, Unit::PercentBasePeakTimes100), "MS:1000905"),
             (chromatogram("srm", C::SelectedReactionMonitoringChromatogram, Unit::Volt), "UO:0000218"),
+            (chromatogram("srm hz", C::SelectedReactionMonitoringChromatogram, Unit::Hertz), "UO:0000106"),
         ] {
             let kept = super::unit_keeping_chromatogram_arrays(chrom, true);
             assert!(kept.arrays.has_array(&ArrayType::IntensityArray) && kept.arrays.len() == 2, "{}", kept.id());
             assert_eq!(noted(&kept), [accession], "{}", kept.id());
             assert!(super::intensity_unit_is_a_parameter(&kept));
             let sampled = super::schema_sample_chromatogram(kept.clone());
-            assert_eq!(sampled.arrays.get(&ArrayType::IntensityArray).unwrap().unit, Unit::from_accession(accession), "{}", kept.id());
+            assert_eq!(sampled.arrays.get(&ArrayType::IntensityArray).unwrap().unit, mzpeak_prototyping::param::known_unit_from_accession(accession), "{}", kept.id());
             // Read back from the export: the unit note stays unique.
             let again = super::unit_keeping_chromatogram_arrays(kept, true);
             assert!(again.arrays.has_array(&ArrayType::IntensityArray) && noted(&again) == [accession], "{}", again.id());
@@ -12414,7 +12417,9 @@ mod tests {
         assert!(with_note("sic", C::SelectedIonCurrentChromatogram, "UO:0000095").arrays.has_array(&ArrayType::IntensityArray));
         assert!(with_note("rate", C::Unknown, "MS:1000814").arrays.has_array(&ArrayType::IntensityArray));
 
-        let source = || cases().into_iter().take(7).map(|(c, _)| c);
+        assert_eq!(noted(&with_note("other", C::Unknown, "CUSTOM:00000019")), ["CUSTOM:00000019"]);
+
+        let source = || cases().into_iter().filter(|(c, _)| !c.id().is_empty()).map(|(c, _)| c);
         let (dir, _cleanup) = trace_scratch("trace-units");
         let path = dir.join("units.mzpeak");
         let mut writer = super::MzPeakWriterType::<std::fs::File>::builder()
@@ -12433,10 +12438,23 @@ mod tests {
             ("Column oven", ArrayType::TemperatureArray, Unit::Celsius),
             ("UV 272 nm", ArrayType::nonstandard("UV 272 nm"), Unit::AbsorbanceUnit),
             ("Solvent B", ArrayType::nonstandard("Solvent B"), Unit::Percent),
+            ("Speed", ArrayType::nonstandard("Speed"), Unit::Hertz),
+            ("Mass monitor", ArrayType::nonstandard("Mass monitor"), Unit::Mass),
         ] {
             let c = back.iter().find(|c| c.id() == id).unwrap_or_else(|| panic!("no chromatogram {id}"));
             let a = c.arrays.get(&kind).unwrap_or_else(|| panic!("{id}: no {kind:?}"));
             assert_eq!((a.unit, a.to_f32().unwrap().to_vec()), (unit, vec![3.5, 4.5]), "{id}");
+        }
+        let export = dir.join("units.mzML");
+        super::filter_mzpeak_to_mzml(&path, &export, &super::filter::FilterOpts::default()).unwrap();
+        let xml = std::fs::read_to_string(&export).unwrap();
+        let mut reopened = mzdata::io::mzml::MzMLReader::open_path(&export).unwrap();
+        for (id, accession, unit) in [("Speed", "UO:0000106", Unit::Hertz), ("Mass monitor", "UO:0000221", Unit::Mass)] {
+            let (_, tail) = xml.split_once(&format!("id=\"{id}\"")).unwrap();
+            let (trace, _) = tail.split_once("</chromatogram>").unwrap();
+            assert!(trace.contains(&format!("unitAccession=\"{accession}\"")), "{trace}");
+            let c = reopened.get_chromatogram_by_id(id).unwrap();
+            assert_eq!(c.arrays.get(&ArrayType::nonstandard(id)).unwrap().unit, unit);
         }
     }
 

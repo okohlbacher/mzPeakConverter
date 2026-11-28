@@ -16,10 +16,15 @@ use crate::io::OffsetIndex;
 use crate::meta::{
     Component, ComponentType, DataProcessing, FileDescription, InstrumentConfiguration, MassSpectrometerFileFormatTerm, NativeSpectrumIdentifierFormatTerm, ProcessingMethod, Sample, ScanSettings, Software, SourceFile
 };
-use crate::params::{curie_to_num, ControlledVocabulary, Param, ParamCow, Unit};
+use crate::params::{curie_to_num, ControlledVocabulary, Param, ParamCow, Unit, CURIE};
 use crate::prelude::*;
 use crate::spectrum::{bindata::ArrayRetrievalError, ArrayType};
 
+
+// Numeric CURIE lookup accepts both canonical padding and older short spellings.
+fn unit_from_accession(accession: &str) -> Unit {
+    accession.parse::<CURIE>().map(|curie| Unit::from_curie(&curie)).unwrap_or_default()
+}
 
 pub(crate) fn decode_latin1_escape(value: &[u8]) -> String {
     quick_xml::escape::escape(encoding_rs::mem::decode_latin1(value).as_ref()).into()
@@ -292,7 +297,7 @@ pub trait CVParamParse: XMLParseBase {
                                 reader_position, e
                             )
                         });
-                        unit = Unit::from_accession(&v);
+                        unit = unit_from_accession(&v);
                     }
                     b"unitCvRef" => {}
                     _ => {}
@@ -391,7 +396,7 @@ pub trait CVParamParse: XMLParseBase {
                                 reader_position, e
                             )
                         });
-                        unit_accession = Some(Unit::from_accession(&v));
+                        unit_accession = Some(unit_from_accession(&v));
                     }
                     b"unitCvRef" => {}
                     _ => {}

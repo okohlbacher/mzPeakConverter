@@ -31,6 +31,11 @@ pub const ION_MOBILITY_SCAN_TERMS: [mzdata::params::CURIE; 4] = [
 
 pub type CURIE = mzdata::params::CURIE;
 
+/// Decode a typed unit without depending on the accession's zero padding.
+pub fn known_unit_from_accession(accession: &str) -> mzdata::params::Unit {
+    accession.parse::<CURIE>().map(|curie| mzdata::params::Unit::from_curie(&curie)).unwrap_or_default()
+}
+
 /// MS:1000044 `dissociation method`, the root Draft 6's `precursor_activation_must` allows.
 pub const DISSOCIATION_METHOD: CURIE = mzdata::curie!(MS:1000044);
 

@@ -850,7 +850,7 @@ impl BufferName {
             match k.as_str() {
                 "context" => {}
                 "unit" => {
-                    unit = Unit::from_accession(v);
+                    unit = crate::param::known_unit_from_accession(v);
                 }
                 "array_accession" => {
                     array_type = array_type_from_accession(

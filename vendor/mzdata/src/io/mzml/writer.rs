@@ -280,19 +280,13 @@ impl<W: io::Write> InnerXMLWriter<W> {
         if !param_val.is_empty() && !param_val.is_buffer() {
             attrib!("value", param_val, elt);
         }
-        match param.unit() {
-            Unit::Unknown => {}
-            unit => {
-                let (unit_acc, unit_name) = unit.for_param();
-                let mut split = unit_acc.split(':');
-                if let Some(prefix) = split.next() {
-                    attrib!("unitCvRef", prefix, elt);
-                } else {
-                    attrib!("unitCvRef", "UO", elt);
-                }
-                attrib!("unitAccession", unit_acc, elt);
-                attrib!("unitName", unit_name, elt);
-            }
+        let unit = param.unit();
+        if let Some(curie) = unit.to_curie() {
+            let namespace = curie.controlled_vocabulary().prefix();
+            let accession = curie.to_string();
+            attrib!("unitCvRef", namespace, elt);
+            attrib!("unitAccession", accession, elt);
+            attrib!("unitName", unit.for_param().1, elt);
         }
         self.handle.write_event(Event::Empty(elt))?;
         Ok(())
