@@ -3159,13 +3159,8 @@ fn product_report(products: &mzml_products::Captured, capped: bool) -> Result<()
     bail!("{n} spectrum products of {spectra} spectra the reader did not hand over were not written: refused")
 }
 
-/// The archive lane's rules for an imzML's scan settings ([`convert_file`]: the pixel-size rule,
-/// a unit accession its name contradicts, the obsolete "one way"), on the list the direct mzML
-/// export is about to write, so both exports of one imzML state the same grid. Handed over as
-/// mzdata reads them they did not: mzdata resolves a unit by its NAME, so a pixel size stated in
-/// `UO:0000015` (centimetre) named "micrometer" was exported as a clean 50 µm without a word, where
-/// the archive lane warns and, when the value cannot be tested, drops it. An mzML has no
-/// transformations list: the warnings are the declaration.
+/// Apply the same physical pixel-size and obsolete-term rules as the archive lane.
+/// Direct mzML exports report the changes in warnings.
 fn imzml_scan_settings_for_mzml(input: &Path, read_path: &Path, list: &mut [mzdata::meta::ScanSettings]) {
     let mut fixes = imaging::read_scan_settings(read_path).map(|s| imaging::pixel_size_fixes(&s)).unwrap_or_else(|e| {
         log::warn!("imzML pixel-size check skipped: {e:#}");
@@ -16239,6 +16234,27 @@ mod tests {
             assert_eq!(actual["unit"], unit, "{actual:#}");
         }
         assert_eq!(mixed["imaging"]["pixel_size_um"], serde_json::json!({"x":100.0, "y":100.0}));
+        // The same contradictory unit pair on both sides admits two distinct
+        // physical scales, even though the count equation holds under both.
+        let ambiguous = convert("ambiguous-extent", base
+            .replace(px, &cm(px))
+            .replace(extent_x, &cm(extent_x)));
+        let settings = &ambiguous["scan_settings_list"][0];
+        assert!(param(settings, "IMS:1000046").is_none() && param(settings, "IMS:1000047").is_none());
+        assert_eq!(param(settings, "IMS:1000044").unwrap()["unit"], "UO:0000015");
+        assert!(ambiguous["imaging"].get("pixel_size_um").is_none());
+        assert!(declared(&ambiguous, super::imaging::DROPPED));
+        assert!(ambiguous["imaging_pixel_size"][0]["case"].as_str().unwrap().contains("multiple physical scales"));
+        for (suffix, label) in [("imzML", "direct"), ("mzpeak", "archived")] {
+            let input = dir.join(format!("ambiguous-extent.{suffix}"));
+            let output = dir.join(format!("ambiguous-extent-{label}.mzML"));
+            let (ok, _, err) = run_bin(&[input.as_os_str(), "-o".as_ref(), output.as_os_str()], &[]);
+            assert!(ok, "{label}: {err}");
+            let xml = std::fs::read_to_string(&output).unwrap();
+            assert!(!xml.contains("IMS:1000046") && !xml.contains("IMS:1000047"), "{label}");
+            let extent = xml.lines().find(|line| line.contains("IMS:1000044")).unwrap();
+            assert!(extent.contains(r#"unitAccession="UO:0000015""#), "{label}: {extent}");
+        }
         // A single value in that unit pair is read both ways against the extent (owner decision D4):
         // 100 "micrometer" × 3 = 300 µm passes by the name and is kept as it was; 0.01 passes only
         // as 0.01 cm (the accession) and is written as 100 µm, declared (it was dropped through

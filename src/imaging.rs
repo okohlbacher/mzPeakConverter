@@ -22,9 +22,8 @@
 //!   replaced by the PSI-MS terms they were obsoleted for in the reader's copy of the header
 //!   ([`replace_obsolete_integer_terms`]), declared; mzdata knows only the PSI-MS ones.
 //!
-//! mzdata keeps one unit per param (the name's when it knows the name, else the accession's), so
-//! the unit accession AND name the file states — needed to see a disagreement — are read from the
-//! header here ([`read_scan_settings`]).
+//! The generic mzML reader keeps one unit, preferring a known accession. Imaging reads both labels
+//! from the header ([`read_scan_settings`]) and uses the count and extent to adjudicate disagreements.
 //!
 //! **Which runs are imaging** is decided by [`detect`], the one detector every lane calls: imzML
 //! input always; a Bruker `.d` with `MaldiFrameInfo` positions; any other input whose spectra state
@@ -1174,7 +1173,7 @@ pub struct PixelSizeFix {
     /// changed). More than one where an area's root was also read by its unit accession, or x took
     /// micrometre as assumed while y was read by its accession.
     pub transformations: Vec<&'static str>,
-    /// Pixel sizes to write: accession (`IMS:1000046`/`47`), value, and whether its unit is set to
+    /// Adjudicated pixel sizes to write: accession (`IMS:1000046`/`47`), value, and whether its unit is set to
     /// micrometre (assumed for a param without one, or converted from the unit accession's reading,
     /// `by_accession`). An accession absent here is removed. A lone `IMS:1000046` the single-value
     /// rule keeps is here twice, as itself and as `IMS:1000047` — the vocabulary's default made
@@ -1214,6 +1213,32 @@ const AXES: [(&str, &str); 2] = [("IMS:1000042", "IMS:1000044"), ("IMS:1000043",
 
 fn approx(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-6 * a.abs().max(b.abs()).max(1.0)
+}
+
+/// Interpret the same equation across the stated unit alternatives. A tie
+/// between area and length at the same physical size keeps the area reading.
+fn match_pixel_geometry(
+    value: f64, count: f64, extent: f64, pixels: &[Reading], extents: &[Reading], allow_area: bool,
+) -> Result<Option<(Reading, Reading, bool)>, ()> {
+    let mut first = None;
+    for &er in extents {
+        let extent_um = extent * er.size;
+        for &pr in pixels {
+            let area = allow_area && approx(value.sqrt() * pr.size * count, extent_um);
+            let pixel_um = if area { value.sqrt() } else { value } * pr.size;
+            if !approx(pixel_um * count, extent_um) {
+                continue;
+            }
+            if let Some((old_pixel, old_extent, _)) = first {
+                if (pixel_um, extent_um) != (old_pixel, old_extent) {
+                    return Err(());
+                }
+            } else {
+                first = Some((pixel_um, extent_um, (er, pr, area)));
+            }
+        }
+    }
+    Ok(first.map(|(_, _, matched)| matched))
 }
 
 /// The rule for one `<scanSettings>`; `None` when it states no pixel size and no mismatch.
@@ -1281,9 +1306,9 @@ pub fn pixel_size_fix(s: &RawSettings) -> Option<PixelSizeFix> {
             // (HUPO-PSI/mzPeak-specification#23: 50 and 2500 over 150 × 100 µm were written as
             // stated with no word), in the unit it is written in; a stated unit that is no length
             // is not compared. An axis whose unit accession contradicts its unit name (D4) is read
-            // both ways: the name's reading first, then the accession's, and the one that passes is
-            // written — converted to micrometres when it is the accession's; neither passing, or
-            // nothing to test against, drops both sizes (the value could be the wrong data).
+            // under both labels, as is a contradictory extent. The unique physical scale is
+            // written, with an accession-side pixel reading converted to micrometres.
+            // Ambiguous or unsupported contradictions drop both sizes.
             let mut write = Vec::new();
             let mut by_accession = Vec::new();
             let mut extent_mismatches = Vec::new();
@@ -1303,13 +1328,14 @@ pub fn pixel_size_fix(s: &RawSettings) -> Option<PixelSizeFix> {
                 let extent_tries = readings(e);
                 let eu = extent_tries[0].unit;
                 let comparable = written_unit(p).is_none_or(|u| length_unit(&u).is_some());
-                let matched = extent_tries.iter().find_map(|er| {
-                    tries.iter().find(|r| approx(v * r.size * count, extent * er.size))
-                        .map(|r| (er, r))
-                });
+                let matched = match_pixel_geometry(v, count, extent, &tries, &extent_tries, false);
                 if !comparable {
                     write.push(as_stated);
-                } else if let Some((er, r)) = matched {
+                } else if matched.is_err() {
+                    dropped = Some(("x and y: pixel and extent admit multiple physical scales", format!(
+                        "{acc}={v} and {}={extent} admit more than one physical pixel and extent scale at count {count}; both sizes dropped", e.accession
+                    )));
+                } else if let Ok(Some((er, r, _))) = matched {
                     if !er.assumed {
                         extent_units.push((e.accession.clone(), Unit::from_name(er.unit)));
                     }
@@ -1376,8 +1402,7 @@ pub fn pixel_size_fix(s: &RawSettings) -> Option<PixelSizeFix> {
             };
             // Value and extent compared in µm, each in the unit it is written in (B17: the units were
             // ignored); a param without a known length unit is tested as µm, and the detail says so.
-            // A value whose unit accession contradicts its unit name is read both ways (D4): the
-            // name's reading first, then the accession's.
+            // Conflicting label pairs must support one physical pixel and extent scale (D4).
             let tries = readings(p);
             let extent_tries = readings(e);
             // What a kept value is written as: itself, and — a lone x — the same value as y. The
@@ -1386,18 +1411,11 @@ pub fn pixel_size_fix(s: &RawSettings) -> Option<PixelSizeFix> {
             let kept = |v: f64, um: bool| if acc == PIXEL_X { vec![(PIXEL_X, v, um), (PIXEL_Y, v, um)] } else { vec![(PIXEL_Y, v, um)] };
             let also_y = if acc == PIXEL_X { "; also written as IMS:1000047, which the vocabulary's IMS:1000046 gives when none is stated" } else { "" };
             // `(reading, as an area)` of the first reading that passes.
-            let passed = extent_tries.iter().find_map(|er| {
-                let extent_um = extent * er.size;
-                tries.iter().find_map(|r| {
-                    if approx(v.sqrt() * r.size * count, extent_um) {
-                        Some((*er, *r, true))
-                    } else if approx(v * r.size * count, extent_um) {
-                        Some((*er, *r, false))
-                    } else {
-                        None
-                    }
-                })
-            });
+            let passed = match match_pixel_geometry(v, count, extent, &tries, &extent_tries, true) {
+                Ok(passed) => passed,
+                Err(()) => return Some(fix("one value: pixel and extent admit multiple physical scales", vec![DROPPED], vec![],
+                    format!("{acc}={v} and {}={extent} admit more than one physical pixel and extent scale at count {count}; size dropped", e.accession))),
+            };
             let Some((er, r, area)) = passed else {
                 let eu = extent_tries[0].unit;
                 let note = assumed_length_note([(p, tries[0]), (e, extent_tries[0])]);
@@ -2650,7 +2668,7 @@ mod tests {
         // Without one, nothing tells 50 µm from 50 cm: dropped (owner decision D4).
         let untested = pixel_size_fix(&settings(&[("IMS:1000046", "50", cm), ("IMS:1000047", "50", cm)])).unwrap();
         assert_eq!((untested.case, untested.transformations.clone(), untested.write.len()), ("x and y: a unit contradiction nothing tests", vec![DROPPED], 0));
-        // Written as micrometre (mzdata took the name): the index row gives that unit, not the
+        // Written as micrometre after the geometry check: the index row gives that unit, not the
         // stated centimetre accession.
         let mut ss = ScanSettings { id: "s1".into(), ..Default::default() };
         for acc in [mzdata::curie!(IMS:1000046), mzdata::curie!(IMS:1000047)] {
@@ -2665,9 +2683,8 @@ mod tests {
         assert_eq!(pixel_size_fix(&settings(&[("IMS:1000046", "50", fine), ("IMS:1000047", "50", fine)])), None);
     }
 
-    /// Review 2026-09-30: a single value is tested in the unit mzdata writes it in — the unit
-    /// name's when mzdata knows the name — not by its accession, so what passes is written as it
-    /// passed. The extent is 3 px × 300 µm throughout.
+    /// The pixel size is written in the unit its extent equation supports.
+    /// The extent is 3 px × 300 µm throughout.
     #[test]
     fn one_value_is_tested_in_the_unit_it_is_written_in() {
         let one_y = |v: &str, unit: Option<(&str, &str)>| {
@@ -2693,6 +2710,23 @@ mod tests {
         let mut xy = settings(&[("IMS:1000046", "0.1", Some(("", "millimeter"))), ("IMS:1000047", "0.1", Some(("", "millimeter")))]);
         xy.params.iter_mut().for_each(|p| p.unit_accession = None);
         assert_eq!(pixel_size_fix(&xy), None);
+    }
+
+    #[test]
+    fn contradictory_extent_and_pixel_size_require_one_physical_scale() {
+        let cm_labelled_um = Some(("UO:0000015", "micrometer"));
+        let extent = [("IMS:1000042", "3", None), ("IMS:1000044", "300", cm_labelled_um)];
+        let lone = pixel_size_fix(&settings(&[&[(PIXEL_X, "100", cm_labelled_um)], &extent[..]].concat())).unwrap();
+        assert!(lone.write.is_empty() && lone.extent_units.is_empty());
+        assert_eq!(lone.transformations, [DROPPED]);
+        assert!(lone.detail.contains("multiple physical") || lone.detail.contains("more than one physical"));
+        let both = pixel_size_fix(&settings(&[&[(PIXEL_X, "100", cm_labelled_um), (PIXEL_Y, "100", UM)], &extent[..]].concat())).unwrap();
+        assert!(both.write.is_empty() && both.extent_units.is_empty());
+        assert_eq!(both.transformations, [DROPPED]);
+
+        let same = pixel_size_fix(&settings(&[(PIXEL_X, "1", UM), ("IMS:1000042", "3", None), ("IMS:1000044", "3", UM)])).unwrap();
+        assert_eq!(same.write, [(PIXEL_X, 1.0, false), (PIXEL_Y, 1.0, false)]);
+        assert_eq!(same.transformations, [AREA_TO_LENGTH]);
     }
 
     #[test]
@@ -2871,7 +2905,7 @@ mod tests {
         // A plain unit without a contradiction keeps today's report: written as stated, the axis listed.
         let plain = pixel_size_fix(&settings(&[&[("IMS:1000046", "7", UM), ("IMS:1000047", "50", UM)], &xy[..]].concat())).unwrap();
         assert_eq!((plain.transformations.len(), plain.extent_mismatches.len(), plain.write.len()), (0, 1, 2));
-        // Applying the accession's reading writes 50 µm over the stated 0.005 (held as µm, by the name).
+        // Applying the accession's reading writes 50 µm over the stated 0.005 (constructed with the named unit).
         let mut ss = ScanSettings { id: "s1".into(), ..Default::default() };
         ss.params.push(Param::builder().name("pixel size").curie(mzdata::curie!(IMS:1000046)).value(0.005).unit(Unit::Micrometer).build());
         apply(&by_acc, &mut ss);
