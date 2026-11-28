@@ -54,7 +54,9 @@ def mzml_rows(path, signals):
                 if "MS:1000574" in terms and payload:
                     payload = zlib.decompress(payload)
                 values = np.frombuffer(payload, dtype=TYPE[dtype])
-                if np.issubdtype(values.dtype, np.integer) and values.size and np.max(np.abs(values)) > 2**53:
+                if np.issubdtype(values.dtype, np.integer) and values.size and (
+                    int(values.min()) < -(2**53) or int(values.max()) > 2**53
+                ):
                     raise ValueError("large integer primary array needs exact integer comparison")
                 array_id, = primary
                 if array_id in arrays:
