@@ -27,7 +27,8 @@ Checked
             Every CURIE prefix in the index and array indices is in cv_list. Used
             vocabularies identify a version without an explicitly floating branch or placeholder.
             column_mapping time units are UO:0000031; mapping paths resolve (warn).
-            Imaging profile declares IMS in cv_list.
+            Declared imaging profile: committed IMS URI, one grid with two positive pixel counts,
+            physical units and mapped integer XY/Z positions. At least one scan has paired XY.
   parquet   (known Parquet data kinds only) PAR1 file; for every column chunk of
             every non-empty row group: column index, offset index, statistics
             (parquet.md "Index levels", conformance.md).
@@ -78,7 +79,7 @@ terms using local ontology snapshots. Without --obo, no ontology is loaded.
 Not checked: table CV-mapping rules and optional file CV-mapping rules,
 chunk value decoding and parallel lengths inside chunks unless --deep-signal,
 null-pair geometry beyond the >= 3 run rule, auxiliary arrays, provenance signatures, encryption,
-imaging pixel rules beyond the IMS declaration, CURIEs inside Parquet values.
+length-unit ancestry without its OBO, CURIEs inside arbitrary Parquet values.
 
 Large files: ZIP members are mmapped and handed to pyarrow as zero-copy
 BufferReader slices; table scans read only the needed columns in bounded batches.
@@ -540,8 +541,9 @@ def _check(arc, spec, rep, ontology, deep_ctx=None):
             if isinstance(cm, dict) and cm.get("path") in ("time", "scan_start_time") and cm.get("unit") not in (None, "UO:0000031"):
                 rep.error("time_unit", f["name"], f"{cm['path']} unit {cm.get('unit')} (conformance.md: minutes)")
 
-    if (meta.get("imaging") or {}).get("is_imaging") is True and "IMS" not in cv_ids:
-        rep.error("imaging_cv", "mzpeak_index.json", "imaging archive MUST declare IMS in cv_list (profiles/imaging.md)")
+    imaging = isinstance(meta.get("imaging"), dict) and meta["imaging"].get("is_imaging") is True
+    if imaging:
+        check_imaging_grid(meta, ontology, rep)
 
     # metadata tables first: their index ranges are the FK targets
     ranges = {}
@@ -563,6 +565,10 @@ def _check(arc, spec, rep, ontology, deep_ctx=None):
             check_signal(pf, f, ctx, prefixes, rep)
         elif kind in ("metadata", "scans", "precursors", "selected_ions", "products"):
             check_metadata(pf, f, ctx, rep)
+            if imaging and kind == "scans" and f.get("entity_type") == "spectrum":
+                check_imaging_positions(pf, f, rep)
+    if imaging and not rep.counts["imaging_positioned_scans"]:
+        rep.error("imaging_no_positions", None, "declared imaging archive has no scan with a paired XY position")
     check_point_counts(ctx, files, arc, names, rep)
 
     for p, n in sorted(prefixes.items()):
@@ -696,6 +702,66 @@ def _field(batch, path):
 
 def _is_uint(t):
     return pa.types.is_unsigned_integer(t)
+
+
+def check_imaging_grid(meta, ontology, rep):
+    member = "mzpeak_index.json"
+    ims_source = r"https://raw\.githubusercontent\.com/imzML/imzML/[0-9a-fA-F]{40}/imagingMS\.obo"
+    if not any(isinstance(cv, dict) and cv.get("id") == "IMS" and
+               re.fullmatch(ims_source, str(cv.get("uri"))) for cv in meta.get("cv_list", [])):
+        rep.error("imaging_cv", member, "declared imaging archives require the pinned 40-character IMS commit URI")
+
+    grids = 0
+    for settings in meta.get("scan_settings_list") or []:
+        if not isinstance(settings, dict):
+            continue
+        axes = []
+        for param in settings.get("parameters") or []:
+            if not isinstance(param, dict):
+                continue
+            acc = param.get("accession")
+            if acc in ("IMS:1000042", "IMS:1000043"):
+                axes.append(acc)
+                v = param.get("value")
+                positive_integer = (type(v) is int and v >= 1 or
+                                    isinstance(v, float) and v >= 1 and v.is_integer() or
+                                    isinstance(v, str) and re.fullmatch(r"[+]?0*[1-9][0-9]*", v.strip()))
+                if not positive_integer:
+                    rep.error("imaging_pixel_count", member, f"{acc} requires an integer count of at least one")
+            elif acc in ("IMS:1000044", "IMS:1000045", "IMS:1000046", "IMS:1000047"):
+                unit = param.get("unit")
+                if not isinstance(unit, str) or not unit:
+                    rep.error("imaging_length_unit", member, f"{acc} has no unit of length")
+                elif ontology is not None:
+                    term = ontology.aliases.get(unit, unit)
+                    if term in ontology.obsolete or not ontology.is_descendant(term, "UO:0000001"):
+                        rep.error("imaging_length_unit", member, f"{acc} uses {unit}, which is not a known length unit")
+        if axes:
+            grids += 1
+            if sorted(axes) != ["IMS:1000042", "IMS:1000043"]:
+                rep.error("imaging_grid_axes", member, "grid settings must contain one pixel count for each of x and y")
+    if grids != 1:
+        rep.error("imaging_grid_count", member, f"expected one settings entry describing the grid, found {grids}")
+
+
+def check_imaging_positions(pf, facet, rep):
+    schema = pf.schema_arrow
+    member = facet["name"]
+    mappings = {(m.get("path"), m.get("accession")) for m in facet.get("column_mapping") or [] if isinstance(m, dict)}
+    for column, term in (("position_x", "IMS:1000050"), ("position_y", "IMS:1000051"), ("position_z", "IMS:1000052")):
+        if column == "position_z" and column not in schema.names:
+            continue
+        if column not in schema.names or not pa.types.is_integer(schema.field(column).type):
+            rep.error("imaging_position_type", member, f"{column} must be an integer column")
+        if (column, term) not in mappings:
+            rep.error("imaging_position_mapping", member, f"{column} must be mapped to {term}")
+    if {"position_x", "position_y"}.issubset(schema.names):
+        for batch in _scan(pf, ["position_x", "position_y"]):
+            x = pc.is_valid(batch.column("position_x"))
+            y = pc.is_valid(batch.column("position_y"))
+            if pc.any(pc.not_equal(x, y)).as_py():
+                rep.error("imaging_position_pair", member, "a scan has only one of position_x and position_y")
+            rep.counts["imaging_positioned_scans"] += pc.sum(pc.and_(x, y)).as_py() or 0
 
 
 def check_metadata(pf, f, ctx, rep):

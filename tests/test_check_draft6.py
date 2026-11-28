@@ -230,6 +230,66 @@ class CheckDraft6(unittest.TestCase):
         build(p, point_members(), index=idx)
         self.assertFails(check_draft6.check_archive(p, self.spec), "index_schema")
 
+    def test_declared_imaging_profile(self):
+        xy = {"position_x": [50, None], "position_y": [14, None]}
+        mappings = [{"path": f"position_{axis}", "accession": f"IMS:100005{i}", "name": f"position {axis}"}
+                    for i, axis in enumerate("xyz")]
+        cv_uri = "https://raw.githubusercontent.com/imzML/imzML/" + "d" * 40 + "/imagingMS.obo"
+        grid = [{"accession": f"IMS:100004{i}", "name": "max count of pixels " + axis, "value": value}
+                for i, axis, value in [(2, "x", 3), (3, "y", "3")]]
+        pixel = {"accession": "IMS:1000046", "name": "pixel size (x)", "value": 2.5, "unit": "UO:0000017"}
+
+        def build_image(positions=xy, mapping=None, settings=None, uri=cv_uri, declare=True):
+            table = pa.table({"source_index": pa.array([0, 1], U64),
+                              **{col: pa.array(values) for col, values in positions.items()}})
+            members = {"meta.parquet": ("spectrum", "metadata", parquet_bytes(metadata_table([0, 1], [0, 0]))),
+                       "scan.parquet": ("spectrum", "scans", parquet_bytes(table))}
+            p = self.tmp / "image.mzpeak"
+            idx = build(p, members)
+            idx["files"][1]["column_mapping"] = mapping if mapping is not None else mappings[:2]
+            idx["metadata"]["cv_list"].append({"id": "IMS", "uri": uri, "version": "1.1.0"})
+            idx["metadata"]["imaging"] = {"is_imaging": declare}
+            idx["metadata"]["scan_settings_list"] = [
+                {"id": f"grid{i}", "parameters": params}
+                for i, params in enumerate(settings if settings is not None else [grid + [pixel]])]
+            build(p, members, index=idx)
+            return check_draft6.check_archive(p, self.spec)
+
+        good = build_image()
+        self.assertTrue(good["ok"], good["errors"])
+        self.assertEqual(good["counts"]["imaging_positioned_scans"], 1)
+        z = build_image(positions={**xy, "position_z": [22, None]}, mapping=mappings)
+        self.assertTrue(z["ok"], z["errors"])
+        for invalid, code in (
+            ({"uri": cv_uri.replace("d" * 40, "main")}, "imaging_cv"),
+            ({"settings": []}, "imaging_grid_count"),
+            ({"settings": [grid, grid]}, "imaging_grid_count"),
+            ({"settings": [[grid[0]], [grid[1]]]}, "imaging_grid_axes"),
+            ({"settings": [[grid[0], {**grid[1], "value": 0}]]}, "imaging_pixel_count"),
+            ({"settings": [[grid[0], {**grid[1], "value": 1.5}]]}, "imaging_pixel_count"),
+            ({"settings": [grid + [{**pixel, "unit": None}]]}, "imaging_length_unit"),
+            ({"mapping": mappings[:1]}, "imaging_position_mapping"),
+            ({"positions": {"position_x": [1, None]}}, "imaging_position_type"),
+            ({"positions": {**xy, "position_z": [1.1, None]}, "mapping": mappings}, "imaging_position_type"),
+            ({"positions": {**xy, "position_y": [None, 1]}}, "imaging_position_pair"),
+            ({"positions": {"position_x": [None, None], "position_y": [None, None]}}, "imaging_no_positions"),
+        ):
+            with self.subTest(code=code):
+                self.assertFails(build_image(**invalid), code)
+        inactive = build_image(positions={}, settings=[], mapping=[], declare=False)
+        self.assertTrue(inactive["ok"], inactive["errors"])
+
+    def test_imaging_length_unit_ancestry(self):
+        obo = self.tmp / "length.obo"
+        obo.write_text("[Term]\nid: UO:0000001\n[Term]\nid: UO:0000017\nis_a: UO:0000001\n"
+                       "[Term]\nid: UO:0000010\n")
+        ontology = check_draft6.SignalOntology([obo])
+        for unit, error in [("UO:0000017", False), ("UO:0000010", True), ("UO:9999999", True)]:
+            report = check_draft6.Report("image")
+            meta = {"scan_settings_list": [{"parameters": [{"accession": "IMS:1000044", "unit": unit}]}]}
+            check_draft6.check_imaging_grid(meta, ontology, report)
+            self.assertEqual(any(e["code"] == "imaging_length_unit" for e in report.errors), error)
+
     def test_entity_processing_id_only_records_overrides(self):
         for entity in ("spectrum", "chromatogram"):
             for reference, redundant in [(None, False), ("specific", False), ("default", True)]:

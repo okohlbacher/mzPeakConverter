@@ -77,7 +77,7 @@ python tests/zip_finalization.py target/release/mzpeak-convert
 Supply local OBO snapshots to check the ancestry and status of each signal array
 index's `data_type`, `array_type`, and `unit` terms. The gate reports separate
 errors for an unavailable vocabulary, an unknown term, an obsolete term, or
-incorrect ancestry. Omitting `--obo` runs the archive checks alone.
+incorrect ancestry. For a declared imaging profile, the checker reads the scan position columns and their mappings, checks XY null pairing and the presence of at least one positioned scan, and verifies the grid count, unit declarations and IMS commit URI. A supplied Units of Measurement ontology also verifies the ancestry of physical length units. Pixel coordinates can use absolute stage indices. Omitting `--obo` runs the archive checks alone. [Imaging validation requirements](https://github.com/HUPO-PSI/mzPeak-specification/blob/d62f97c11f49eb1841149f390c56d49324c3e5d4/docs/profiles/imaging.md#what-a-validator-checks)
 
 | Snapshot | SHA-256 |
 | --- | --- |
