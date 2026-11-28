@@ -23,7 +23,8 @@ fn main() -> io::Result<()> {
     )?
     .build()?;
     for batch in signatures_file {
-        for segment in validation::segment_signature_from_record_batch(&batch?)? {
+        let batch = batch.map_err(io::Error::other)?;
+        for segment in validation::segment_signature_from_record_batch(&batch)? {
             let mut stream = reader.open_stream(&segment.filename)?;
             let digest = segment.read_digest_from(&mut stream)?;
             if !matches!(

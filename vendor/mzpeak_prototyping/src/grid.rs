@@ -1025,8 +1025,15 @@ impl GridPolicy {
             Tolerance::PPM(limit) => (true, limit),
             Tolerance::Da(limit) => (false, limit),
         };
-        let max_error = model.error(array, relative).into_iter().fold(0.0_f64, |max, error| {
-            if error.is_finite() { max.max(error.abs()) } else { f64::INFINITY }
+        // Match the encoder and decoder's scalar rounding, including near bin boundaries.
+        let max_error = array.iter().fold(0.0_f64, |max, &value| {
+            let error = (value - model.from_index(model.to_index(value))).abs();
+            let error = if relative && error != 0.0 {
+                error / value.abs() * 1.0e6
+            } else {
+                error
+            };
+            if error.is_finite() { max.max(error) } else { f64::INFINITY }
         });
         (max_error.is_finite() && max_error <= limit, max_error)
     }
@@ -1135,6 +1142,19 @@ mod test {
 
     use mzdata::{self, prelude::*};
     use std::io;
+
+    #[test]
+    fn grid_fit_applies_tolerance_to_the_magnitude_of_the_round_trip_error() {
+        let grid = LinearGrid::new(100.0, 1.0, 1.0);
+        for tolerance in [Tolerance::Da(0.5), Tolerance::PPM(4000.0)] {
+            let (passes, error) = GridPolicy::max_fit_error(&grid, &[100.6], tolerance);
+            assert!(passes, "{tolerance:?}: {error}");
+        }
+        for tolerance in [Tolerance::Da(0.3), Tolerance::PPM(3000.0)] {
+            let (passes, error) = GridPolicy::max_fit_error(&grid, &[100.6], tolerance);
+            assert!(!passes, "{tolerance:?}: {error}");
+        }
+    }
 
     #[test]
     fn test_load_from_tdf() -> io::Result<()> {

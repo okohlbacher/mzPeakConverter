@@ -419,6 +419,9 @@ mod verify {
     }
 }
 
+#[cfg(feature = "verification")]
+pub use verify::{VerificationError, VerificationStatus};
+
 /// Compute a SHA-512 checksum of every column chunk in every row group of a Parquet file
 ///
 /// # Note
