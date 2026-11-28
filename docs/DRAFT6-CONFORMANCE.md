@@ -44,7 +44,7 @@ chromatogram array column with a single applicable pipeline across its traces
 names it in the Parquet array index. The entity row records its own processing
 reference. When an array's pipeline varies across rows and disagrees with the
 entity pipeline, the converter stores the exact per-array references in the
-entity's `mzML array processing overrides` parameter. This extension requires a
+entity's `mzML array processing overrides` parameter. On mzML export, a distinct entity pipeline is written as the standard `dataProcessingRef` attribute. An array that selects a different pipeline from that entity also receives a standard attribute, including when that array uses the run-default pipeline. This extension requires a
 reader that understands it. The standard Draft 6 fallback applies to other
 readers.
 

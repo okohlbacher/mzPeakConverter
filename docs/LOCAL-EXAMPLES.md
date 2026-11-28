@@ -36,11 +36,11 @@ route using copies of the two source LCDs. That route needs the [Windows Shimadz
 | `has_uv.mzpeak` | Read packed Parquet independently, check primary MS native IDs and all 24,310 centroid rows, 520 DAD wavelength native IDs with 96 samples each, and the TIC/DAD trace IDs. With the original ProteoWizard Agilent mzML, match each current export array exactly by native ID and compare all stored historical points at their original float widths, including both TIC and DAD chromatograms |
 | Both packed archives | A modern CLI export refuses pre-0.7.0 packed metadata with a reconversion diagnostic and leaves no output |
 
-The original files for the optional packed-example replays are in the reference fixture corpus.
+The release replays used the original files in the reference fixture checkout at `2ee2589`. The separate exploratory imaging header used in the first RC8 comparison has SHA-256 `7386af003f45d7f6b17fd74a786305151dcb5048cd9fcc7c5c0de945c472ce02`.
 
 | Source | SHA-256 |
 |---|---|
-| `Example_Processed.imzML` | `7386af003f45d7f6b17fd74a786305151dcb5048cd9fcc7c5c0de945c472ce02` |
+| `Example_Processed.imzML` | `066671590f01d4820b7ac5bd1f669d23dca04a91e40c08a35f7d0c6d6c729480` |
 | `Example_Processed.ibd` | `1a5410dd26e844f714b53db7506d8474a40af37323bf19396df68ea7733ded9a` |
 | `TOFsulfasMS4GHzDualMode+DADSpectra+UVSignal272-NoProfile.mzML` | `dc3e26d2f67d1e647e6d6ebc415f5e883c5aea2747f574333ad5f8e888bcc8ed` |
 

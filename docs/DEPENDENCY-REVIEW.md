@@ -73,9 +73,22 @@ The releases API lists 0.68.0 as the latest stable mzdata. The checked release p
 - mzdata 0.68 emits the TDF PASEF scan-window bounds under MS:1003437 and MS:1003438. The TDF adapter recognizes the new terms, orders the original limits and applies the source calibration. The compact and noncompact paths are compared against the same real acquisition.
 - mzdata’s unit-to-parameter helper spells hertz and dalton accessions without the required leading zeros. The converter uses numeric CURIE identity for these known units and preserves literal IDs for custom units. A second defect allowed the advisory XML unit name to override an accession. Checks cover both attribute orders and inline and grouped time arrays. The wire regressions exercise both formats.
 
+## Licensed readers tested on Windows
+
+Instrument SDKs are loaded at runtime. Their file versions and hashes identify a different part of the conversion path from the Rust dependency lockfile. The reviewed installation used ProteoWizard 3.0.26175, revision `31fd1ca`. The package includes the converter and its project-built glue. The SDKs came from the licensed Windows installation.
+
+| Runtime file | Version tested | SHA-256 |
+|---|---|---|
+| ProteoWizard `msconvert.exe` | 3.0.26175 | `0ecaa860301feaaad48be87d48d0874a30adcc88fe5f89429b03f8c7ddde1b1d` |
+| Shimadzu `IoModule.dll` | 5.0.0.0 | `2c31c6e7edb5d75d9898422332c0bafdc18e33deb2f3bf615367b3fd0307f312` |
+| SCIEX `Clearcore2.Data.dll` | 3.0.0.0 | `f430fe57af81d2e32b3aa384a504782d6818511e81190fa386f42070b67fe2fa` |
+| Agilent `MassSpecDataReader.dll` | 10.0.1.10305 | `156d11b29ee5f0684370c7e9bd31502e58e0633446bd7673d32fb8a4a1bcbb1a` |
+
+The Windows `sdk-provenance.json` records the companion DLLs and their version metadata. The Windows ProteoWizard conversions used the executable above. The independent IBMI OpenMS comparisons use their own pinned FileConverter executable. [Vendor loading and deployment](PLATFORM_SUPPORT.md)
+
 ## Verification
 
 - Rebuilt the baseline `8471874` converter immediately before testing it. Its 411 unit tests passed, with six fixture-dependent tests ignored. The pixel-size export, short-sidecar diagnostic, product decoding and checksum checks all passed at that baseline.
 - The combined refresh passed 702 tests on arm64 macOS using stable Rust with serial test execution, with 21 ignored. This includes 411 unit tests and integration suites for archive finalization, chromatograms, scan settings, spectrum products, fidelity, filtering and a real 48-spectrum Thermo RAW fixture. Focused follow-up checks passed for grouped SRM targets, legacy local acquisition clocks, and sidecars without a stated UUID or checksum. The Thermo test exercised spectra, trailer ordinals and the vendor status log through the installed .NET 11 runtime.
-- On arm64 macOS, Rust 1.88.0 passed the locked root `cargo check --tests` and standalone `cargo check --all-targets --features verification,thermo`. Locked `cargo metadata --filter-platform` found no declared Rust requirement above 1.88 for arm64 macOS, x86-64 Linux and x86-64 Windows. This platform metadata check confirms dependency resolution. The runtime checks in this review ran on macOS.
+- On arm64 macOS, Rust 1.88.0 passed the locked root `cargo check --tests` and standalone `cargo check --all-targets --features verification,thermo`. Locked `cargo metadata --filter-platform` found no declared Rust requirement above 1.88 for arm64 macOS, x86-64 Linux and x86-64 Windows. This platform metadata check confirms dependency resolution. This initial dependency check ran on macOS. The final candidate also has separate Linux and Windows executable, acquisition and SDK receipts in the release review.
 - `tests/zip_finalization.py` exercised three write limits through the CLI, including a central-directory write failure. Each invocation returned an error, preserved the previous archive byte-for-byte and removed its temporary output.
