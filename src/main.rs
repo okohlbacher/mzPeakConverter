@@ -2131,10 +2131,31 @@ fn is_tdf_dir(input: &Path) -> bool {
     input.is_dir() && has_nonempty(input, "analysis.tdf")
 }
 
-/// A failed mzdata open of `input`, with any file timsrust took for `analysis.tdf` /
-/// `analysis.tdf_bin` named when `input` is a TDF `.d` ([`bruker_native::name_timsrust_lookalikes`]).
-fn tdf_open_error(input: &Path, e: anyhow::Error) -> anyhow::Error {
-    if is_tdf_dir(input) { bruker_native::name_timsrust_lookalikes(input, e) } else { e }
+/// Supply input-specific context when the reader fails to open.
+fn reader_open_error(input: &Path, read_path: &Path, error: anyhow::Error) -> anyhow::Error {
+    if is_tdf_dir(input) {
+        return bruker_native::name_timsrust_lookalikes(input, error);
+    }
+    // mzdata reads the sidecar's UUID during open. On a short sidecar, report the
+    // stated UUID and the actual length even if the regular check was never reached.
+    if read_path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("imzml"))
+        && error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof)
+        && let Some(ibd) = imaging::ibd_beside(input).or_else(|| imaging::ibd_beside(read_path))
+        && let Ok(found) = imaging::ibd_uuid(&ibd)
+        && found.len() < 32
+        && let Ok(content) = imaging::read_file_content(read_path)
+        && let Some((stated, found)) = imaging::uuid_mismatch(&content, &found)
+    {
+        if !force() {
+            return ibd_uuid_mismatch_error(&ibd, stated, found);
+        }
+        return error.context(format!(
+            "{}: the .ibd begins with {}, the imzML states {stated}",
+            ibd.display(),
+            imaging::found_uuid_text(found)
+        ));
+    }
+    error
 }
 
 /// Print `scan,timsrust_1overk0,sdk_1overk0,abs_diff` for every mobility scan of a TDF `.d`, so the
@@ -2340,7 +2361,7 @@ fn report_inspect(input: &Path, skip_native: Option<&str>) -> Result<()> {
     }
     let mut reader = MZReaderType::<_, CentroidPeak, DeconvolutedPeak>::open_path(open_path)
         .with_context(|| format!("opening {}", input.display()))
-        .map_err(|e| tdf_open_error(input, e))?;
+        .map_err(|e| reader_open_error(input, open_path, e))?;
     recover_chromatogram_index(&mut reader, input, open_path);
     println!("format:        {}", reader_format(&reader));
     println!("spectra:       {}", reader.len());
@@ -2787,7 +2808,7 @@ fn convert_to_mzml(
     }
     let mut reader = MZReaderType::<_, CentroidPeak, DeconvolutedPeak>::open_path(&read_path)
         .with_context(|| format!("opening {}", input.display()))
-        .map_err(|e| tdf_open_error(input, e))?;
+        .map_err(|e| reader_open_error(input, &read_path, e))?;
     recover_chromatogram_index(&mut reader, input, &read_path);
     // A TDF with a ModelType-2 m/z calibration is read on timsrust's chord, as the archive lanes
     // read it since 0.14.0 (`convert_file`); through 0.16.0 this lane kept mzdata's ModelType-1
@@ -5676,7 +5697,7 @@ fn convert_file(
     }
     let mut reader = MZReaderType::<_, CentroidPeak, DeconvolutedPeak>::open_path(read_path)
         .with_context(|| format!("opening {}", input.display()))
-        .map_err(|e| tdf_open_error(input, e))?;
+        .map_err(|e| reader_open_error(input, read_path, e))?;
     // Before the TOF-grid branch below, which is handed this reader.
     recover_chromatogram_index(&mut reader, input, read_path);
     // mzdata applies a TDF's MzCalibration rows by default and reads every row as ModelType 1; a
