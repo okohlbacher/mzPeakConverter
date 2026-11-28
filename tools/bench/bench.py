@@ -67,9 +67,11 @@ def measure(target, cands, recipes, tmp):
     note = [] if rc0 == 0 else [e0]
     if rc0 != 0:
         rc1, s1, b1, m1 = "skipped", "", "", {}
-    elif "--lossless" in flags or ("--layout" in flags and flags[flags.index("--layout") + 1] == "point"):
+    elif "--lossless" in flags or (
+        "--mz-ppm" in LOSSY and "--layout" in flags and flags[flags.index("--layout") + 1] == "point"
+    ):
         rc1, s1, b1, m1 = "n/a", "", "", {}
-        note.append("recipe pins the point layout")
+        note.append("candidate conflicts with the recipe's signal options")
     else:
         rc1, s1, b1, m1, e1 = run(unit, tmp / "candidate.mzpeak", flags + LOSSY)
         if rc1 != 0:
