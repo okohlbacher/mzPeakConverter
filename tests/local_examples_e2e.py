@@ -22,6 +22,8 @@ sys.path.insert(0, str(ROOT / "tools"))
 from compare_lcd_native_mzml import NS, MZ_ARRAY, INTENSITY_ARRAY, decode_binary
 
 WAVELENGTH_ARRAY = "MS:1000617"
+TIME_ARRAY = "MS:1000595"
+ABSORBANCE_UNIT = "UO:0000269"
 
 
 def spectra(path):
@@ -45,6 +47,20 @@ def spectra(path):
             yield element.attrib["id"], arrays
             # ElementTree otherwise retains each empty spectrum element.
             stack[-1].remove(element)
+
+
+def chromatograms(path):
+    """Read the time and signal arrays of the small UV example."""
+    for chrom in ET.parse(path).iter(NS + "chromatogram"):
+        arrays = {}
+        for binary in chrom.iter(NS + "binaryDataArray"):
+            for cv in binary.findall(NS + "cvParam"):
+                accession = cv.get("accession")
+                if accession == TIME_ARRAY:
+                    arrays["time"] = (cv.get("unitAccession"), decode_binary(binary)[1])
+                elif accession == INTENSITY_ARRAY or cv.get("unitAccession") == ABSORBANCE_UNIT:
+                    arrays["intensity"] = (cv.get("unitAccession"), decode_binary(binary)[1])
+        yield chrom.attrib["id"], arrays
 
 
 def compare(expected, actual, mz_atol, match_ids=True):
@@ -146,7 +162,21 @@ def legacy_archive(path, converter, scratch, wavelength, imaging_source, wavelen
                 for i, sid in enumerate(uv_ids):
                     np.testing.assert_array_equal(wave[i], expected[sid][WAVELENGTH_ARRAY].astype(np.float32))
                     np.testing.assert_array_equal(signal[i], expected[sid][INTENSITY_ARRAY].astype(np.float32))
-                print(f"OK {path.name} packed MS and DAD pairs match the source replay at historical widths")
+                original_traces = dict(chromatograms(wavelength_source))
+                modern_traces = dict(chromatograms(exported))
+                assert set(original_traces) == set(traces)
+                assert set(modern_traces) == {*traces, "BPC"}, "retain source traces and synthesize only BPC"
+                trace_index = np.asarray(column(archive, "chromatograms_data", "point", "chromatogram_index"))
+                assert Counter(trace_index) == {0: 212, 1: 526}
+                for i, sid in enumerate(traces):
+                    for kind, (unit, values) in original_traces[sid].items():
+                        actual_unit, actual = modern_traces[sid][kind]
+                        assert actual_unit == unit
+                        np.testing.assert_array_equal(actual, values)
+                        field = "intensity_f32_au" if kind == "intensity" and unit == ABSORBANCE_UNIT else kind
+                        stored = np.asarray(column(archive, "chromatograms_data", "point", field))[trace_index == i]
+                        np.testing.assert_array_equal(stored, values)
+                print(f"OK {path.name} packed MS and DAD pairs and both source traces match the replay")
         else:
             assert ids == [f"Scan={i}" for i in range(1, 10)]
             assert len(points) == 36856
