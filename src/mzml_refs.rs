@@ -427,6 +427,7 @@ pub struct DanglingRefs {
     spectrum_files: HashMap<String, String>,
     vocabularies: Vec<ControlledVocabularyEntry>,
     processing_scopes: ProcessingScopes,
+    recover_legacy_processing: bool,
     /// The run's `startTimeStamp` as the source's header writes it ([`Header`]).
     start_time_stamp: Option<String>,
     run_parameters: Vec<mzpeak_prototyping::reader::ProductParameter>,
@@ -441,6 +442,32 @@ pub(crate) struct ProcessingScopes {
 }
 
 impl ProcessingScopes {
+    /// The Draft 6 release candidates before native IDREF support wrote legacy userParam markers.
+    /// Require the generated default pipeline and the exact historical writer provenance.
+    fn has_legacy_converter_processing(&self, source: &impl MSDataFileMetadata) -> bool {
+        use mzdata::params::ParamValue;
+        let Some(default) = self.spectrum_default.as_deref() else { return false };
+        if !crate::is_numbered_id(default, "mzpeak_convert_to_mzml")
+            || self.chromatogram_default.as_deref().is_some_and(|id| id != default)
+        {
+            return false;
+        }
+        let Some(pipeline) = source.data_processings().first().filter(|dp| dp.id == default) else { return false };
+        let Some(method) = pipeline.methods.last() else { return false };
+        if !method.params.iter().any(|p| p.curie() == Some(mzdata::curie!(MS:1000544)))
+            || !method.params.iter().any(|p| p.accession.is_none() && p.name == "conversion options")
+        {
+            return false;
+        }
+        source.softwares().iter().any(|sw| {
+            sw.id == method.software_reference && crate::is_numbered_id(&sw.id, "mzpeak-convert")
+                && sw.version.strip_prefix("0.19.0-rc.").and_then(|n| n.parse::<u8>().ok())
+                    .is_some_and(|n| (1..=10).contains(&n))
+                && sw.params.iter().any(|p| p.curie() == Some(mzdata::curie!(MS:1000799))
+                    && p.value.as_str() == "mzpeak-convert")
+        })
+    }
+
     fn parse(input: impl BufRead) -> Result<(Self, HashMap<String, String>)> {
         let mut reader = quick_xml::Reader::from_reader(input);
         let mut buf = Vec::new();
@@ -517,6 +544,7 @@ impl DanglingRefs {
         ) {
             run.default_data_processing_id = Some(id.clone());
         }
+        this.recover_legacy_processing = scopes.has_legacy_converter_processing(target);
         this.processing_scopes = scopes;
         if !this.spectrum_files.is_empty() {
             log::info!("{} spectra name a source file (sourceFileRef); kept as the spectrum parameter {SOURCE_FILE_REF:?}", this.spectrum_files.len());
@@ -535,14 +563,13 @@ impl DanglingRefs {
 
     pub fn spectrum_processing(&mut self, spectrum: &mut mzdata::spectrum::MultiLayerSpectrum) {
         let entity = self.processing_scopes.spectra.get(spectrum.description.id.as_str()).cloned();
-        let default = self.processing_scopes.spectrum_default.clone();
         if let Some(id) = entity.as_ref().filter(|id| !self.processing.contains(*id)) {
             self.note("dataProcessingRef", id.clone());
         }
         if let Some(arrays) = spectrum.arrays.as_mut() {
             self.check_arrays(arrays);
         }
-        Self::store_processing(&self.processing, &mut spectrum.description.params, spectrum.arrays.as_mut(), entity.as_deref(), default.as_deref());
+        self.store_processing(&mut spectrum.description.params, spectrum.arrays.as_mut(), entity.as_deref(), None);
     }
 
     pub fn chromatogram_processing(&mut self, chrom: &mut mzdata::spectrum::Chromatogram) {
@@ -552,59 +579,65 @@ impl DanglingRefs {
             self.note("dataProcessingRef", id);
         }
         self.check_arrays(&mut chrom.arrays);
-        let default = self.processing_scopes.spectrum_default.as_deref();
         let mut params = std::mem::take(chrom.params_mut());
-        let legacy = Self::legacy_entity_processing(&self.processing, &params);
-        let entity = entity.as_deref().or(legacy.as_deref()).or(self.processing_scopes.chromatogram_default.as_deref());
-        Self::store_processing(&self.processing, &mut params, Some(&mut chrom.arrays), entity, default);
+        self.store_processing(&mut params, Some(&mut chrom.arrays), entity.as_deref(),
+                              self.processing_scopes.chromatogram_default.as_deref());
         *chrom.params_mut() = params;
     }
 
-    fn legacy_entity_processing(processing: &HashSet<String>, params: &[mzdata::Param]) -> Option<String> {
-        use mzdata::io::mzml::LEGACY_ENTITY_PROCESSING_PARAM;
-        use mzdata::params::ParamValue;
-        params.iter().filter(|p| p.accession.is_none() && p.name == LEGACY_ENTITY_PROCESSING_PARAM)
-            .map(|p| p.value.as_str()).find(|id| processing.contains(id.as_ref())).map(|id| id.into_owned())
-    }
-
     fn store_processing(
-        processing: &HashSet<String>, params: &mut Vec<mzdata::Param>,
-        arrays: Option<&mut mzdata::spectrum::BinaryArrayMap>, entity: Option<&str>, default: Option<&str>,
+        &self, params: &mut Vec<mzdata::Param>, mut arrays: Option<&mut mzdata::spectrum::BinaryArrayMap>,
+        explicit: Option<&str>, list_default: Option<&str>,
     ) {
-        use mzdata::io::mzml::LEGACY_ENTITY_PROCESSING_PARAM;
+        use mzdata::io::mzml::{LEGACY_ENTITY_PROCESSING_PARAM, LITERAL_PROCESSING_PARAM_PREFIX};
         use mzdata::params::ParamValue;
-        let legacy = Self::legacy_entity_processing(processing, params);
-        let entity = entity.or(legacy.as_deref()).filter(|id| processing.contains(*id) && Some(*id) != default);
-        params.retain(|p| p.accession.is_some() || p.name != LEGACY_ENTITY_PROCESSING_PARAM
-            || !processing.contains(p.value.as_str().as_ref()));
+        let mut legacy_entity = None;
+        params.retain_mut(|param| {
+            if param.accession.is_some() {
+                return true;
+            }
+            if self.recover_legacy_processing {
+                if param.name == LEGACY_ENTITY_PROCESSING_PARAM
+                    && self.processing.contains(param.value.as_str().as_ref())
+                {
+                    legacy_entity.get_or_insert_with(|| param.value.as_str().into_owned());
+                    return false;
+                }
+                if param.name == ARRAY_PROCESSING_PARAM
+                    && let Some(arrays) = arrays.as_deref_mut()
+                    && let Ok(legacy) = serde_json::from_str::<Vec<(mzdata::spectrum::ArrayType, Box<str>)>>(&param.value.as_str())
+                    && !legacy.is_empty()
+                    && legacy.iter().all(|(kind, id)| arrays.has_array(kind) && self.processing.contains(id.as_ref()))
+                {
+                    for (kind, reference) in legacy {
+                        if let Some(array) = arrays.get_mut(&kind)
+                            && array.data_processing_reference().is_none()
+                        {
+                            array.set_data_processing_reference(Some(reference));
+                        }
+                    }
+                    return false;
+                }
+            }
+            if matches!(param.name.as_str(), ENTITY_PROCESSING_PARAM | LEGACY_ENTITY_PROCESSING_PARAM | ARRAY_PROCESSING_PARAM)
+                || param.name.starts_with(LITERAL_PROCESSING_PARAM_PREFIX)
+            {
+                param.name.insert_str(0, LITERAL_PROCESSING_PARAM_PREFIX);
+            }
+            true
+        });
+        let default = self.processing_scopes.spectrum_default.as_deref();
+        let entity = explicit.or(legacy_entity.as_deref()).or(list_default)
+            .filter(|id| self.processing.contains(*id) && Some(*id) != default);
         let id_param = |name: &str, id: &str| mzdata::Param::new_key_value(name, mzdata::params::Value::String(id.into()));
         if let Some(id) = entity {
             params.insert(0, id_param(ENTITY_PROCESSING_PARAM, id));
         }
         if let Some(arrays) = arrays {
-            // Earlier exports can carry overrides only in the converter's compatibility parameter.
-            // A standard array attribute is authoritative when both representations are present.
-            params.retain(|param| {
-                if param.accession.is_some() || param.name != ARRAY_PROCESSING_PARAM {
-                    return true;
-                }
-                let Ok(legacy) = serde_json::from_str::<Vec<(mzdata::spectrum::ArrayType, Box<str>)>>(&param.value.as_str()) else {
-                    return true;
-                };
-                for (kind, reference) in legacy {
-                    if processing.contains(reference.as_ref())
-                        && let Some(array) = arrays.get_mut(&kind)
-                        && array.data_processing_reference().is_none()
-                    {
-                        array.set_data_processing_reference(Some(reference));
-                    }
-                }
-                false
-            });
             // A facet-wide array index cannot represent a row-specific override. Preserve it on
             // the entity as an extension so this converter can round-trip its exact array scope.
             let mut overrides: Vec<_> = arrays.iter().filter_map(|(kind, array)| {
-                let id = array.data_processing_reference().filter(|id| processing.contains(*id))?;
+                let id = array.data_processing_reference().filter(|id| self.processing.contains(*id))?;
                 (Some(id) != entity).then_some((kind, id))
             }).collect();
             if !overrides.is_empty() {

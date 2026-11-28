@@ -1446,11 +1446,11 @@ pub trait VisitorBuilderBase<'a, T> {
     }
 
     fn visit_processing_id(&mut self, entries: &StructArray, index: usize) where T: ParamDescribed {
-        let column = entries.column(index);
+        let Ok(Some(column)) = crate::param::processing_id_strings(entries.column(index)) else { return };
+        let ids = column.as_string::<i64>();
         for (row, description) in self.iter_instances() {
-            let value = column.as_string_opt::<i64>().and_then(|strings| strings.is_valid(row).then(|| strings.value(row)))
-                .or_else(|| column.as_string_opt::<i32>().and_then(|strings| strings.is_valid(row).then(|| strings.value(row))));
-            if let Some(id) = value {
+            if ids.is_valid(row) {
+                let id = ids.value(row);
                 description.add_param(mzdata::Param::new_key_value(
                     crate::param::ENTITY_PROCESSING_PARAM,
                     mzdata::params::Value::String(id.into()),

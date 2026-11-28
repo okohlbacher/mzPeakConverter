@@ -7,7 +7,7 @@ use std::{
 };
 
 use arrow::{
-    array::{Array, ArrayBuilder, ArrayRef, AsArray, LargeStringArray, RecordBatch, StringArray},
+    array::{Array, ArrayBuilder, AsArray, BooleanArray, RecordBatch},
     datatypes::{Field, FieldRef, Schema},
 };
 use mzpeaks::{CentroidPeak, DeconvolutedPeak};
@@ -70,23 +70,20 @@ pub fn omit_default_entity_processing(
         return Ok(None);
     };
     let array = batch.column(index);
-    let replace = if let Some(values) = array.as_any().downcast_ref::<LargeStringArray>() {
-        values.iter().any(|id| id == Some(default)).then(|| {
-            Arc::new(values.iter().map(|id| id.filter(|id| *id != default)).collect::<LargeStringArray>()) as ArrayRef
-        })
-    } else if let Some(values) = array.as_any().downcast_ref::<StringArray>() {
-        values.iter().any(|id| id == Some(default)).then(|| {
-            Arc::new(values.iter().map(|id| id.filter(|id| *id != default)).collect::<StringArray>()) as ArrayRef
-        })
-    } else {
-        None
+    if array.null_count() == array.len() {
+        return Ok(None);
+    }
+    let Some(values) = crate::param::processing_id_strings(array)? else {
+        return Ok(None);
     };
-    replace.map(|array| {
-        let mut columns = batch.columns().to_vec();
-        columns[index] = array;
-        let schema = nullable_entity_processing_schema(batch.schema_ref());
-        RecordBatch::try_new(Arc::new(schema), columns)
-    }).transpose()
+    let is_default: BooleanArray = values.as_string::<i64>().iter().map(|id| id == Some(default)).collect();
+    if is_default.true_count() == 0 {
+        return Ok(None);
+    }
+    let mut columns = batch.columns().to_vec();
+    columns[index] = arrow::compute::nullif(array, &is_default)?;
+    let schema = nullable_entity_processing_schema(batch.schema_ref());
+    RecordBatch::try_new(Arc::new(schema), columns).map(Some)
 }
 
 mod array_buffer;

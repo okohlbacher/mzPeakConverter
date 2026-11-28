@@ -17,6 +17,20 @@ use parquet::{
 };
 use serde::{ser::SerializeSeq, Deserialize, Serialize};
 
+/// Interpret Arrow's lossless Parquet string representations as processing identifiers.
+pub(crate) fn processing_id_strings(column: &ArrayRef) -> Result<Option<ArrayRef>, arrow::error::ArrowError> {
+    use arrow::datatypes::DataType;
+    let wire = match column.data_type() {
+        DataType::Dictionary(_, values) => values.as_ref(),
+        wire => wire,
+    };
+    if matches!(wire, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) {
+        arrow::compute::cast(column, &DataType::LargeUtf8).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
 /// A list of ion mobility point measures for scans
 pub const ION_MOBILITY_SCAN_TERMS: [mzdata::params::CURIE; 4] = [
     // ion mobility drift time
@@ -2379,7 +2393,7 @@ pub fn normalize_wire_metadata(metadata: &mut serde_json::Map<String, serde_json
 /// Internal mzdata bridge for the Draft 6 entity processing reference.
 pub const ENTITY_PROCESSING_PARAM: &str = mzdata::io::mzml::ENTITY_PROCESSING_PARAM;
 /// Preserves per-entity, per-array processing overrides that cannot be expressed by a static array index.
-pub const ARRAY_PROCESSING_PARAM: &str = "mzML array processing overrides";
+pub const ARRAY_PROCESSING_PARAM: &str = mzdata::io::mzml::ARRAY_PROCESSING_PARAM;
 
 /// Private selected-ion extension for the zero-based precursor row within one spectrum.
 pub const PRECURSOR_ORDINAL_COLUMN: &str = "opt_mzpeakconverter_precursor_ordinal";

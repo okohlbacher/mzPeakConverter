@@ -42,9 +42,11 @@ const BUFFER_SIZE: usize = 10000;
 /// Internal marker used by the converter reader when loading an entity-level processing override.
 pub const ENTITY_PROCESSING_PARAM: &str = "mzPeak internal entity processing id";
 pub const LEGACY_ENTITY_PROCESSING_PARAM: &str = "mzPeak entity processing id";
+pub const ARRAY_PROCESSING_PARAM: &str = "mzML array processing overrides";
+pub const LITERAL_PROCESSING_PARAM_PREFIX: &str = "mzpeak-convert: literal parameter: ";
 
 fn is_entity_processing_param(param: &Param) -> bool {
-    !param.is_controlled() && matches!(param.name.as_str(), ENTITY_PROCESSING_PARAM | LEGACY_ENTITY_PROCESSING_PARAM)
+    !param.is_controlled() && param.name == ENTITY_PROCESSING_PARAM
 }
 
 macro_rules! bstart {
@@ -267,6 +269,10 @@ impl<W: io::Write> InnerXMLWriter<W> {
     }
 
     pub fn write_param<P: ParamLike>(&mut self, param: &P) -> WriterResult {
+        self.write_param_named(param, param.name())
+    }
+
+    fn write_param_named<P: ParamLike>(&mut self, param: &P, name: &str) -> WriterResult {
         let mut elt = if !param.is_controlled() {
             let mut elt = bstart!("userParam");
             if let Some(tp) = param_val_xsd(&param.value()) {
@@ -283,7 +289,7 @@ impl<W: io::Write> InnerXMLWriter<W> {
             elt
         };
 
-        attrib!("name", param.name(), elt);
+        attrib!("name", name, elt);
         let param_val = param.value();
         if !param_val.is_empty() && !param_val.is_buffer() {
             attrib!("value", param_val, elt);
@@ -1750,10 +1756,9 @@ where
         &mut self,
         spectrum: &S,
     ) -> WriterResult {
-        let selected = self.entity_processing_id.as_deref();
-        self.handle.write_param_list(spectrum.params().iter().filter(|p| {
-            !(is_entity_processing_param(p) && selected.is_some_and(|id| p.value.as_str() == id))
-                && (spectrum.ms_level() == 0 || (**p != MS1_SPECTRUM && **p != MSN_SPECTRUM))
+        let is_mass_spectrum = spectrum.ms_level() > 0;
+        self.write_observation_params(spectrum.params().iter().filter(|p| {
+            !is_mass_spectrum || (**p != MS1_SPECTRUM && **p != MSN_SPECTRUM)
         }))
     }
 }
@@ -1778,10 +1783,27 @@ where
     }
 
     pub fn write_chromatogram_params(&mut self, chromatogram: &Chromatogram) -> WriterResult {
+        self.write_observation_params(chromatogram.params().iter())
+    }
+
+    fn write_observation_params<'a>(&mut self, params: impl Iterator<Item = &'a Param>) -> WriterResult {
         let selected = self.entity_processing_id.as_deref();
-        self.handle.write_param_list(chromatogram.params().iter().filter(|p| {
-            !(is_entity_processing_param(p) && selected.is_some_and(|id| p.value.as_str() == id))
-        }))
+        for param in params {
+            let name = param.name.as_str();
+            if !param.is_controlled() {
+                if let Some(literal) = name.strip_prefix(LITERAL_PROCESSING_PARAM_PREFIX) {
+                    self.handle.write_param_named(param, literal)?;
+                    continue;
+                }
+                if name == ARRAY_PROCESSING_PARAM
+                    || (is_entity_processing_param(param) && selected.is_some_and(|id| param.value.as_str() == id))
+                {
+                    continue;
+                }
+            }
+            self.handle.write_param(param)?;
+        }
+        Ok(())
     }
 
     /// Emit an array override only when its declared pipeline differs from its effective parent.

@@ -660,6 +660,15 @@ fn mzml_processing_attributes_preserve_entity_and_array_precedence() {
         &format!(r#"<userParam name="mzML array processing overrides" value="{stale}"/><scanList count="1">"#),
         1,
     );
+    let text = text.replacen(
+        r#"<spectrum index="2" id="scan=21" defaultArrayLength="0">"#,
+        &format!(r#"<spectrum index="2" id="scan=21" defaultArrayLength="0">
+        <userParam name="mzPeak entity processing id" value="{ROW}"/>
+        <userParam name="mzPeak internal entity processing id" value="{ROW}"/>
+        <userParam name="mzML array processing overrides" value="{stale}"/>
+        <userParam name="mzpeak-convert: literal parameter: ordinary name" value="literal prefix"/>"#),
+        1,
+    );
     let (head, tail) = text.split_once("<chromatogramList ").unwrap();
     let head = head.replacen(
         r#"<binaryDataArray encodedLength="108" dataProcessingRef="CompassXtract_x0020_processing">"#,
@@ -688,9 +697,16 @@ fn mzml_processing_attributes_preserve_entity_and_array_precedence() {
         assert!(report.data_processings.iter().any(|(id, _)| id == ROW));
         assert!(report.data_processings.iter().any(|(id, _)| id == RUN));
         let text = std::fs::read_to_string(p(file)).unwrap();
-        assert!(!text.contains(mzpeak_prototyping::param::ENTITY_PROCESSING_PARAM));
-        assert_eq!(text.matches(mzdata::io::mzml::LEGACY_ENTITY_PROCESSING_PARAM).count(), 1);
         assert!(text.contains("ordinary note, no pipeline"));
+        let literal = text.split_once(r#"<spectrum id="scan=21""#).unwrap().1.split_once("</spectrum>").unwrap().0;
+        assert!(!literal.contains("dataProcessingRef="), "{file} {literal}");
+        for name in ["mzPeak entity processing id", "mzPeak internal entity processing id",
+                     "mzML array processing overrides", "mzpeak-convert: literal parameter: ordinary name"] {
+            assert!(literal.contains(&format!(r#"name="{name}""#)), "{file} {name}");
+        }
+        assert!(literal.contains("literal prefix"));
+        assert!(literal.contains(stale.as_ref()));
+        assert!(!text.contains("mzpeak-convert: literal parameter: mzPeak"));
         let second = text.split_once(r#"<spectrum id="scan=20""#).unwrap().1.split_once("</spectrum>").unwrap().0;
         assert!(!second.split_once('>').unwrap().0.contains("dataProcessingRef="));
         assert!(second.contains(&format!(r#"dataProcessingRef="{RUN}""#)));
