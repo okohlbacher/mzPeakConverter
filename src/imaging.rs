@@ -1130,14 +1130,7 @@ fn normalized_unit_name(name: &str) -> String {
     name.trim().to_lowercase().replace("metre", "meter").replace("µm", "micrometer").replace("μm", "micrometer")
 }
 
-/// The unit a param is written in: its unit NAME's when mzdata knows the name — mzdata lets a known
-/// name override the accession, whatever the attribute order — else its unit accession as stated.
-/// The pixel-size rule tests and keeps this unit, so a tested value is written in the unit it
-/// passed in (review 2026-09-30: tested by accession, a centimetre accession named "micrometer"
-/// passed as 0.01 cm and was written as 0.01 µm).
-///
-/// ponytail: an accession mzdata does not know (metre, UO:0000008) counts as stated, though mzdata
-/// writes that param without a unit; no corpus imzML states one.
+/// The unit name is the first length interpretation tried by the imzML pixel-size rule.
 fn written_unit(q: &RawParam) -> Option<String> {
     let by_name = q.unit_name.as_deref().and_then(|n| Unit::from_name(n).to_curie());
     by_name.map(|c| c.to_string()).or_else(|| q.unit_accession.clone())
@@ -1154,10 +1147,9 @@ struct Reading {
     assumed: bool,
 }
 
-/// The length readings of a param's unit, in the order the rule tries them: the unit it is written
-/// in ([`written_unit`]) — micrometre, noted as assumed, when that is no known length — and then,
-/// where the unit accession names a known length the name contradicts, the accession's (owner
-/// decision D4: 31 of 479 public imzML files state `UO:0000015`, centimetre, named "micrometer").
+/// Try the recognized unit name first, with micrometre assumed where neither label supplies a
+/// known length. Then try the accession where it names a different length.
+/// This covers the public imzML files that label the centimetre accession as micrometer.
 fn readings(q: &RawParam) -> Vec<Reading> {
     let written = written_unit(q).as_deref().and_then(length_unit);
     let mut out = vec![match written {
@@ -1198,6 +1190,8 @@ pub struct PixelSizeFix {
     /// (an area's root keeps a stated length unit, so the values are not all µm) — until
     /// [`check_written_units`] replaces it by the unit the writer's param actually carries.
     pub write_units: Vec<Option<String>>,
+    /// Extent units supported by the same count and size equation.
+    pub extent_units: Vec<(String, Unit)>,
     /// Unit accession/name disagreements seen on the pixel-size and extent params.
     pub unit_mismatches: Vec<String>,
     /// `(param accession, stated unit accession)` of those params, to compare with what was written.
@@ -1257,6 +1251,7 @@ pub fn pixel_size_fix(s: &RawSettings) -> Option<PixelSizeFix> {
             .map(|&(a, _, um)| if um { Some("UO:0000017".into()) } else { get(a).or(x).and_then(written_unit) })
             .collect(),
         write,
+        extent_units: Vec::new(),
         by_accession: Vec::new(),
         single: false,
         unit_mismatches: unit_mismatches.clone(),
@@ -1292,6 +1287,7 @@ pub fn pixel_size_fix(s: &RawSettings) -> Option<PixelSizeFix> {
             let mut write = Vec::new();
             let mut by_accession = Vec::new();
             let mut extent_mismatches = Vec::new();
+            let mut extent_units = Vec::new();
             let mut details = Vec::new();
             let mut dropped: Option<(&'static str, String)> = None;
             for ((p, v, acc), axis) in [(px, vx, PIXEL_X), (py, vy, PIXEL_Y)].into_iter().zip(AXES) {
@@ -1304,18 +1300,26 @@ pub fn pixel_size_fix(s: &RawSettings) -> Option<PixelSizeFix> {
                     write.push(as_stated);
                     continue;
                 };
-                let (eu, e_size) = readings(e)[0].unit_size();
-                let extent_um = extent * e_size;
-                let passes = |r: &Reading| approx(v * r.size * count, extent_um);
-                // A stated unit that is no length is not compared (the name's reading is then
-                // micrometre assumed, which the two-value case does not write over a stated unit).
+                let extent_tries = readings(e);
+                let eu = extent_tries[0].unit;
                 let comparable = written_unit(p).is_none_or(|u| length_unit(&u).is_some());
-                if !comparable || passes(&tries[0]) {
+                let matched = extent_tries.iter().find_map(|er| {
+                    tries.iter().find(|r| approx(v * r.size * count, extent * er.size))
+                        .map(|r| (er, r))
+                });
+                if !comparable {
                     write.push(as_stated);
-                } else if let Some(r) = tries.get(1).filter(|r| passes(r)) {
-                    write.push((acc, v * r.size, true));
-                    by_accession.push(acc);
-                    details.push(format!("{acc}={v} {} by its unit accession (named {:?}): {v} {} × {count} = {extent} {eu}; written as {} micrometer", r.unit, p.unit_name.as_deref().unwrap_or(""), r.unit, v * r.size));
+                } else if let Some((er, r)) = matched {
+                    if !er.assumed {
+                        extent_units.push((e.accession.clone(), Unit::from_name(er.unit)));
+                    }
+                    if r.by_accession {
+                        write.push((acc, v * r.size, true));
+                        by_accession.push(acc);
+                        details.push(format!("{acc}={v} {} by its unit accession (named {:?}): {v} {} × {count} = {extent} {}; written as {} micrometer", r.unit, p.unit_name.as_deref().unwrap_or(""), r.unit, er.unit, v * r.size));
+                    } else {
+                        write.push(as_stated);
+                    }
                 } else if tries.len() > 1 {
                     dropped = Some(("x and y: a unit contradiction that passes under neither reading", format!("{acc}={v}: neither {v} {} (the unit name) nor {v} {} (the unit accession) × {count} is the max dimension {extent} {eu}; both sizes dropped", tries[0].unit, tries[1].unit)));
                     write.push(as_stated);
@@ -1344,7 +1348,7 @@ pub fn pixel_size_fix(s: &RawSettings) -> Option<PixelSizeFix> {
             };
             let detail = if transformations.is_empty() { String::new() } else { std::iter::once(format!("x={vx} y={vy}")).chain(details).collect::<Vec<_>>().join("; ") };
             let f = fix(case, transformations, write, detail);
-            let f = PixelSizeFix { extent_mismatches, by_accession, ..f };
+            let f = PixelSizeFix { extent_mismatches, extent_units, by_accession, ..f };
             Some(f).filter(|f| !f.transformations.is_empty() || !f.unit_mismatches.is_empty() || !f.extent_mismatches.is_empty())
         }
         (Some(p), None) | (None, Some(p)) => {
@@ -1375,27 +1379,28 @@ pub fn pixel_size_fix(s: &RawSettings) -> Option<PixelSizeFix> {
             // A value whose unit accession contradicts its unit name is read both ways (D4): the
             // name's reading first, then the accession's.
             let tries = readings(p);
-            let er = readings(e)[0];
-            let (eu, e_size) = er.unit_size();
-            let extent_um = extent * e_size;
-            let assumed: Vec<&str> = [(p, tries[0].assumed), (e, er.assumed)].into_iter().filter(|(_, a)| *a).map(|(q, _)| q.accession.as_str()).collect();
-            let note = if assumed.is_empty() { String::new() } else { format!(" ({} without a length unit: micrometre assumed)", assumed.join(", ")) };
+            let extent_tries = readings(e);
             // What a kept value is written as: itself, and — a lone x — the same value as y. The
             // vocabulary gives `IMS:1000046` that meaning when no `IMS:1000047` is stated, so the
             // y states nothing new and declares nothing; a lone y says nothing about x.
             let kept = |v: f64, um: bool| if acc == PIXEL_X { vec![(PIXEL_X, v, um), (PIXEL_Y, v, um)] } else { vec![(PIXEL_Y, v, um)] };
             let also_y = if acc == PIXEL_X { "; also written as IMS:1000047, which the vocabulary's IMS:1000046 gives when none is stated" } else { "" };
             // `(reading, as an area)` of the first reading that passes.
-            let passed = tries.iter().find_map(|r| {
-                if approx(v.sqrt() * r.size * count, extent_um) {
-                    Some((*r, true))
-                } else if approx(v * r.size * count, extent_um) {
-                    Some((*r, false))
-                } else {
-                    None
-                }
+            let passed = extent_tries.iter().find_map(|er| {
+                let extent_um = extent * er.size;
+                tries.iter().find_map(|r| {
+                    if approx(v.sqrt() * r.size * count, extent_um) {
+                        Some((*er, *r, true))
+                    } else if approx(v * r.size * count, extent_um) {
+                        Some((*er, *r, false))
+                    } else {
+                        None
+                    }
+                })
             });
-            let Some((r, area)) = passed else {
+            let Some((er, r, area)) = passed else {
+                let eu = extent_tries[0].unit;
+                let note = assumed_length_note([(p, tries[0]), (e, extent_tries[0])]);
                 let both = if tries.len() > 1 { format!("; neither as {} (the unit name) nor as {} (the unit accession)", tries[0].unit, tries[1].unit) } else { String::new() };
                 return Some(fix(
                     "one value that tests as neither area nor length",
@@ -1405,6 +1410,8 @@ pub fn pixel_size_fix(s: &RawSettings) -> Option<PixelSizeFix> {
                 ));
             };
             let vu = r.unit;
+            let eu = er.unit;
+            let note = assumed_length_note([(p, r), (e, er)]);
             let f = if r.by_accession {
                 // The accession's reading passed where the name's did not: written in micrometres,
                 // the unit the test was made in, as a length (an area's root).
@@ -1440,16 +1447,15 @@ pub fn pixel_size_fix(s: &RawSettings) -> Option<PixelSizeFix> {
                     format!("{acc}={v}; {v} {vu} × {count} = {extent} {eu}{note}{also_y}"),
                 )
             };
-            Some(PixelSizeFix { single: true, ..f })
+            let extent_units = if er.assumed { Vec::new() } else { vec![(e.accession.clone(), Unit::from_name(er.unit))] };
+            Some(PixelSizeFix { single: true, extent_units, ..f })
         }
     }
 }
 
-impl Reading {
-    /// `(unit name, size in µm)`.
-    fn unit_size(&self) -> (&'static str, f64) {
-        (self.unit, self.size)
-    }
+fn assumed_length_note(readings: [(&RawParam, Reading); 2]) -> String {
+    let assumed: Vec<_> = readings.into_iter().filter(|(_, r)| r.assumed).map(|(p, _)| p.accession.as_str()).collect();
+    if assumed.is_empty() { String::new() } else { format!(" ({} without a length unit: micrometre assumed)", assumed.join(", ")) }
 }
 
 impl PixelSizeFix {
@@ -1497,6 +1503,23 @@ pub fn apply(fix: &PixelSizeFix, settings: &mut ScanSettings) {
             }
         }
     }
+    // Write the unit in which each value passed the extent equation.
+    for ((acc, _, _), unit) in fix.write.iter().zip(&fix.write_units) {
+        if let Some(i) = at(settings, acc)
+            && let Some(unit) = unit.as_deref()
+            && let Ok(curie) = unit.parse()
+        {
+            let unit = Unit::from_curie(&curie);
+            if unit != Unit::Unknown {
+                settings.params[i].unit = unit;
+            }
+        }
+    }
+    for (acc, unit) in &fix.extent_units {
+        if let Some(i) = at(settings, acc) && *unit != Unit::Unknown {
+            settings.params[i].unit = *unit;
+        }
+    }
     if !fix.single {
         return;
     }
@@ -1514,15 +1537,14 @@ pub fn apply(fix: &PixelSizeFix, settings: &mut ScanSettings) {
 
 /// After [`apply`]: the unit each mismatched param was actually written with, and each `write`
 /// value's unit as written (the index row must not contradict the archive). `true` when a
-/// mismatched param's differs from the accession the file states — mzdata resolved the pair by the
-/// name.
+/// mismatch was resolved by its name. An accession-side normalization already has its own declaration.
 pub fn check_written_units(fix: &mut PixelSizeFix, settings: &ScanSettings) -> bool {
     let param = |acc: &str| settings.params.iter().find(|p| p.curie().is_some_and(|c| c.to_string() == acc));
     let mut replaced = false;
     for (acc, stated) in &fix.mismatched {
         let Some(p) = param(acc) else { continue };
         let written = p.unit.to_curie().map(|c| c.to_string()).unwrap_or_else(|| "none".into());
-        replaced |= written != *stated;
+        replaced |= written != *stated && !fix.by_accession.contains(&acc.as_str());
         fix.written_units.push(format!("{acc}: stated {stated}, written {written}"));
     }
     for ((acc, _, _), unit) in fix.write.iter().zip(fix.write_units.iter_mut()) {
@@ -2705,6 +2727,7 @@ mod tests {
             by_accession: vec![],
             single: false,
             write_units: vec![],
+            extent_units: vec![],
             unit_mismatches: vec![],
             mismatched: vec![],
             written_units: vec![],

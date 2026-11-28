@@ -16207,11 +16207,9 @@ mod tests {
         assert_eq!(log.matches("is not the max dimension").count(), 1, "{log}");
         assert!(!m["transformations"].to_string().contains("imzml:pixel-size"), "{:#}", m["transformations"]);
 
-        // The centimetre accession labelled micrometer: reported, not rewritten.
+        // The centimetre accession labelled micrometer: the extent determines the pixel units.
         let cm = |l: &str| l.replace("UO:0000017", "UO:0000015");
         let m = convert("cm", base.replace(px, &cm(px)).replace(py, &cm(py)));
-        // mzdata takes the unit from the name when it knows the name, whatever the order: the archive
-        // says which unit it wrote, and declares that it is not the stated accession.
         assert_eq!(m["imaging_pixel_size"][0]["unit_mismatches"].as_array().unwrap().len(), 2, "{:#}", m["imaging_pixel_size"]);
         let written = param(&m["scan_settings_list"][0], "IMS:1000046").unwrap()["unit"].clone();
         assert!(m["imaging_pixel_size"][0]["written_units"].to_string().contains(&format!("written {}", written.as_str().unwrap())), "{:#}", m["imaging_pixel_size"]);
@@ -16223,6 +16221,24 @@ mod tests {
             let acc = row["accession"].as_str().unwrap();
             assert_eq!(row["unit"], param(&m["scan_settings_list"][0], acc).unwrap()["unit"], "{acc}: {:#}", m["imaging_pixel_size"]);
         }
+        let extent_x = base.lines().find(|line| line.contains("IMS:1000044")).unwrap();
+        let extent_y = base.lines().find(|line| line.contains("IMS:1000045")).unwrap();
+        let mixed_header = base.replace(px, &cm(px)).replace(py, &cm(py).replace("100.0", "0.01").replace("micrometer", "millimeter"))
+            .replace(extent_x, &extent_x.replace("UO:0000017", "UO:0000016"))
+            .replace(extent_y, &cm(extent_y).replace("300", "0.03"));
+        let mixed = convert("mixed-extent", mixed_header);
+        let settings = &mixed["scan_settings_list"][0];
+        for (acc, expected, unit) in [
+            ("IMS:1000044", 300.0, "UO:0000017"),
+            ("IMS:1000045", 0.03, "UO:0000015"),
+            ("IMS:1000046", 100.0, "UO:0000017"),
+            ("IMS:1000047", 100.0, "UO:0000017"),
+        ] {
+            let actual = param(settings, acc).unwrap();
+            assert_eq!(actual["value"].as_f64(), Some(expected), "{actual:#}");
+            assert_eq!(actual["unit"], unit, "{actual:#}");
+        }
+        assert_eq!(mixed["imaging"]["pixel_size_um"], serde_json::json!({"x":100.0, "y":100.0}));
         // A single value in that unit pair is read both ways against the extent (owner decision D4):
         // 100 "micrometer" × 3 = 300 µm passes by the name and is kept as it was; 0.01 passes only
         // as 0.01 cm (the accession) and is written as 100 µm, declared (it was dropped through
