@@ -1299,6 +1299,11 @@ fn match_pixel_geometry(
 }
 
 /// Adjudicate physical geometry, then encode length units where the wire has no native unit.
+fn unrecognized_length_spelling(raw: &RawParam) -> Option<&str> {
+    let name = raw.unit_name.as_deref()?;
+    (raw.unit_accession.is_none() && Unit::from_name(name) == Unit::Unknown).then_some(name)
+}
+
 fn checked_pixel_size_fix(s: &RawSettings) -> Result<Option<PixelSizeFix>> {
     let Some((mut fix, selected_extents)) = adjudicate_pixel_size(s) else { return Ok(None) };
     let get = |acc: &str| s.params.iter().find(|p| p.accession == acc);
@@ -1319,8 +1324,14 @@ fn checked_pixel_size_fix(s: &RawSettings) -> Result<Option<PixelSizeFix>> {
             let value = raw.value.trim().parse::<f64>().unwrap_or(f64::NAN) * scale;
             fix.record_rescale(raw, acc, unit, value)?;
             fix.extent_units.push((acc.to_string(), Unit::Micrometer, Some(value)));
-        } else if selected.is_some() {
-            fix.extent_units.push((acc.to_string(), typed, None));
+        } else {
+            let name_only = unrecognized_length_spelling(raw).filter(|_| length_unit(unit).is_some());
+            if let Some(name) = name_only {
+                fix.written_units.push(format!("{acc}: source unit name {name:?}, written {unit}"));
+            }
+            if selected.is_some() || name_only.is_some() {
+                fix.extent_units.push((acc.to_string(), typed, None));
+            }
         }
     }
     for index in 0..fix.write.len() {
@@ -1329,13 +1340,19 @@ fn checked_pixel_size_fix(s: &RawSettings) -> Result<Option<PixelSizeFix>> {
         let by_accession = fix.by_accession.contains(&acc);
         let selected = if by_accession { &raw.unit_accession } else { &fix.write_units[index] };
         let Some(unit) = selected.clone() else { continue };
-        let Some((_, scale)) = length_unit(&unit).filter(|_| typed_unit(&unit) == Unit::Unknown) else { continue };
+        let Some((_, scale)) = length_unit(&unit) else { continue };
+        if typed_unit(&unit) != Unit::Unknown {
+            if let Some(name) = unrecognized_length_spelling(raw) {
+                fix.written_units.push(format!("{acc}: source unit name {name:?}, written {unit}"));
+            }
+            continue;
+        }
         let written = if by_accession { value } else { value * scale };
         fix.record_rescale(raw, acc, &unit, written)?;
         fix.write[index].1 = written;
         fix.write_units[index] = Some("UO:0000017".into());
     }
-    Ok(Some(fix).filter(|f| f.single || !f.transformations.is_empty() || !f.unit_mismatches.is_empty() || !f.extent_mismatches.is_empty()))
+    Ok(Some(fix).filter(|f| f.single || !f.transformations.is_empty() || !f.unit_mismatches.is_empty() || !f.extent_mismatches.is_empty() || !f.written_units.is_empty()))
 }
 
 #[cfg(test)]
@@ -1585,7 +1602,7 @@ fn adjudicate_pixel_size(s: &RawSettings) -> Option<(PixelSizeFix, SelectedExten
                     case,
                     transformations,
                     kept(length, true),
-                    format!("{acc}={v} read by its unit accession, {vu} (named {:?}, which does not fit the extent): {equation}; written as {length} micrometer{note}{also_y}", p.unit_name.as_deref().unwrap_or("")),
+                    format!("{acc}={v} read by its unit accession, {vu} (source unit name {:?}): {equation}; written as {length} micrometer{note}{also_y}", p.unit_name.as_deref().unwrap_or("")),
                 );
                 PixelSizeFix { by_accession: f.write.iter().map(|w| w.0).collect(), ..f }
             } else if area {

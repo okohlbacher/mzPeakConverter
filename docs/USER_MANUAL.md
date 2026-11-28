@@ -910,7 +910,7 @@ which stay as stated in `scan_settings_list`; a lone `IMS:1000046` the source
 states gives both, as the vocabulary defines it), `pixel_size_source` — how that size was settled,
 one of `declared` (the source states it, with a unit: an imzML's two terms, a `.mis` raster step, a
 Waters method's step on both axes), `unit_assumed` (stated without a unit, taken as micrometre),
-`derived_from_area` (a single old-style "pixel size" area, written as its square root),
+`derived_from_area` (a single "pixel size" written using the square-root calculation),
 `user_supplied` (`--pixel-size`, §4), `derived_from_positions` (a Waters step fitted to the laser
 positions), `derived_from_beam_size` (a Bruker run's beam scan size), or `unknown` whenever the marker
 states no `pixel_size_um` (nothing stated, dropped, a Waters single row, an mzML's untested lone
@@ -1013,7 +1013,8 @@ the literal value and unit labels, the interpreted base length unit and the writ
 rescaled parameter. This record identifies a name-selected reading even when the source and output
 accessions match after rescaling. When a pixel size uses the square-root calculation, the rescale
 record names the length unit whose square was used for the source value. Common spelling variants
-such as metre, meter and µm are recognized. An extent whose conflicting labels cannot be resolved
+such as metre, meter and µm are recognized. A name-only length with a recognized spelling that
+requires a canonical unit name is recorded under `written_units`. An extent whose conflicting labels cannot be resolved
 from available geometry keeps its source physical scale and is reported in `extent_mismatches`. Conversion fails with the source value and unit if the equivalent micrometre value
 cannot be represented as a finite number. The obsolete "one way" is written as flyback. A single
 `IMS:1000046` the rule keeps is written under the vocabulary's names as both `IMS:1000046` ("pixel

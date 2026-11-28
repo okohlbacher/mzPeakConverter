@@ -494,3 +494,37 @@ fn unrepresentable_metre_geometry_errors_before_either_output_is_published() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn recognized_name_only_extent_keeps_its_physical_unit() {
+    let dir = scratch("name-only-extent");
+    let source = imzml_stating(&dir, "source", &[], true);
+    let xml = text(&source);
+    let original = tags(&xml, "cvParam").into_iter().find(|t| attr(t, "accession") == Some("IMS:1000044")).unwrap();
+    let label = "<cvParam cvRef=\"IMS\" accession=\"IMS:1000044\" name=\"max dimension x\" value=\"0.03\" unitName=\"centimetre\"/>";
+    std::fs::write(&source, xml.replacen(original, label, 1)).unwrap();
+
+    let archive = dir.join("target.mzpeak");
+    let direct = dir.join("direct.mzML");
+    let replay = dir.join("replay.mzML");
+    convert(&source, &archive);
+    let log = convert_log(&source, &direct);
+    convert(&archive, &replay);
+    let source_diagnostic = r#"IMS:1000044: source unit name "centimetre", written UO:0000015"#;
+    assert!(log.contains(source_diagnostic), "{log}");
+    for path in [direct, replay] {
+        let doc = text(&path);
+        let grid = cv_params_with_units(inside(&doc, "scanSettingsList").unwrap());
+        assert!(grid.contains(&("IMS:1000044", Some("0.03"), Some("UO:0000015"))), "{grid:?}");
+    }
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(archive).unwrap()).unwrap();
+    let index: serde_json::Value = serde_json::from_reader(zip.by_name("mzpeak_index.json").unwrap()).unwrap();
+    let meta = &index["metadata"];
+    let params = meta["scan_settings_list"][0]["parameters"].as_array().unwrap();
+    let extent = params.iter().find(|p| p["accession"] == "IMS:1000044").unwrap();
+    assert_eq!(extent["value"], 0.03);
+    assert_eq!(extent["unit"], "UO:0000015");
+    let written = meta["imaging_pixel_size"][0]["written_units"].as_array().unwrap();
+    assert_eq!(written, &[source_diagnostic]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
