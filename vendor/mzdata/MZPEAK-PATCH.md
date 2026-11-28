@@ -2,6 +2,8 @@
 
 The Rust sources are from the crates.io [mzdata 0.68.0 release](https://crates.io/crates/mzdata/0.68.0), under Apache-2.0. The published package reports tag `v0.68.0` revision `bc286f4fbcfc86945375c5699b440e98b28f17ae` with a dirty checkout. The `.crate` SHA-256 is `2a19eddf13423e487c44d537db1bc31fa42774480925e3fda8864d52ba096d21`. The vendor directory includes the manifest's build targets and the tutorials included by the library.
 
+The normalized and original manifests carry the upstream Thermo dependency update to `thermorawfilereader =0.8.1`. The converter pins the same version so spectrum and trailer reads share one wrapper. The published 0.8.1 archive has identical Rust sources and features to 0.8.0 and raises its native binding requirement to `dotnetrawfilereader-sys` 0.8.1, the binding already selected by the previous lock. Its crate SHA-256 is `64b18fba815ca28f310c482aac6f44a443cbe9ec0e099917a58af55818dbfc75`. [Upstream mzdata pin update](https://github.com/mobiusklein/mzdata/commit/7c08a9a2f35a0796b17bcf8e6c5d1e9f61ecb904) · [Published wrapper](https://crates.io/crates/thermorawfilereader/0.8.1)
+
 The 0.68.0 reader replaced its spectrum and chromatogram element dispatch with a shared lookup table. Comparing the 0.67.1 start and end handlers against this table identifies two missing element names. As a result an mzML product and its isolation window disappear on read. The header parser has a separate dispatcher. This patch restores the two mappings in `src/io/mzml/reading_shared.rs`.
 
 ```diff

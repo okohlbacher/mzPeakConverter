@@ -1,6 +1,6 @@
 [package]
 name = "mzpeak-convert"
-version = "0.19.0-rc.11"
+version = "0.19.0-rc.12"
 edition = "2024"
 # MSRV floor: 1.88 for Arrow/Parquet and the RustCrypto digests.
 rust-version = "1.88"
@@ -18,7 +18,7 @@ zip = "=4.6.1"
 # In-memory Parquet reads for the mzPeak→mzPeak filter path (ChunkReader over an archive member's
 # bytes). Already in the tree transitively (parquet/arrow); declared here so filter.rs can use it.
 bytes = "1"
-libloading = "0.8"   # vendor native-DLL loading (Bruker BAF, Waters MassLynx); cross-platform compile
+libloading = "0.9"   # vendor native-DLL loading (Bruker BAF, Waters MassLynx); cross-platform compile
 mzdata = { version = "=0.68.0", features = ["imzml", "serde", "bruker_tdf", "thermo", "nalgebra", "zstd", "numpress", "cv"] }
 # The chromatogram index of an mzML that has none (src/main.rs `scan_chromatogram_index`): the
 # same tokenizer and attribute decoding mzdata reads the elements with, and already in the tree
@@ -55,7 +55,7 @@ flate2 = "1"
 # spectrum API doesn't surface, including the `MS<n> Isolation Width` that decides whether a precursor
 # window is kept (src/thermo_isolation.rs). Match mzdata's exact pin so both paths
 # share the same .NET bundle.
-thermorawfilereader = { version = "=0.8.0", features = ["net8_0", "nethost-download"] }
+thermorawfilereader = { version = "=0.8.1", features = ["net8_0", "nethost-download"] }
 
 # Optical-image first-IFD dimension reads (dimensions-only, no codecs) for --image embedding.
 # Pinned to match the mzML2mzPeak prototype exactly.
