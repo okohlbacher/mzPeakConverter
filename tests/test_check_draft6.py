@@ -337,6 +337,16 @@ class CheckDraft6(unittest.TestCase):
                 build(p, point_members(), index=idx)
                 self.assertFails(check_draft6.check_archive(p, self.spec), "cv_release")
 
+    def test_converter_declares_the_pinned_uo_release(self):
+        path = cli_archive(self.tmp, "fixtures/imaging/Synthetic_DeclaredGrid.imzML")
+        with zipfile.ZipFile(path) as archive:
+            index = json.loads(archive.read("mzpeak_index.json"))
+        declarations = [(cv["uri"], cv["version"]) for cv in index["metadata"]["cv_list"] if cv["id"] == "UO"]
+        self.assertEqual(
+            declarations,
+            [("http://purl.obolibrary.org/obo/uo/releases/2026-01-16/uo.obo", "2026-01-16")],
+        )
+
     def test_undeclared_cv_prefix(self):
         p = self.tmp / "a.mzpeak"
         idx = build(p, point_members())

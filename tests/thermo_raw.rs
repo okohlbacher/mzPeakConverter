@@ -16,7 +16,7 @@ use std::io::Read;
 use std::path::Path;
 use std::process::Command;
 
-use arrow::array::{Array, RecordBatch, UInt64Array};
+use arrow::array::{Array, RecordBatch, UInt8Array, UInt64Array};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 /// `<spectrumList count="48">` in mzdata's small.mzML, converted from this very file (its
@@ -57,7 +57,17 @@ fn a_thermo_raw_converts_with_its_vendor_facets() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    assert_eq!(facet(&archive, "spectra_metadata.parquet").num_rows(), SPECTRA);
+    let spectra = facet(&archive, "spectra_metadata.parquet");
+    assert_eq!(spectra.num_rows(), SPECTRA);
+    let levels = spectra.column_by_name("ms_level").unwrap()
+        .as_any().downcast_ref::<UInt8Array>().unwrap();
+    // From mzdata 0.68.0's independent small.mzML export of this RAW (same source SHA-1).
+    let ms1_scans = [1, 2, 8, 9, 15, 16, 22, 23, 29, 30, 35, 36, 42, 43];
+    for (index, level) in levels.iter().enumerate() {
+        let scan = index + 1;
+        let expected = if ms1_scans.contains(&scan) { 1 } else { 2 };
+        assert_eq!(level, Some(expected), "wrong MS level for Thermo scan {scan}");
+    }
 
     let trailers = facet(&archive, "vendor_scan_trailers.parquet");
     let ordinals = trailers

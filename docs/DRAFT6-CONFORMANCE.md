@@ -77,7 +77,7 @@ contents using PyArrow. The gate documents which semantic checks it implements.
 git clone https://github.com/HUPO-PSI/mzPeak-specification.git /tmp/mzpeak-draft6
 git -C /tmp/mzpeak-draft6 checkout d62f97c11f49eb1841149f390c56d49324c3e5d4
 cargo test --release --locked
-python -m pip install pyarrow numpy jsonschema referencing pynumpress==0.1.5
+python -m pip install pyarrow==26.0.1 numpy jsonschema referencing pynumpress==0.1.5 lxml==6.2.0
 MZPEAK_SPEC=/tmp/mzpeak-draft6 MZPEAK_CONVERT=./target/release/mzpeak-convert \
   python -m unittest discover -s tests -p 'test_*draft6*.py'
 target/release/mzpeak-convert tests/fixtures/tiny.pwiz.1.1.mzML -o tiny.mzpeak --force

@@ -57,7 +57,7 @@ jobs:
       # them. SQLite is compiled from source (rusqlite `bundled`); .NET hosting downloads nethost at
       # build. No system deps to install.
       - name: Build (includes native vendor readers)
-        run: cargo build --release --verbose
+        run: cargo build --release --locked --verbose
 
       # Only glues src/ actually loads: SCIEX, Shimadzu and Agilent MHDAC (net48 host).
       # (The Waters lane has no glue: src/waters.rs calls MassLynxRaw's C exports.) Shimadzu is the
@@ -123,7 +123,7 @@ jobs:
 
       # After the glue builds, so a test can load a glue.
       - name: Test
-        run: cargo test --release --verbose
+        run: cargo test --release --locked --verbose
 
       # A glue opened, dropped and opened again in ONE process. hostfxr refuses to initialise once
       # the first runtime's last handle is freed (0x80008081): before 0446ea3 every verbose Shimadzu
@@ -139,7 +139,7 @@ jobs:
           MZPC_PWIZ_DIR: ${{ runner.temp }}
         run: |
           set +e
-          out=$(cargo test --release --bin mzpeak-convert -- --ignored --exact shimadzu::tests::a_reader_opens_again_after_one_was_dropped 2>&1)
+          out=$(cargo test --release --locked --bin mzpeak-convert -- --ignored --exact shimadzu::tests::a_reader_opens_again_after_one_was_dropped 2>&1)
           code=$?
           set -e
           echo "$out"
@@ -148,7 +148,7 @@ jobs:
 
       # Core convert path, end-to-end on Windows, against a tiny committed mzML.
       - name: Smoke test — convert a tiny mzML
-        run: cargo run --release -- tests/fixtures/tiny.pwiz.1.1.mzML -o out.mzpeak --force
+        run: cargo run --release --locked -- tests/fixtures/tiny.pwiz.1.1.mzML -o out.mzpeak --force
 
   # Installs ProteoWizard (msconvert) and exercises the cross-vendor --via-msconvert
   # lane end-to-end on Windows. Uses the committed mzML (msconvert reads mzML and
@@ -197,12 +197,12 @@ jobs:
           exit 0
 
       - name: Build
-        run: cargo build --release --verbose
+        run: cargo build --release --locked --verbose
 
       - name: Convert via msconvert (mzML -> msconvert -> mzPeak)
         shell: pwsh
         run: |
-          cargo run --release -- tests/fixtures/tiny.pwiz.1.1.mzML --via-msconvert -o out_pwiz.mzpeak --force
+          cargo run --release --locked -- tests/fixtures/tiny.pwiz.1.1.mzML --via-msconvert -o out_pwiz.mzpeak --force
           $code = $LASTEXITCODE
           if ($code -ne 0) { Write-Error "--via-msconvert failed: $code"; exit 1 }
           if (-not (Test-Path out_pwiz.mzpeak)) { Write-Error "no output archive produced"; exit 1 }
@@ -232,7 +232,7 @@ jobs:
           shared-key: windows-release
           save-if: false
       - name: Build
-        run: cargo build --release --verbose
+        run: cargo build --release --locked --verbose
       - name: Download timsTOF .d (public HTTPS) + fetch SDK
         shell: pwsh
         run: |
@@ -340,7 +340,7 @@ jobs:
           "MSCONVERT_PATH=$($exe.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "$(Split-Path $exe.FullName)" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
       - name: Build
-        run: cargo build --release --verbose
+        run: cargo build --release --locked --verbose
       # pyarrow lets the layout step count peaks-facet rows for a bytes/peak figure (best-effort).
       - name: Provision pyarrow (bytes/peak rowcount, best-effort)
         shell: pwsh
@@ -473,7 +473,7 @@ jobs:
           "MSCONVERT_PATH=$($exe.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Build converter + SCIEX glue
         run: |
-          cargo build --release --verbose
+          cargo build --release --locked --verbose
           dotnet build glue/sciex/SciexGlue.csproj -c Release
       - name: Fetch SCIEX .wiff (ZenoTOF + TripleTOF SWATH, with sidecars)
         shell: bash
@@ -554,7 +554,7 @@ jobs:
           shared-key: windows-release
           save-if: false
       - name: Build
-        run: cargo build --release --verbose
+        run: cargo build --release --locked --verbose
       - name: Provision SDK (opentims_bruker_bridge)
         shell: pwsh
         run: |
