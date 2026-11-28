@@ -2797,7 +2797,8 @@ fn convert_to_mzml(
     use mzdata::prelude::{MSDataFileMetadata, SpectrumSource};
     // mzdata reaches chromatograms only by offset, through the index `recover_chromatogram_index`
     // checked, so where the spectrum pass leaves the reader does not matter.
-    let source_chroms: Vec<Chromatogram> = chromatograms_by_index(&mut reader, &read_path).collect();
+    let source_chroms: Vec<_> = chromatograms_by_index_with_keys(&mut reader, &read_path, true, true).collect();
+    let chromatogram_count = source_chroms.len();
     warn_unread_chromatograms(input, &read_path, source_chroms.len());
     let _ = reader.reset();
     // The mzPeak lane's rule for Thermo windows without a stated width (`thermo_isolation`). mzML
@@ -3063,8 +3064,8 @@ fn convert_to_mzml(
     let traces = if input.is_dir() { bruker_traces::read(input) } else { Vec::new() };
     let source_chroms: Vec<Chromatogram> = source_chroms
         .into_iter()
-        .map(|mut c| {
-            products.attach_chromatogram_metadata(c.description_mut());
+        .map(|(key, mut c)| {
+            products.attach_chromatogram_metadata(key.as_deref(), c.description_mut());
             let zeros = stated.chromatogram(c.id()).without_peak_intensity();
             mzml_unstated::mark_precursors(c.description_mut().precursor.iter_mut(), zeros);
             if let Some(r) = source_refs.as_mut() {
@@ -3073,7 +3074,7 @@ fn convert_to_mzml(
             c
         })
         .collect();
-    products.report_unmatched_chromatogram_metadata();
+    products.finish_chromatogram_metadata(|| chromatograms_missing(&reader, &read_path, chromatogram_count))?;
     // After the chromatograms' arrays were checked too.
     if let Some(r) = &source_refs {
         r.warn_mzml(input, "source");
@@ -6307,8 +6308,8 @@ fn convert_file(
     }
 
     let read = std::cell::Cell::new(0usize);
-    let source = chromatograms_by_index(&mut reader, read_path).map(|mut chrom| {
-        products.attach_chromatogram_metadata(chrom.description_mut());
+    let source = chromatograms_by_index_with_keys(&mut reader, read_path, true, true).map(|(key, mut chrom)| {
+        products.attach_chromatogram_metadata(key.as_deref(), chrom.description_mut());
         read.set(read.get() + 1);
         if let Some(refs) = source_refs.as_mut() {
             refs.chromatogram_processing(&mut chrom);
@@ -6316,7 +6317,7 @@ fn convert_file(
         chrom
     });
     let chromatogram_transforms = finish_chromatograms(&mut writer, input, &ms1, source, synth_chroms && time_stated)?;
-    products.report_unmatched_chromatogram_metadata();
+    products.finish_chromatogram_metadata(|| chromatograms_missing(&reader, read_path, read.get()))?;
     warn_unread_chromatograms(input, read_path, read.get());
     if let Some(r) = &source_refs {
         r.restore_scan_configurations(&mut writer);
@@ -7386,15 +7387,6 @@ fn same_elements(path: &Path, read: &mzdata::io::OffsetIndex, scanned: &mzdata::
     })
 }
 
-/// A reader's chromatograms, each read by its position in the index. `iter_chromatograms` ends at
-/// the first chromatogram that does not parse, and every readable one after it went with it.
-///
-/// An mzML chromatogram whose `intensity array` comes back with no unit is looked up in the source
-/// (`read_path`, the file mzdata opened): mzdata reads a unit it has no `Unit` for as
-/// `Unit::Unknown`, and an array in bar or in millilitres per minute was then stored and exported
-/// as detector counts, with nothing said. The accession the element states is noted as the
-/// chromatogram parameter [`INTENSITY_ARRAY_UNIT`], which [`unit_keeping_chromatogram_arrays`]
-/// acts on. An array that states no unit, and any other format's, is left as read.
 fn mzml_chromatogram_offsets(
     reader: &MZReaderType<fs::File, CentroidPeak, DeconvolutedPeak>,
 ) -> Option<&mzdata::io::OffsetIndex> {
@@ -7404,6 +7396,15 @@ fn mzml_chromatogram_offsets(
     }
 }
 
+/// A reader's chromatograms, each read by its position in the index. `iter_chromatograms` ends at
+/// the first chromatogram that does not parse, and every readable one after it went with it.
+///
+/// An mzML chromatogram whose `intensity array` comes back with no unit is looked up in the source
+/// (`read_path`, the file mzdata opened): mzdata reads a unit it has no `Unit` for as
+/// `Unit::Unknown`, and an array in bar or in millilitres per minute was then stored and exported
+/// as detector counts, with nothing said. The accession the element states is noted as the
+/// chromatogram parameter [`INTENSITY_ARRAY_UNIT`], which [`unit_keeping_chromatogram_arrays`]
+/// acts on. An array that states no unit, and any other format's, is left as read.
 fn chromatograms_by_index<'a>(
     reader: &'a mut MZReaderType<fs::File, CentroidPeak, DeconvolutedPeak>,
     read_path: &'a Path,
@@ -7418,6 +7419,15 @@ fn chromatograms_by_index_noting<'a>(
     read_path: &'a Path,
     warn: bool,
 ) -> impl Iterator<Item = Chromatogram> + 'a {
+    chromatograms_by_index_with_keys(reader, read_path, warn, false).map(|(_, chrom)| chrom)
+}
+
+fn chromatograms_by_index_with_keys<'a>(
+    reader: &'a mut MZReaderType<fs::File, CentroidPeak, DeconvolutedPeak>,
+    read_path: &'a Path,
+    warn: bool,
+    include_keys: bool,
+) -> impl Iterator<Item = (Option<String>, Chromatogram)> + 'a {
     use mzdata::prelude::ChromatogramSource;
     let n = reader.count_chromatograms();
     let mut source: Option<BufReader<fs::File>> = None;
@@ -7442,7 +7452,10 @@ fn chromatograms_by_index_noting<'a>(
                 chrom.description_mut().add_param(Param::new_key_value(INTENSITY_ARRAY_UNIT, mzdata::params::Value::String(accession)));
             }
         }
-        Some(chrom)
+        let key = include_keys.then(|| {
+            mzml_chromatogram_offsets(reader)?.get_index(i).map(|(key, _)| key.to_owned())
+        }).flatten();
+        Some((key, chrom))
     })
 }
 
@@ -7473,6 +7486,15 @@ fn stated_intensity_unit(source: &mut BufReader<fs::File>, at: u64) -> Option<St
         }
         buf.clear();
     }
+}
+
+fn chromatograms_missing(
+    reader: &MZReaderType<fs::File, CentroidPeak, DeconvolutedPeak>,
+    source: &Path,
+    read_count: usize,
+) -> bool {
+    mzml_chromatogram_offsets(reader).is_some_and(|index| index.len() > read_count)
+        || declared_chromatogram_count(source).is_some_and(|declared| declared > read_count as u64)
 }
 
 /// Warn when fewer chromatograms were read than the source's `<chromatogramList count>` declares,

@@ -108,6 +108,7 @@ pub struct Captured {
     by_position: BTreeMap<usize, (String, Vec<Window>)>,
     selected_ions: BTreeMap<usize, (String, Vec<(usize, Vec<SelectedIon>)>)>,
     precursor_windows: BTreeMap<usize, (String, Vec<(usize, mzdata::Param)>)>,
+    damaged_chromatograms: bool,
     chromatogram_ions: BTreeMap<String, Vec<SelectedIon>>,
     chromatogram_windows: BTreeMap<String, Vec<mzdata::Param>>,
 }
@@ -189,13 +190,15 @@ impl Captured {
 
     pub fn attach_chromatogram_metadata(
         &mut self,
+        key: Option<&str>,
         chromatogram: &mut mzdata::spectrum::ChromatogramDescription,
     ) {
+        let key = key.unwrap_or(&chromatogram.id);
         if let Some(precursor) = chromatogram.precursor.first_mut() {
-            if let Some(ions) = self.chromatogram_ions.remove(&chromatogram.id) {
+            if let Some(ions) = self.chromatogram_ions.remove(key) {
                 precursor.ions = ions;
             }
-            if let Some(params) = self.chromatogram_windows.remove(&chromatogram.id) {
+            if let Some(params) = self.chromatogram_windows.remove(key) {
                 for param in params {
                     if !precursor.activation.params.contains(&param) {
                         precursor.activation.params.push(param);
@@ -205,13 +208,17 @@ impl Captured {
         }
     }
 
-    pub fn report_unmatched_chromatogram_metadata(&self) {
-        if let Some(id) = self.chromatogram_windows.keys().next() {
-            log::warn!("unmatched ion mobility isolation window in unreadable chromatogram {id:?}");
+    pub fn finish_chromatogram_metadata(&self, unreadable_chromatograms: impl FnOnce() -> bool) -> Result<()> {
+        let unmatched = self.chromatogram_windows.keys().next().map(|key| ("ion mobility isolation window", key))
+            .or_else(|| self.chromatogram_ions.keys().next().map(|key| ("selected ions", key)));
+        if let Some((kind, key)) = unmatched {
+            let id = key.split('\0').next().unwrap_or(key);
+            if !self.damaged_chromatograms && !unreadable_chromatograms() {
+                bail!("unmatched {kind} in chromatogram {id:?}");
+            }
+            log::warn!("unmatched {kind} in unreadable chromatogram {id:?}");
         }
-        if let Some(id) = self.chromatogram_ions.keys().next() {
-            log::warn!("unmatched selected ions in unreadable chromatogram {id:?}");
-        }
+        Ok(())
     }
 
     /// The products of spectra never taken (spectra after a `MZPC_MAX_SPECTRA` cap, or one
@@ -233,16 +240,27 @@ pub fn read(path: &Path, chromatograms: Option<&mzdata::io::OffsetIndex>) -> Res
     let mut input = BufReader::new(file);
     let mut groups = BTreeMap::new();
     let (mut captured, damaged_chromatogram_list) = parse_xml(&mut input, &mut groups, false)?;
-    if damaged_chromatogram_list && let Some(index) = chromatograms {
-        // Retry each indexed chromatogram independently. The recovered offsets
-        // let valid traces after a broken trace keep their metadata too.
+    captured.damaged_chromatograms = damaged_chromatogram_list;
+    if let Some(index) = chromatograms.filter(|i| !i.is_empty())
+        && (damaged_chromatogram_list || index.iter().any(|(key, _)| key.contains('\0')))
+    {
+        // Independently parse each indexed trace after XML damage. Repeated
+        // native IDs also need separate parsing so their offset aliases can
+        // keep distinct metadata for each occurrence.
         captured.chromatogram_ions.clear();
         captured.chromatogram_windows.clear();
-        for (_, &offset) in index.iter() {
+        for (key, &offset) in index.iter() {
             input.seek(SeekFrom::Start(offset))?;
-            if let Ok((metadata, false)) = parse_xml(&mut input, &mut groups, true) {
-                captured.chromatogram_ions.extend(metadata.chromatogram_ions);
-                captured.chromatogram_windows.extend(metadata.chromatogram_windows);
+            match parse_xml(&mut input, &mut groups, true) {
+                Ok((mut metadata, false)) => {
+                    if let Some((_, ions)) = metadata.chromatogram_ions.pop_first() {
+                        captured.chromatogram_ions.insert(key.to_string(), ions);
+                    }
+                    if let Some((_, windows)) = metadata.chromatogram_windows.pop_first() {
+                        captured.chromatogram_windows.insert(key.to_string(), windows);
+                    }
+                }
+                _ => captured.damaged_chromatograms = true,
             }
         }
     }
@@ -277,6 +295,7 @@ fn parse_xml(
     let mut next_precursor = 0;
     let mut precursor = None;
     let mut chromatogram: Option<String> = None;
+    let mut chromatogram_open = false;
     let mut in_chromatograms = false;
     let mut precursor_window = false;
     let mut ions = Vec::new();
@@ -318,6 +337,7 @@ fn parse_xml(
                             return Ok((out, false));
                         }
                         chromatogram = None;
+                        chromatogram_open = false;
                         next_precursor = 0;
                     }
                     b"productList" if spectrum.is_some() => {
@@ -369,7 +389,11 @@ fn parse_xml(
                 }
             }
             b"chromatogramList" if !empty => in_chromatograms = true,
-            b"chromatogram" if !empty => chromatogram = value(&e, b"id"),
+            b"chromatogram" if chromatogram_open => return Ok((out, true)),
+            b"chromatogram" if !empty => {
+                chromatogram_open = true;
+                chromatogram = value(&e, b"id");
+            }
             b"precursor" if spectrum.is_some() || chromatogram.is_some() => {
                 precursor = (!empty).then_some(next_precursor);
                 next_precursor += 1;
@@ -808,6 +832,24 @@ impl<W: Write> Drop for Splice<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offset_retry_will_not_consume_a_nested_chromatogram() {
+        let broken = br#"<chromatogram id="first"><chromatogram id="second"></chromatogram>"#;
+        let (_, incomplete) = parse_xml(&broken[..], &mut BTreeMap::new(), true).unwrap();
+        assert!(incomplete);
+    }
+
+    #[test]
+    fn unmatched_metadata_is_fatal_when_every_trace_was_read() {
+        let mut source = Captured::default();
+        source.chromatogram_ions.insert("missing".into(), vec![SelectedIon::default()]);
+        assert!(source.finish_chromatogram_metadata(|| false).is_err());
+        assert!(source.finish_chromatogram_metadata(|| true).is_ok());
+        source.damaged_chromatograms = true;
+        assert!(source.finish_chromatogram_metadata(|| false).is_ok());
+    }
+
 
     const DOC: &str = r#"<mzML><run><spectrumList count="3">
 <spectrum index="0" id="a&amp;1" defaultArrayLength="0"><productList count="2">

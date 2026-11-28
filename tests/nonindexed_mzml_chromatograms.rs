@@ -169,13 +169,34 @@ fn a_chromatogram_only_file_keeps_its_own_tic() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn inject_selected_ions(xml: &mut String, start: usize, mzs: [u32; 2]) {
+    let arrays = start + xml[start..].find("<binaryDataArrayList").unwrap();
+    let ions = mzs.into_iter().map(|mz| {
+        format!(r#"<selectedIon><cvParam cvRef="MS" accession="MS:1000744" name="selected ion m/z" value="{mz}" unitCvRef="MS" unitAccession="MS:1000040" unitName="m/z"/></selectedIon>"#)
+    }).collect::<String>();
+    xml.insert_str(arrays, &format!(r#"<precursor><selectedIonList count="2">{ions}</selectedIonList><activation><cvParam cvRef="MS" accession="MS:1000133" name="collision-induced dissociation" value=""/></activation></precursor>"#));
+}
+
+fn check_ion_pair_by_length(path: &Path, points: usize, mzs: [u32; 2]) {
+    let xml = std::fs::read_to_string(path).unwrap();
+    let tag = format!("defaultArrayLength=\"{points}\"");
+    let traces = xml.split("<chromatogram ").skip(1).filter_map(|trace| {
+        let trace = trace.split("</chromatogram>").next()?;
+        trace.split('>').next().filter(|open| open.contains(&tag)).map(|_| trace)
+    });
+    assert!(traces.into_iter().any(|trace| {
+        trace.matches("<selectedIon>").count() == 2
+            && mzs.iter().all(|mz| trace.contains(&format!("value=\"{mz}\"")))
+    }), "chromatogram of {points} points lost ions {mzs:?}: {path:?}");
+}
+
 /// A `<chromatogram>` in a comment, an escaped tag in an attribute value, and a real element with
 /// its id first, single-quoted, entity-escaped and broken over two lines.
 #[test]
 fn the_scan_takes_only_elements_for_chromatograms() {
     let dir = scratch("lookalikes");
     let input = edited(&dir, "lookalikes.mzML", |s| {
-        s.replacen(
+        let mut s = s.replacen(
             r#"<chromatogram index="0" id="TIC""#,
             "<!-- <chromatogram index=\"99\" id=\"fake-in-comment\" defaultArrayLength=\"0\"> -->\n      <chromatogram index=\"0\" id=\"TIC\"",
             1,
@@ -185,7 +206,10 @@ fn the_scan_takes_only_elements_for_chromatograms() {
             r#"<chromatogram index="1" id="System Pressure" defaultArrayLength="901">"#,
             "<chromatogram index=\"1\" id=\"System Pressure\" defaultArrayLength=\"901\">\n        <userParam name=\"note\" value=\"&lt;chromatogram index=&quot;7&quot; id=&quot;fake-in-attr&quot;&gt;\"/>",
             1,
-        )
+        );
+        let start = s.find("id='A&gt;B").unwrap();
+        inject_selected_ions(&mut s, start, [410, 420]);
+        s
     });
     let archive = dir.join("lookalikes.mzpeak");
     let r = run(&input, Some(&archive));
@@ -198,6 +222,13 @@ fn the_scan_takes_only_elements_for_chromatograms() {
     for (id, points) in [("System Pressure", 901), (r#"A>B "q" & >lit"#, 91), ("(1) CM Selected Column Temp", 90), ("(3) ELSD Signal", 901)] {
         assert!(has(&chroms, id, points), "lost {id}: {chroms:?}\n{}", log(&r));
     }
+    let direct = dir.join("lookalikes.direct.mzML");
+    let roundtrip = dir.join("lookalikes.archive.mzML");
+    run(&input, Some(&direct));
+    run(&archive, Some(&roundtrip));
+    for output in [&direct, &roundtrip] {
+        check_ion_pair_by_length(output, 91, [410, 420]);
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -206,12 +237,27 @@ fn the_scan_takes_only_elements_for_chromatograms() {
 #[test]
 fn a_repeated_id_keeps_both_chromatograms() {
     let dir = scratch("repeated");
-    let input = edited(&dir, "repeated.mzML", |s| s.replacen(r#"id="(3) ELSD Signal""#, r#"id="A""#, 1));
+    let input = edited(&dir, "repeated.mzML", |s| {
+        let mut s = s.to_owned();
+        for (id, mzs) in [("A", [410, 420]), ("(3) ELSD Signal", [610, 620])] {
+            let start = s.find(&format!("id=\"{id}\"")).unwrap();
+            inject_selected_ions(&mut s, start, mzs);
+        }
+        s.replacen(r#"id="(3) ELSD Signal""#, r#"id="A""#, 1)
+    });
     let archive = dir.join("repeated.mzpeak");
     let r = run(&input, Some(&archive));
     let chroms = archive_chromatograms(&archive);
     assert!(has(&chroms, "A", 91) && has(&chroms, "A", 901), "{chroms:?}\n{}", log(&r));
     assert!(log(&r).contains("occurs more than once"), "{}", log(&r));
+    let direct = dir.join("repeated.direct.mzML");
+    let roundtrip = dir.join("repeated.archive.mzML");
+    run(&input, Some(&direct));
+    run(&archive, Some(&roundtrip));
+    for output in [&direct, &roundtrip] {
+        check_ion_pair_by_length(output, 91, [410, 420]);
+        check_ion_pair_by_length(output, 901, [610, 620]);
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -225,9 +271,7 @@ fn one_unreadable_chromatogram_does_not_hide_the_rest() {
         // whole-file fallback that discards chromatogram metadata loses them.
         for (id, mzs) in [("System Pressure", [410, 420]), ("(3) ELSD Signal", [610, 620])] {
             let offset = s.find(&format!("id=\"{id}\"")).unwrap();
-            let arrays = offset + s[offset..].find("<binaryDataArrayList").unwrap();
-            let ions = mzs.into_iter().map(|mz| format!(r#"<selectedIon><cvParam cvRef="MS" accession="MS:1000744" name="selected ion m/z" value="{mz}" unitCvRef="MS" unitAccession="MS:1000040" unitName="m/z"/></selectedIon>"#)).collect::<String>();
-            s.insert_str(arrays, &format!(r#"<precursor><selectedIonList count="2">{ions}</selectedIonList><activation><cvParam cvRef="MS" accession="MS:1000133" name="collision-induced dissociation" value=""/></activation></precursor>"#));
+            inject_selected_ions(&mut s, offset, mzs);
         }
         let end = s.find(r#"id="A""#).and_then(|a| s[a..].find("</binaryDataArrayList>").map(|b| a + b)).unwrap();
         format!("{}</binaryDataArrayLisX>{}", &s[..end], &s[end + "</binaryDataArrayList>".len()..])
