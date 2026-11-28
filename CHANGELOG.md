@@ -17,8 +17,10 @@ The on-disk format version stays at `0.9.0`.
   geometry in both mzPeak and mzML. Rescaling and unresolved source labels are recorded.
 - Mass spectra, wavelength spectra and chromatograms use null entity processing IDs when they
   inherit the run default. mzML export restores explicit processing references on entities
-  and arrays, including centroid arrays. The independent checker tests reference inheritance and all six
-  imaging profile validation rules.
+  and arrays, including centroid arrays. Literal mzML annotations with the same names as historical
+  processing markers retain their names and values. Rewrites also normalize view-encoded and
+  dictionary-encoded processing IDs. The independent checker tests reference inheritance and all
+  six imaging profile validation rules.
 - Restored calibrated Bruker TIMS isolation-window bounds after the upstream field change.
   Foreign time-series exports retain the canonical hertz and dalton unit accessions.
 - Added an opt-in intensity rounding step for direct mzML or mzML.gz conversion, together with

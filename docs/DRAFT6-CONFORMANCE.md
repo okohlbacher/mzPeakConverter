@@ -48,6 +48,8 @@ entity's `mzML array processing overrides` parameter. On mzML export, a distinct
 reader that understands it. The standard Draft 6 fallback applies to other
 readers.
 
+A literal mzML user parameter can have the same name as a converter processing marker, even when its value is a declared pipeline ID. The converter escapes these literal names on import and restores them on mzML export. For older converter-generated mzML, recovery checks the recorded writer version, generated default pipeline and conversion method before interpreting the historical markers. A user-authored parameter identical to a historical marker inside that same historical output is intrinsically ambiguous. Current output carries explicit processing in the standard mzML attributes.
+
 A filtered archive's index carries the new processing pipelines. Some source
 facets also contain optional snapshots of run-level metadata in their footers.
 Those snapshots are carried through a rewrite as source metadata. The archive
