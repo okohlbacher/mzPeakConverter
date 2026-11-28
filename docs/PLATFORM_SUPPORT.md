@@ -19,7 +19,7 @@ ProteoWizard with `--via-msconvert` (all platforms).
 | Agilent `.d` (non-IM, native) | ❌ | ❌ | ✅ (scan data; MRM/SIM-only runs refused) | out-of-process **net48** host (`AgilentGlueHost.exe`) → MHDAC, `AGL2` file protocol | MHDAC DLLs (ProteoWizard), .NET Framework 4.8 |
 | Agilent `.d` IM-MS (6560 IM-QTOF) | ❌ | ❌ | ❌ (refused: no MIDAC reader) | the drift dimension needs Agilent's MIDAC SDK, which this converter does not read: `--via-msconvert` only | a ProteoWizard install |
 | Agilent `.d` **profile** (`--agilent-grid`) | ⚠️ | ⚠️ | ⚠️ | pure Rust (reads `MSProfile.bin`) | — (two known decode gaps, below) |
-| SciEX `.wiff` (native) | ❌ | ❌ | ✅ (scan data; MSn precursors ⚠️ not yet run on Windows; MRM/SIM dwell runs refused) | in-process .NET glue (`SciexGlue.dll`, ABI-versioned) → Clearcore2 | Clearcore2 DLLs |
+| SciEX `.wiff` (native) | ❌ | ❌ | ✅ (scan data and tested SWATH precursor fields, MRM/SIM dwell runs refused) | in-process .NET glue (`SciexGlue.dll`, ABI-versioned) → Clearcore2 | Clearcore2 DLLs |
 | Shimadzu `.lcd` (native) | ❌ | ❌ | ✅ | in-process .NET glue (`ShimadzuGlue.dll`) → LabSolutions.IO | LabSolutions.IO DLLs from a **current** ProteoWizard |
 | Waters `.raw` (native) | ❌ | ❌ | ✅ | `libloading` → `MassLynxRaw.dll` C exports (no .NET glue) | MassLynx/pwiz DLLs |
 | **anything** via ProteoWizard | ✅ | ✅ | ✅ | `--via-msconvert` subprocess | a ProteoWizard install (Wine off-Windows) |
@@ -38,14 +38,25 @@ none of those readers.
   (the binary sets `DOTNET_ROLL_FORWARD=LatestMajor`; the first build downloads `nethost`).
 - **Bruker BAF / timsdata SDK** need Bruker's native libraries, which exist for **Linux and
   Windows only** — hence no macOS.
+  In the BAF comparison, native scans 2 and 4 retained the vendor's MS1 level.
+  Their scan mode was 5, their range was 50–1500 m/z, and the source had no
+  parent or isolation steps for them. ProteoWizard models this broadband in-source
+  fragmentation as MS2 and synthesizes a target of 775 m/z from the scan range.
+  The native BAF path currently omits the scan-mode and acquisition-window
+  annotations. Narrow-isolation precursor extraction from BAF is also unsupported in the
+  native reader. See the [release comparison](DRAFT6-RESULTS.md).
 - **SciEX (Clearcore2)** is a Windows-only managed SDK, hosted **in-process** via a small
   reflection-only .NET glue (`glue/sciex`), booted once per process and checked against the
   converter's ABI version at load. MSn spectra carry the precursor Clearcore2 states (selected ion
   and charge, the isolation window of every SWATH window, DDA or MRM-HR scan, collision energy),
-  read the way ProteoWizard's ABI reader reads it. **Unverified at runtime:** the glue and the
-  converter compile, but no Windows CI job or box run has converted a WIFF with them yet. Until
-  the box has compared a converted run with its msconvert twin, treat the precursor columns of a
-  native SciEX archive as unconfirmed; archives from 0.11.5 and earlier have none.
+  when present in the acquisition. Clearcore2 and ProteoWizard agreed on selected-ion m/z,
+  isolation center, lower and upper offsets, and collision energy for all 382,893 shared
+  MS2 native IDs across four SCIEX inputs. Both outputs omitted parent-spectrum IDs and
+  charges on those scans. All 28,412 native-only IDs had zero signal points. For example,
+  Exposome zSWATH yielded 81,810 spectra natively and 81,771 through ProteoWizard. Its
+  39 native-only IDs were empty MS1 scans. The native path omits an inferred dissociation
+  method on this EAD-capable model. Archives from 0.11.5 and earlier lack native SCIEX
+  precursor metadata. [Release comparison](DRAFT6-RESULTS.md)
 - **Waters (MassLynx)** needs no glue at all: `MassLynxRaw.dll` exposes a plain C ABI, which
   `src/waters.rs` loads with `libloading` and calls directly. Point `MZPC_MASSLYNX_DIR` (or
   `MZPC_PWIZ_DIR`) at the directory holding that DLL.

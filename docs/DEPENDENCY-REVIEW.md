@@ -73,6 +73,9 @@ The releases API lists 0.68.0 as the latest stable mzdata. The checked release p
 - mzdata 0.68 emits the TDF PASEF scan-window bounds under MS:1003437 and MS:1003438. The TDF adapter recognizes the new terms, orders the original limits and applies the source calibration. The compact and noncompact paths are compared against the same real acquisition.
 - mzdata’s unit-to-parameter helper spells hertz and dalton accessions without the required leading zeros. The converter uses numeric CURIE identity for these known units and preserves literal IDs for custom units. A second defect allowed the advisory XML unit name to override an accession. Checks cover both attribute orders and inline and grouped time arrays. The wire regressions exercise both formats.
 
+- mzdata's in-memory observation model does not retain all mzML processing scopes by itself. The converter and vendored writer now recover entity and array scopes from the XML, including centroid arrays, preserve literal user annotations and write the standard processing references. The release evidence includes a genuine RC10 file and tests against the pinned HUPO-PSI mzML schemas.
+- With Arrow/Parquet 60.2, a logical text column can arrive as a string view or a dictionary of UTF-8 values. A rewrite using a comparison limited to two string array types left a redundant run-default processing ID in both. Two independently constructed REQUIRED columns now become nullable, preserve their field metadata and keep a distinct ID through mzML export. [Physical encoding regression](../tests/processing_field_types_e2e.py)
+
 ## Licensed readers tested on Windows
 
 Instrument SDKs are loaded at runtime. Their file versions and hashes identify a different part of the conversion path from the Rust dependency lockfile. The reviewed installation used ProteoWizard 3.0.26175, revision `31fd1ca`. The package includes the converter and its project-built glue. The SDKs came from the licensed Windows installation.
@@ -92,3 +95,11 @@ The Windows `sdk-provenance.json` records the companion DLLs and their version m
 - The combined refresh passed 702 tests on arm64 macOS using stable Rust with serial test execution, with 21 ignored. This includes 411 unit tests and integration suites for archive finalization, chromatograms, scan settings, spectrum products, fidelity, filtering and a real 48-spectrum Thermo RAW fixture. Focused follow-up checks passed for grouped SRM targets, legacy local acquisition clocks, and sidecars without a stated UUID or checksum. The Thermo test exercised spectra, trailer ordinals and the vendor status log through the installed .NET 11 runtime.
 - On arm64 macOS, Rust 1.88.0 passed the locked root `cargo check --tests` and standalone `cargo check --all-targets --features verification,thermo`. Locked `cargo metadata --filter-platform` found no declared Rust requirement above 1.88 for arm64 macOS, x86-64 Linux and x86-64 Windows. This platform metadata check confirms dependency resolution. This initial dependency check ran on macOS. The final candidate also has separate Linux and Windows executable, acquisition and SDK receipts in the release review.
 - `tests/zip_finalization.py` exercised three write limits through the CLI, including a central-directory write failure. Each invocation returned an error, preserved the previous archive byte-for-byte and removed its temporary output.
+
+The frozen release passed 727 regular Rust tests on IBMI Linux, 716 on arm64 macOS and
+720 on x86-64 Windows. The Linux supplementary run passed 748 tests, and macOS
+reported 21 supplementary passes plus 142 vendored-library passes. Two macOS
+supplementary functions require Windows lane pairs and returned early. Rust 1.88.0
+checked both the converter and standalone reference crate on macOS. The locked
+CycloneDX bill of materials contains 404 components. The [release report](DRAFT6-RESULTS.md)
+records the independent implementations' differences and the licensed Windows runs.

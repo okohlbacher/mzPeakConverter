@@ -123,5 +123,17 @@ establish field-by-field equality of all vendor metadata.
 All 20 input files were rehashed after the replay and still matched the manifest byte for byte.
 The source checkout remained at its original commit with its pre-existing working diff.
 
-These measurements and receipt are bound to RC8. Any RC9 rerun is a separate result
-with its own converter hash and fixture-replay receipt.
+The RC11 replay used frozen source `07caac3` and macOS executable SHA-256
+`01ce397f0c8fe17e80ba48ca6dc0eab0eb085fce0de5fd79e683f71a5f3077e2`.
+All 20 input hashes and the separate imzML, IBD and optical references matched.
+The four archived negative controls reproduced their historical intensity shifts and
+clipping. A fresh independent rehash after the workstation restart confirmed the
+same 24,541,642,570 bytes and 20 example logs. The source checkout retained its
+existing working changes. See `local-checkout/` in the release evidence bundle.
+
+The RC11 Windows package also converted copies of both original LCD acquisitions with
+LabSolutions IO 5.0.0.0. Comparison against the independent LabSolutions mzML exports
+covered 22,113 spectra at 100 ng and 21,500 spectra at 20 ng. All 558,129,491
+intensities matched exactly. The maximum absolute m/z error was 1.875 × 10⁻⁷ Da
+(rounded up). Source and scratch copies retained their input digests.
+[Release results](DRAFT6-RESULTS.md)

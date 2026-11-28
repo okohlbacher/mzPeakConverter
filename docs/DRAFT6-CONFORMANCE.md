@@ -37,6 +37,15 @@ A validator applying `contact_must` to these archives may reject the contact.
 
 An upstream resolution would check the dedicated fields directly when a contact is present and specify whether a contact can omit affiliation. That would let one test case express the permitted representation and field cardinality. Until then the checker rejects the duplicate representation and reports the literal semantic-rule outcome separately. Migration retains advisory labels by accession. Conflicting name or affiliation values produce an error before an existing destination is replaced.
 
+## What would close the outstanding findings
+
+| Open question | Evidence needed to close it |
+|---|---|
+| Two mandatory representations for a retained contact | Align the semantic mapping with the file-description schema. Revalidate the retained-contact fixture and the deliberate duplicate-field control against the same published revision. |
+| Meaning of a leading pair of null coordinates | Publish the expected decoded values and boundary behavior for the disputed sequence. Compare both full decoding and indexed range queries against that vector. [Upstream issue 12](https://github.com/HUPO-PSI/mzPeak-specification/issues/12) |
+| Applying mzML vocabulary rules to Parquet tables | Specify the physical locations that satisfy scan combinations and compression rules in point and chunk layouts, and correct the sample-source rule's accession or label. Run the table auditor on those examples. |
+| Independent full-corpus exchange | Repeat the full comparisons with implementations that read the unitless entity ordinal, standard scan-setting targets and the Bruker grid. Include trace labels, units, values, auxiliary arrays and linked metadata at the scope specified by the draft. Preserve the original files and independent results where implementations disagree. [Conformance demonstration](https://github.com/HUPO-PSI/mzPeak-specification/blob/d62f97c11f49eb1841149f390c56d49324c3e5d4/docs/conformance.md) |
+
 ## Processing references
 
 The archive index carries the run defaults and full processing pipelines. A
@@ -202,4 +211,15 @@ python -m pip install numpy lxml
 python tests/upstream_reference_e2e.py --reference /path/to/HUPO-PSI-mzPeak \
   --converter target/release/mzpeak-convert --target /tmp/mzpeak-reference-target \
   --output /tmp/mzpeak-reference-comparison
+```
+
+The strict comparison includes nonstandard telemetry array labels and units. On the
+pinned upstream release it reports one TIC metadata difference in each of the four
+upstream-written files and exits 1. Read the physical Parquet descriptor and its 48
+integer MS levels alongside both exports to identify which reader preserved the source
+values, label and unit. The physical check uses PyArrow and retains the strict result.
+
+```sh
+python -m pip install pyarrow
+python tests/upstream_reference_telemetry.py . /tmp/mzpeak-reference-comparison target/release/mzpeak-convert
 ```
