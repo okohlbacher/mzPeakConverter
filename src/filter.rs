@@ -339,7 +339,7 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
     let mut w = ZipArchiveWriter::new(out);
 
     let mut dropped: Vec<String> = Vec::new();
-    let mut changed_members = HashSet::from(["mzpeak_index.json"]);
+    let mut changed_members = HashSet::from(["mzpeak_index.json".to_owned()]);
     let mut signature_members = Vec::new();
 
     for name in &member_names {
@@ -347,7 +347,7 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
             continue; // regenerated at finish()
         }
         if dropped_by_request(name) {
-            changed_members.insert(name.as_str());
+            changed_members.insert(name.clone());
             dropped.push(name.clone());
             continue;
         }
@@ -361,7 +361,7 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
         }
         let known_table = known_parquet(&fe);
         if known_table && fe.entity_type == EntityType::WavelengthSpectrum && omit_wavelength {
-            changed_members.insert(name.as_str());
+            changed_members.insert(name.clone());
             continue;
         }
         let possible_table = spectra.is_some() && matches!(fe.entity_type, EntityType::Spectrum)
@@ -395,7 +395,7 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
             // entry is the source's, and `start_for_entry` + `write_all` shipped its old checksum on
             // the re-encoded bytes (review 2026-09-30).
             if out_bytes != bytes {
-                changed_members.insert(name.as_str());
+                changed_members.insert(name.clone());
             }
             let out_bytes = bytes::Bytes::from(out_bytes);
             if known_table {
@@ -423,24 +423,41 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
     if opts.sdrf.is_some() {
         injected.push("sample_metadata/sdrf.tsv".to_string());
     }
-    changed_members.extend(injected.iter().map(String::as_str));
+    if opts.sdrf.is_some() {
+        changed_members.insert("sample_metadata/sdrf.tsv".to_owned());
+    }
+    let source_members: HashSet<_> = member_names.iter().map(String::as_str).collect();
+    let mut proofs = Vec::new();
     for entry in signature_members {
         let bytes = archive.read(&entry.name)?;
-        let affected = first_changed_signature_target(&bytes, &changed_members);
-        match affected {
-            Ok(None) => {
-                w.add_file_from_read(&mut std::io::Cursor::new(bytes), None::<&String>, Some(entry))
-                    .context("copying provenance member")?;
-            }
-            Ok(Some(member)) => {
-                log::warn!("Omitting {} because signed member {member} changed", entry.name);
-                dropped.push(entry.name);
-            }
+        match signature_targets(&bytes, &source_members) {
+            Ok(targets) => proofs.push((entry, bytes, targets)),
             Err(error) => {
                 log::warn!("Omitting {} because its signed scope could not be read: {error}", entry.name);
+                changed_members.insert(entry.name.clone());
                 dropped.push(entry.name);
             }
         }
+    }
+    // Any omitted proof is itself a changed member. Propagate until no remaining proof covers it.
+    loop {
+        let count = proofs.len();
+        proofs.retain(|(entry, _, targets)| {
+            let Some(member) = targets.iter().find(|name| changed_members.contains(*name)) else {
+                return true;
+            };
+            log::warn!("Omitting {} because signed member {member} changed", entry.name);
+            changed_members.insert(entry.name.clone());
+            dropped.push(entry.name.clone());
+            false
+        });
+        if proofs.len() == count {
+            break;
+        }
+    }
+    for (entry, bytes, _) in proofs {
+        w.add_file_from_read(&mut std::io::Cursor::new(bytes), None::<&String>, Some(entry))
+            .context("copying provenance member")?;
     }
     // The entities whose kept indices moved: a filter that keeps a leading run (an `--rt` window from
     // the first spectrum) renumbers nothing, and says so.
@@ -473,22 +490,37 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
 }
 
 /// A glob row signs preceding signature rows. Their order and bytes stay intact if the table is copied.
-fn first_changed_signature_target(bytes: &[u8], changed_members: &HashSet<&str>) -> Result<Option<String>> {
+fn signature_targets(bytes: &[u8], source_members: &HashSet<&str>) -> Result<BTreeSet<String>> {
     let builder = ParquetRecordBatchReaderBuilder::try_new(bytes_of(bytes))?;
     let filename_index = builder.schema().index_of("filename")?;
+    let filename_type = builder.schema().field(filename_index).data_type();
+    let filename_type = match filename_type {
+        DataType::Dictionary(_, values) => values.as_ref(),
+        data_type => data_type,
+    };
+    if !matches!(filename_type, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) {
+        bail!("invalid provenance filename type {filename_type}");
+    }
     let projection = ProjectionMask::roots(builder.parquet_schema(), [filename_index]);
+    let mut targets = BTreeSet::new();
     for batch in builder.with_projection(projection).build()? {
         let batch = batch?;
         let names = arrow::compute::cast(batch.column(0), &DataType::LargeUtf8)?;
         let names = names.as_any().downcast_ref::<arrow::array::LargeStringArray>().unwrap();
         for name in names.iter() {
             let name = name.context("null provenance filename")?;
-            if name != "*" && changed_members.contains(name) {
-                return Ok(Some(name.to_owned()));
+            if name == "*" {
+                continue;
             }
+            // In an unpacked archive the manifest enumerates candidate paths. The ordinary
+            // member copy separately checks that each listed file exists and is readable.
+            if !source_members.contains(name) {
+                bail!("signed member {name} is absent from the input archive");
+            }
+            targets.insert(name.to_owned());
         }
     }
-    Ok(None)
+    Ok(targets)
 }
 
 /// Move the two contact CV terms into their Draft 6 fields. Ambiguous legacy
