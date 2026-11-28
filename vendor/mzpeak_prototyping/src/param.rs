@@ -1303,12 +1303,13 @@ impl MassSpectrometryRun {
 
 impl From<MassSpectrometryRun> for mzdata::meta::MassSpectrometryRun {
     fn from(value: MassSpectrometryRun) -> Self {
-        Self::new(
+        Self::new_with_parameters(
             value.id,
             value.default_data_processing_id,
             value.default_instrument_configuration_id,
             value.default_source_file_id,
             value.start_time,
+            value.parameters.into_iter().map(Into::into).collect(),
         )
     }
 }
@@ -1321,7 +1322,7 @@ impl From<&mzdata::meta::MassSpectrometryRun> for MassSpectrometryRun {
             value.default_instrument_id.clone(),
             value.default_source_file_id.clone(),
             value.start_time.clone(),
-            Default::default(),
+            value.params.iter().map(MetaParam::from).collect(),
         )
     }
 }
