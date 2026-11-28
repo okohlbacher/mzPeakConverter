@@ -77,6 +77,7 @@ mod embed_aux;
 mod filter;
 mod encoding_prescan;
 mod fidelity;
+mod intensity_precision;
 mod vendor_sqlite;
 mod imaging;
 mod bruker_maldi;
@@ -407,6 +408,12 @@ struct Cli {
     /// 68-million-point profile imaging run), smaller where they are 32-bit values.
     #[arg(long)]
     lossless: bool,
+
+    /// Lossy, opt-in: round floating-point spectrum intensities within REL of the decoded value
+    /// (0 < REL < 0.5). Plain or gzipped mzML input to mzPeak only. Refused with --lossless or
+    /// --tof-grid auto/on.
+    #[arg(long, value_name = "REL")]
+    intensity_rel_error: Option<f64>,
 
     /// Disable the fixed-point m/z LATTICE for centroid peaks and store f64 `mz` instead.
     ///
@@ -1452,6 +1459,24 @@ fn refuse_diagnostic_with_output(lever: &str, output: Option<&Path>) -> Result<(
 }
 
 fn run(cli: &Cli, cfg: &Settings) -> Result<i32> {
+    let precision = cli.intensity_rel_error.map(|relative| {
+        let precision = intensity_precision::Precision::new(relative)
+            .ok_or_else(|| anyhow!("--intensity-rel-error must be strictly between 0 and 0.5"))?;
+        if cfg.lossless {
+            bail!("--intensity-rel-error conflicts with --lossless");
+        }
+        let name = cli.input.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+        if cfg.output.is_none()
+            || cfg.output_format != OutputFormat::Mzpeak
+            || cfg.via_msconvert
+            || cfg.tof_grid.is_some_and(|mode| mode != TofGridMode::Off)
+            || !(name.ends_with(".mzml") || name.ends_with(".mzml.gz"))
+            || !cli.input.is_file()
+        {
+            bail!("--intensity-rel-error requires a direct mzML-to-mzPeak conversion without --tof-grid auto/on");
+        }
+        Ok(precision)
+    }).transpose()?;
     // An input that is not there is reported as that, before any lane looks at its name: a missing
     // `x.raw` went to the Thermo reader, whose .NET host then failed to start and said so ("It was
     // not possible to find a compatible framework version"), and nothing said the path was wrong.
@@ -1582,6 +1607,9 @@ fn run(cli: &Cli, cfg: &Settings) -> Result<i32> {
     // mzdata; instead of the convert lanes below, route to the mzPeak→mzPeak filter (RT / MS-level /
     // aux drop+inject). This supersedes the old "mzdata can't read it" error.
     if filter::is_mzpeak_input(&cli.input) {
+        if precision.is_some() {
+            bail!("--intensity-rel-error requires mzML input");
+        }
         let lane = if cfg.output_format == OutputFormat::Mzml { Lane::FilterToMzml } else { Lane::Filter };
         refuse_unsupported_flags(lane, cfg)?;
         if output.exists() && !cfg.force {
@@ -1778,14 +1806,14 @@ fn run(cli: &Cli, cfg: &Settings) -> Result<i32> {
                     // which honours `--ims-chunked`; the standard lane cannot, so say so now.
                     refuse_unsupported_flags(Lane::Standard, cfg)?;
                     guard_unsupported_vendor(&cli.input)?;
-                    convert_file(&cli.input, &output, chunk, cfg.zstd_level, vendor.as_ref(), cfg.chromatograms, cfg.tof_grid, &cfg.image, cfg.sdrf.as_deref(), cfg.tims_recalibration, Some(route))
+                    convert_file(&cli.input, &output, chunk, cfg.zstd_level, vendor.as_ref(), cfg.chromatograms, cfg.tof_grid, &cfg.image, cfg.sdrf.as_deref(), cfg.tims_recalibration, Some(route), None)
                         .with_context(|| format!("mzdata-fallback converting {}", cli.input.display()))
                 },
             )?;
         }
         Lane::VendorReader | Lane::Standard => {
             guard_unsupported_vendor(&cli.input)?;
-            convert_file(&cli.input, &output, chunk, cfg.zstd_level, vendor.as_ref(), cfg.chromatograms, cfg.tof_grid, &cfg.image, cfg.sdrf.as_deref(), cfg.tims_recalibration, None)
+            convert_file(&cli.input, &output, chunk, cfg.zstd_level, vendor.as_ref(), cfg.chromatograms, cfg.tof_grid, &cfg.image, cfg.sdrf.as_deref(), cfg.tims_recalibration, None, precision)
                 .with_context(|| format!("converting {}", cli.input.display()))?;
         }
         // Both were dispatched above, before the raw-format guards.
@@ -2675,7 +2703,7 @@ fn convert_via_msconvert(
 
     // msconvert produces SCIEX/Agilent mzML; the (detected, bounded-lossy) TOF-grid is opt-in and
     // OFF by default — pass the caller's mode through (this is the mzML path strategy A applies to).
-    convert_file(mzml, output, chunk, zstd_level, vendor, synth_chroms, tof_grid, images, sdrf, true, None)
+    convert_file(mzml, output, chunk, zstd_level, vendor, synth_chroms, tof_grid, images, sdrf, true, None, None)
 }
 
 /// The `--to mzml` lane: convert `input` to a plain **mzML** via the mzdata writer, streaming the
@@ -5586,6 +5614,7 @@ fn convert_file(
     tims_recalibration: bool,
     // The `conversion_route` block when another lane handed the input over (the timsTOF fallback).
     route: Option<(String, serde_json::Value)>,
+    precision: Option<intensity_precision::Precision>,
 ) -> Result<()> {
     // --image / --sdrf are only honored on the mzML/imzML reader path below. A vendor-format input
     // (TSF/BAF/Agilent/SciEX/Waters) routes to a dedicated converter that does not embed them — warn
@@ -5698,6 +5727,9 @@ fn convert_file(
     let mut reader = MZReaderType::<_, CentroidPeak, DeconvolutedPeak>::open_path(read_path)
         .with_context(|| format!("opening {}", input.display()))
         .map_err(|e| reader_open_error(input, read_path, e))?;
+    if precision.is_some() && !matches!(reader, MZReaderType::MzML(_)) {
+        bail!("--intensity-rel-error requires mzML input");
+    }
     // Before the TOF-grid branch below, which is handed this reader.
     recover_chromatogram_index(&mut reader, input, read_path);
     // mzdata applies a TDF's MzCalibration rows by default and reads every row as ModelType 1; a
@@ -6150,6 +6182,7 @@ fn convert_file(
     // Whether any spectrum was actually re-ordered below — declared in `transformations` so a
     // reader knows the stored point order is not the source's.
     let mut resorted = false;
+    let mut rounded_intensities = false;
     let mut extent = imaging::Extent::default();
     // Scans written with a position, scans whose position was removed, and scans whose z alone was
     // (`drop_invalid_positions`).
@@ -6263,10 +6296,14 @@ fn convert_file(
             r.check_spectrum(entry.description_mut());
             r.spectrum_processing(&mut entry);
         }
+        let counted = source_tally.observe(&entry);
+        if let Some(precision) = precision {
+            rounded_intensities |= precision.apply(&mut entry)
+                .with_context(|| format!("rounding intensities of {}", entry.id()))?;
+        }
         if synth_chroms {
             ms1.observe(&entry);
         }
-        let counted = source_tally.observe(&entry);
         // The frame this spectrum ended, when it starts another: `source_points` is the file's
         // count, so the points the reader left out of it are added to the source side.
         if let Some(a) = tdf_points.as_mut() {
@@ -6522,6 +6559,9 @@ fn convert_file(
         .chain(mz_block.map(|b| ("encoding_prescan".to_string(), b)))
         .chain(std::iter::once(transformations_block(&{
             let mut applied = base_transformations(&writer);
+            if let Some(precision) = precision.filter(|_| rounded_intensities) {
+                applied.push(precision.transformation());
+            }
             for t in &imaging_applied {
                 declare(&mut applied, *t);
             }
@@ -12133,7 +12173,7 @@ mod tests {
         let export = dir.join("run.mzML");
         super::filter_mzpeak_to_mzml(&archive, &export, &super::filter::FilterOpts::default()).unwrap();
         let back = dir.join("back.mzpeak");
-        super::convert_file(&export, &back, None, 3, None, true, Some(super::TofGridMode::Off), &[], None, true, None)
+        super::convert_file(&export, &back, None, 3, None, true, Some(super::TofGridMode::Off), &[], None, true, None, None)
             .expect("the export converts back into an archive");
         assert_eq!(of_archive(&back), want, "mzML → mzPeak keeps every trace");
         // No device value array is a column of the chromatogram facet, the non-standard one
@@ -12158,7 +12198,7 @@ mod tests {
         let again = dir.join("back.mzML");
         super::filter_mzpeak_to_mzml(&back, &again, &super::filter::FilterOpts::default()).unwrap();
         let back_again = dir.join("back-again.mzpeak");
-        super::convert_file(&again, &back_again, None, 3, None, true, Some(super::TofGridMode::Off), &[], None, true, None)
+        super::convert_file(&again, &back_again, None, 3, None, true, Some(super::TofGridMode::Off), &[], None, true, None, None)
             .expect("the second export converts back too");
         assert_eq!(of_archive(&back_again), want, "a second round trip keeps every trace");
         assert_eq!(other_columns(&back_again, "back-again-facet"), Vec::<String>::new(), "no device array is a column");
@@ -12175,7 +12215,7 @@ mod tests {
         assert!(!psi.contains("MS:1000786"), "not a non-standard array: {psi}");
         assert_eq!(psi.matches("accession=\"MS:1003019\"").count(), 1, "still a pressure chromatogram, stated once: {psi}");
         let hop_archive = dir.join("hop.mzpeak");
-        super::convert_file(&hop, &hop_archive, None, 3, None, true, Some(super::TofGridMode::Off), &[], None, true, None)
+        super::convert_file(&hop, &hop_archive, None, 3, None, true, Some(super::TofGridMode::Off), &[], None, true, None, None)
             .expect("the mzML → mzML output converts too");
         assert_eq!(of_archive(&hop_archive), want, "mzML → mzML keeps every trace");
     }
@@ -13922,7 +13962,7 @@ mod tests {
 
             // synth_chroms=true mirrors the CLI default. (An unrelated pre-existing point-layout write
             // clash triggers only with --no-chromatograms + mixed precision; not this test's concern.)
-            super::convert_file(&input, &output, chunk, 3, None, true, Some(super::TofGridMode::Off), &[], None, true, None)
+            super::convert_file(&input, &output, chunk, 3, None, true, Some(super::TofGridMode::Off), &[], None, true, None, None)
                 .unwrap_or_else(|e| panic!("[{tag}] conversion failed: {e:#}"));
 
             let f = fs::File::open(&output).unwrap();
@@ -14027,6 +14067,7 @@ mod tests {
             &[],
             None,
             true,
+            None,
             None,
         )
         .unwrap();
@@ -15033,13 +15074,13 @@ mod tests {
         let dir = scratch("route");
         let out = dir.join("fallback.mzpeak");
         let route = super::conversion_route_block("mzdata-fallback", "mzdata", Some("frame 7: failed to decompress blob"));
-        super::convert_file(std::path::Path::new(TINY), &out, None, 3, None, true, Some(super::TofGridMode::Off), &[], None, true, Some(route))
+        super::convert_file(std::path::Path::new(TINY), &out, None, 3, None, true, Some(super::TofGridMode::Off), &[], None, true, Some(route), None)
             .unwrap();
         let meta = index_metadata(&out);
         assert_eq!(meta["conversion_route"]["route"], "mzdata-fallback", "{meta:#}");
         assert!(meta["conversion_route"]["reason"].as_str().unwrap().contains("decompress"));
         let plain = dir.join("plain.mzpeak");
-        super::convert_file(std::path::Path::new(TINY), &plain, None, 3, None, true, Some(super::TofGridMode::Off), &[], None, true, None)
+        super::convert_file(std::path::Path::new(TINY), &plain, None, 3, None, true, Some(super::TofGridMode::Off), &[], None, true, None, None)
             .unwrap();
         assert!(index_metadata(&plain).get("conversion_route").is_none());
         let _ = fs::remove_dir_all(&dir);

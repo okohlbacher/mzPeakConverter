@@ -141,7 +141,7 @@ pub const INTENSITY_F32_ROUNDING: &str = "intensity-f32-rounding";
 pub const INTENSITY_TYPE_NARROWING: &str = "intensity-type-narrowing";
 
 /// Signal entries that carry their bound: `grid-fit:1e-6Da`, `tof-grid:5ppm`.
-pub const SIGNAL_TRANSFORMATION_PREFIXES: [&str; 2] = ["grid-fit:", "tof-grid:"];
+pub const SIGNAL_TRANSFORMATION_PREFIXES: [&str; 3] = ["grid-fit:", "tof-grid:", crate::intensity_precision::PREFIX];
 
 /// Is this `transformations` entry one of the signal set?
 pub fn is_signal_transformation(entry: &str) -> bool {
@@ -1148,6 +1148,19 @@ pub fn complete(lane: Option<&Value>, tmp: &Path, transformations: &[&str], cali
     }
     mz_error.extend(declared_mz_errors(transformations, lane, calibrant_ppm, (grid_min <= grid_max).then_some((grid_min, grid_max))));
     block.insert("mz_error".to_string(), mz_error.into());
+    let intensity_errors: Vec<_> = transformations.iter().filter_map(|entry| {
+        let relative = entry_bound(entry, crate::intensity_precision::PREFIX, "")?;
+        let precision = crate::intensity_precision::Precision::new(relative)?;
+        Some(json!({
+            "encoding": entry,
+            "mantissa_bits": precision.bits,
+            "max_rel_error": precision.bound(),
+            "basis": "bound"
+        }))
+    }).collect();
+    if !intensity_errors.is_empty() {
+        block.insert("intensity_error".to_string(), intensity_errors.into());
+    }
     Ok(block.into())
 }
 
