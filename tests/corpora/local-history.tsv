@@ -1,0 +1,57 @@
+branch	commit	subject
+backlog/imaging-handoff	57d2a5b5cece1a55b3a04d72a0f374e8a841ee5c	backlog: what the 0.15.0 corpus rebuild surfaced (serial timsTOF encode, box stdin hang, FIFO pool, SciEX fallbacks)
+box-main-backup	c3bb5632a3ad628755d049c434c8fa680af50502	feat(sciex-grid): fit global c1, per-spectrum c0 (grids sparse SWATH MS2)
+box-merge	e5adcc0160b56df28787a0059118bb956f448db9	chore: release v0.4.5
+box/native-first-msconvert-fallback	9a186607650d7ec775fa24676d284da6fbcfe7cf	box: native-first conversion, msconvert fallback-only, ramdisk mzML, Shimadzu glue
+ci/corpus-vendor-ci	db4d7e739fb15a1aa219744f99f01267de940ef6	diag(sciex): MZPC_SCIEX_RAW_STATS — per-MS-level SDK raw point counts
+claude/adoring-yalow-6d2111	7647e71058d5f7f508bd7e12e75258a662c828bc	sciex: --to mzml refuses what the mzPeak lane refuses, and honours --sample
+claude/blissful-allen-85ea22	12a5d7288607532047b560ec6462873618cf6f04	release: build only from a commit whose CI passed
+claude/busy-keller-a69ce2	022c38877b4f113301c5e361a084e7fa18b10633	chore: release v0.6.0
+claude/dazzling-babbage-dee408	5dcec34f04ec8b1068d8c7d92c4e50be8901dd08	filter: wavelength archives, core-facet drops, silent column fallbacks, stale chromatogram counts
+claude/dreamy-northcutt-a81bb6	013a144454ded6be7d5f65f40ad15b37ece1f2e2	ci(windows): read the Agilent host's usage exit code off the process object
+claude/eager-robinson-83facb	aefb26289b70457a09755436b197828ef19ed542	Merge origin/main into claude/eager-robinson-83facb (CI step: keep main's Start-Process form)
+claude/ecstatic-fermi-27cdd8	ff5e8b3bba7660081a207620229389bd6795a33d	ci(windows): make the Agilent-host usage-exit check survive the runner's pwsh traps
+claude/ecstatic-liskov-a01d63	d5fd33a889d170c0139fa9f6417c8e9aea8681c3	tests: the Thermo .raw lane converts small.RAW end to end
+claude/goofy-goldstine-c02dbe	2dac276632a2ee2d80d3eea4540ced2d1a183e52	Merge origin/main into claude/goofy-goldstine-c02dbe
+claude/hopeful-turing-7403b2	040d41fa5e4551bd92bd5d34f2c51bd51a60c3e5	fix(timstof): --ims-chunked wrote garbage or aborted since v0.9.0; writers fail loudly
+claude/hungry-feynman-2332e0	c65b5df8996ec703c8ffe9f05c0467c66fdc9869	fix(ims-chunked): declare the spectrum data facet in the chunk family too
+claude/inspiring-fermat-78398c	d103d656d9890f3f0f65d3fcd5810b3848ab4d0a	msconvert: a multi-sample WIFF without --sample is refused, not truncated
+claude/interesting-curie-e27d38	b9f89bc53cdf3712726ce5b28a6d5c1ca90154da	fix(writer): stop spilling intensity into spectra_metadata; bound metadata row groups
+claude/kind-ardinghelli-fee03b	691bf3ba8ced4d896654e85cd3e579ae9f03b47a	msconvert: the mzML export trusts only the file this run wrote
+claude/modest-curran-f9cfd9	3f8b2f911f0e1cb91c634fee5399ee0e4a959260	Merge origin/main (PR #13) into the strengthened-tests branch
+claude/nifty-colden-e2d4c3	bd70f5506a9be358da9f07e94e1f75e6534dbf4c	Merge origin/main (#13) into claude/nifty-colden-e2d4c3
+claude/reverent-mclaren-de165e	8fb4ea158aaab090af04b473fc98323cf9853cf3	CHANGELOG: one Fixed section under Unreleased after the merge
+claude/sad-thompson-0a1578	772933096f7628452676d190f408d7c9c4cfbded	msconvert: --to mzml --sample N exports sample N, not the last one
+claude/wizardly-hertz-4edf64	cf2d8ce0393ab6c5661be9e51338cee8fa021c06	debug(shimadzu): say why MASSNUMBER_UNIT and the vendor getters are unreachable
+claude/xenodochial-lumiere-8cc9e8	7466818db69ea5dc4e8387c9db4419d93b930068	mzml: an empty referenceableParamGroup no longer costs an indexed file its chromatograms
+deps/bump-pins	ec02f347655c5d5968f6ed497340f0c5bea3eac0	feat(timstof): extract MS2 precursors and isolation windows from TDF
+feat/homebrew-cask	e727b4948cb94be10013e5f71d6c672ab4675ad4	homebrew: the delivery review's confirmed defects
+feat/imaging-support	2c5cb06ca91e4b3e2899299055914e0416ee2347	release: v0.16.0 — imaging profile: Bruker MALDI with .mis, Waters laser grid, imzML checks
+feat/macos-signing	a55e5eebc20a094371cc3fe426294680922771ae	macos: sign the release binaries with a Developer ID and notarize them
+feat/mzpeak-filter	a8d87d6ec4373f6c0ded4b921ab31f3ada76ba58	feat(filter): mzPeak→mzPeak filtering (RT / MS-level / aux) + timsTOF retention time
+feat/native-run-metadata	3ca538aab78a9d1ef00b93c6f2680e4aa2368c57	BACKLOG: two questions for the owner — the isolation-window MUST/MAY and the MS:1003159 marker's home; how long to carry the mzdata fork
+feat/release-all-platforms	fe7867ff19b5476cc3405e7bb804cc6ee47a0528	release: Linux and Windows archives beside macOS, on every tag
+feat/thermo-centroid-rowgroups	076ebcf734f1e6cbe188bd8c06ad120902d5fb7b	Thermo vendor centroids, per-level representation, spectrum-aligned row groups
+feat/waters-encoding-prescan	04c0de08668f59a7247e7609b872b98f3cf68fc8	docs: list the pre-scan replay test's two variables in USER_MANUAL §10
+fix/box-updater-stderr-and-relay-multipart	8c6a3fb6fa385c96e4e16610cd44b0df54fa94d5	backlog: the tracked SBOM still declares 0.1.0 and nothing regenerates it
+fix/keep-source-chromatograms	92ad8475a17e9e0874fdaf7966d031cdba0feec2	chromatograms: store the source's TIC and base-peak traces, sum only the kind it lacks
+fix/mzml-fidelity-gaps	bbec1e5f67e91ff2489e5eba4ed79f6fc38c99d2	mzml: read non-indexed chromatograms; export and filter wavelength spectra
+fix/mzpeak-reader-index-metadata	eedd4ff0f615de0c9f0db311c8f5a052ff3433a9	mzPeak reader: the archive index's run-level metadata, read back whole and stated as the archive states it
+fix/per-facet-footer-counts	64091981f9e3d38f5a627a854f39ac3424ec8214	release: v0.11.2 — data-facet footer counts describe this file, not the run (issue #1)
+fix/reader-mz-range-queries	f842f9a8bace28f49c21be41004737340dee2f56	timsTOF: the grid layout of the chunked facet — the reference implementation's 2a, written and read
+fix/sciex-grid-interop-3abc	e9745d80f726887da7cdaa6e13c2ef8c7ab2760a	feat(box-convert): --local staging + corpus_full --box integration
+fix/shimadzu-vendor-chromatograms	886297e43a5302d6a346fa9a04b2015661574308	shimadzu: store the vendor's per-event TIC/BPC chromatograms, serial number and model
+fix/spectra-metadata-bloat	5e6613956f9f38945645da3d3656ef75c694e255	backlog: TOF/grid storage — converge on upstream generic grid facet (#11-#13)
+fix/test-suite	06c7bbd332736d9ba1a732a167b4e2aab16a0a64	ci: save Rust caches only from main, share one Windows cache, and none from releases
+frame-compact-ims	9ae65bd7b8952108615213fcbe177982f0799bdb	chore: release v0.4.12
+imaging-profile-alignment	6d9e23a9edeb3c19bc7256915c0acde5f1635e95	Follow the mzPeak Imaging profile on the imzML lane
+main	d0d96585c26534f8099e8ac08aa8ac57199d25fd	Merge pull request #2 from okohlbacher/feat/thermo-centroid-rowgroups
+perf/decode-and-more	a7ac7c8682c3e66edf22e032321596101a5bb5bc	wip(perf+ux): MZPC_TIMING instrumentation, concise --help, no-output -o hint
+revendor/40c6552	d0d96585c26534f8099e8ac08aa8ac57199d25fd	Merge pull request #2 from okohlbacher/feat/thermo-centroid-rowgroups
+revendor/eb08ba0	854e74bdeb4299d2963da5bcc9e5479186425493	fix the Windows and Linux builds of v0.14.0
+vendor/mzpp-589d6e3	0cd633a3638584ff327e4235216cb47371bdd3df	chore: release v0.7.2
+vendor/mzpp-metadata-split	2cc6c42f92dd7d74dc42c5816a2d0085595e56d4	chore: release v0.7.0
+wave4/integration	eff7e345c172a6decabb87955fb5d5bc87170bf4	corpus harness: the box's --no-vendor default only where no descriptor governs the unit; --restamp
+wip/2026-09-23-mzdata-0.66.7	cb339bcd0795cb3c0e446c4d5822136f9d297752	WIP set aside 2026-10-02: the uncommitted 2026-09-23 edits of the primary checkout
+worktree-agent-a343120c872cf4e79	768c5ac3ae01c018b0675e8c24f32b1fb9eb2c17	spike(agilent): verify closed-form Agilent->tof_grid (c0,c1) mapping is exact
+worktree-agent-aacba089b0b09fa65	396fb1ef29abd169a0951927d9882c24b4604beb	feat(tdf): vendor-grade scan->1/K0 recalibration (ModelType-2) + ModelType mining

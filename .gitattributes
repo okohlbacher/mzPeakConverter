@@ -8,3 +8,6 @@ tools/*.tsv text eol=lf
 # the reader would lose its chromatograms there and nowhere else.
 tests/fixtures/** -text
 tests/data/** -text
+
+# The historical benchmark TSVs preserve their original bytes, including empty final fields.
+docs/notes/lossy-bench-2026-10-23/*.tsv -text whitespace=-blank-at-eol
