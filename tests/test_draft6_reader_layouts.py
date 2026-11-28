@@ -96,7 +96,7 @@ def add_auxiliary(table, opaque):
     return table.set_column(count_position, field, pa.array([len(a or []) for a in arrays], field.type))
 
 
-def annotated_signal(source, output, layout, wide):
+def annotated_signal(source, output, layout, wide, numeric_only=False):
     name = "spectra_peaks.parquet"
     string = pa.large_string() if wide else pa.string()
     with zipfile.ZipFile(source) as old, zipfile.ZipFile(output, "w", zipfile.ZIP_STORED) as new:
@@ -112,23 +112,43 @@ def annotated_signal(source, output, layout, wide):
                     counts = [len(row) for row in root.field("intensity").to_pylist()]
                 fields = [field.name for field in root.type]
                 arrays = [root.field(field) for field in fields]
-                columns = [
-                    ("opt_ascii", "ASCII annotation", "MS:1001479", "alpha"),
-                    ("opt_unicode", "Unicode annotation", "MS:1001479", "café"),
-                    ("opt_new_dtype", "Future annotation", "MS:1000520", "unfamiliar"),
-                ]
+                if numeric_only:
+                    # Remove the existing wide-intensity trigger so the test exercises an
+                    # ordinary typed centroid with one regular, indexed supplementary array.
+                    intensity_type = pa.float32() if layout == "point" else pa.large_list(pa.float32())
+                    position = fields.index("intensity")
+                    arrays[position] = arrays[position].cast(intensity_type)
+                    columns = [("signal_to_noise", "signal to noise array", "MS:1000517",
+                                "MS:1000523", pa.float64(), 3.25)]
+                else:
+                    columns = [
+                        ("opt_ascii", "ASCII annotation", "MS:1000786", "MS:1001479", string, "alpha"),
+                        ("opt_unicode", "Unicode annotation", "MS:1000786", "MS:1001479", string, "café"),
+                        ("opt_new_dtype", "Future annotation", "MS:1000786", "MS:1000520", string, "unfamiliar"),
+                    ]
                 footer = {k: v for k, v in parquet.metadata.metadata.items() if k != b"ARROW:schema"}
                 array_index = json.loads(footer[b"spectrum_array_index"])
-                for field, label, dtype, value in columns:
+                if numeric_only:
+                    for descriptor in array_index["entries"]:
+                        if descriptor["array_type"] == "MS:1000515":
+                            descriptor["data_type"] = "MS:1000521"
+                for field, label, accession, dtype, scalar_type, value in columns:
                     fields.append(field)
                     if layout == "point":
-                        arrays.append(pa.array([value] * len(root), type=string))
+                        values = [value + i if numeric_only else value for i in range(len(root))]
+                        arrays.append(pa.array(values, type=scalar_type))
                     else:
-                        list_type = pa.large_list(string) if wide else pa.list_(string)
-                        arrays.append(pa.array([[value] * n for n in counts], type=list_type))
+                        list_type = pa.large_list(scalar_type) if wide else pa.list_(scalar_type)
+                        values = []
+                        offset = 0
+                        for n in counts:
+                            values.append([value + offset + j if numeric_only else value
+                                           for j in range(n)])
+                            offset += n
+                        arrays.append(pa.array(values, type=list_type))
                     array_index["entries"].append({
                         "context": "spectrum", "path": f"{layout}.{field}",
-                        "array_name": label, "array_type": "MS:1000786", "data_type": dtype,
+                        "array_name": label, "array_type": accession, "data_type": dtype,
                         "buffer_format": "point" if layout == "point" else "chunk_secondary",
                         "unit": None, "sorting_rank": None,
                     })
@@ -225,6 +245,30 @@ class Draft6ReaderLayouts(unittest.TestCase):
                     table = pq.read_table(io.BytesIO(packed.read("chromatograms_metadata.parquet")))
                     return table["auxiliary_arrays"][0].as_py()
             self.assertEqual(auxiliary_descriptors(rewritten), auxiliary_descriptors(archive))
+
+    def test_indexed_numeric_centroid_array_exports_from_both_signal_layouts(self):
+        with tempfile.TemporaryDirectory() as temp:
+            temp = Path(temp)
+            fixture = ROOT / "tests/fixtures/tiny_centroid_only.mzML"
+            for layout, mode in (("point", "point"), ("chunk", "chunked")):
+                with self.subTest(layout=layout):
+                    source = temp / f"{layout}.mzpeak"
+                    archive = temp / f"{layout}-foreign.mzpeak"
+                    output = temp / f"{layout}.mzML"
+                    self.convert(fixture, source, "--layout", mode, "--no-numpress", "--no-mz-lattice")
+                    annotated_signal(source, archive, layout, wide=True, numeric_only=True)
+                    self.convert(archive, output)
+                    spectrum = ET.parse(output).getroot().find(".//{*}spectrum")
+                    n = int(spectrum.attrib["defaultArrayLength"])
+                    self.assertGreater(n, 0)
+                    auxiliaries = [array for array in spectrum.findall(".//{*}binaryDataArray")
+                                   if any(p.attrib.get("accession") == "MS:1000517"
+                                          for p in array.findall("{*}cvParam"))]
+                    self.assertEqual(len(auxiliaries), 1)
+                    payload, terms = read_binary(auxiliaries[0])
+                    self.assertIn("MS:1000523", terms)
+                    self.assertEqual(struct.unpack(f"<{n}d", payload),
+                                     tuple(3.25 + i for i in range(n)))
 
     def test_parallel_ascii_strings_export_from_both_signal_layouts(self):
         with tempfile.TemporaryDirectory() as temp:

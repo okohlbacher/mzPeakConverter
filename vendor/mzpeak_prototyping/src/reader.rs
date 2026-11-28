@@ -1980,12 +1980,27 @@ impl<
             let has_ascii_peaks = self.metadata.peak_array_indices().is_some_and(|index| {
                 index.iter().any(|entry| entry.data_type == DataType::LargeBinary)
             });
-            let peaks = if read_peaks && !read_profiles && (has_auxiliary || has_ascii_peaks) {
-                // Typed peak representations omit auxiliary arrays and ASCII annotations.
+            let has_numeric_peak_annotations = self.metadata.peak_array_indices().is_some_and(|index| {
+                index.iter_non_index_arrays().any(|entry| {
+                    entry.data_type.is_numeric()
+                        && !entry.is_ion_mobility()
+                        && !matches!(entry.array_type, ArrayType::MZArray | ArrayType::IntensityArray)
+                        && !matches!(entry.transform, Some(
+                            crate::buffer_descriptors::BufferTransform::SqrtMzFromTof
+                                | crate::buffer_descriptors::BufferTransform::LinearMz
+                        ))
+                })
+            });
+            let peaks = if read_peaks && !read_profiles
+                && (has_auxiliary || has_ascii_peaks || has_numeric_peak_annotations)
+            {
+                // Typed centroid peaks carry m/z and intensity; retain the parallel arrays.
                 let arrays = self
                     .get_spectrum_peak_arrays_with_params(index as u64, Some(description.params()))?
                     .ok_or_else(missing)?;
-                if has_auxiliary || arrays.iter().any(|(_, array)| array.dtype == mzdata::spectrum::BinaryDataArrayType::ASCII) {
+                if has_auxiliary || has_numeric_peak_annotations
+                    || arrays.iter().any(|(_, array)| array.dtype == mzdata::spectrum::BinaryDataArrayType::ASCII)
+                {
                     PeakDataLevel::RawData(arrays)
                 } else {
                     PeakDataLevel::try_from(&arrays).map_err(io::Error::other)?
