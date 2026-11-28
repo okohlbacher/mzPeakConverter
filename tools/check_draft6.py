@@ -825,7 +825,7 @@ def check_metadata(pf, f, ctx, rep):
             else:
                 vals = {str(x) for x in a.drop_null().unique().to_pylist()}
                 rep.counts[f"fk_checked:{col}"] += len(vals)
-                if (col == "data_processing_id" and kind == "metadata" and ent in ("spectrum", "chromatogram")
+                if (col == "data_processing_id" and kind == "metadata" and ent in ("spectrum", "wavelength_spectrum", "chromatogram")
                         and ctx.get("default_processing") in vals):
                     rep.error("redundant_processing_id", name,
                               f"{ent} data_processing_id must be null when it equals the run default")

@@ -291,7 +291,7 @@ class CheckDraft6(unittest.TestCase):
             self.assertEqual(any(e["code"] == "imaging_length_unit" for e in report.errors), error)
 
     def test_entity_processing_id_only_records_overrides(self):
-        for entity in ("spectrum", "chromatogram"):
+        for entity in ("spectrum", "wavelength_spectrum", "chromatogram"):
             for reference, redundant in [(None, False), ("specific", False), ("default", True)]:
                 with self.subTest(entity=entity, reference=reference):
                     table = metadata_table([0], [0]).append_column(
