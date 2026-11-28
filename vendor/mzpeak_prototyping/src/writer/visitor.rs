@@ -3058,7 +3058,7 @@ impl SpectrumBuilder {
     /// (HUPO-PSI/mzPeak-specification#24) requires, not the inflected `opt_IMS_1000050_position_x`. The column mapping
     /// still names each term, and the param name stays the term's own.
     pub fn add_imaging_position_visitors(&mut self) {
-        let visitors: [Box<dyn StructVisitorBuilder<mzdata::spectrum::ScanEvent>>; _] = [
+        let visitors = [
             imaging_position(mzdata::curie!(IMS:1000050), "position x", "position_x"),
             imaging_position(mzdata::curie!(IMS:1000051), "position y", "position_y"),
         ]

@@ -4,10 +4,12 @@ use std::{
     fs, io,
     marker::PhantomData,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use arrow::{
-    array::{Array, ArrayRef, AsArray, UInt64Array}, datatypes::{DataType, Float32Type, Float64Type},
+    array::{Array, ArrayRef, AsArray, UInt64Array},
+    datatypes::{DataType, Float32Type, Float64Type},
 };
 
 use identity_hash::BuildIdentityHasher;
@@ -39,9 +41,12 @@ use parquet::{
 };
 
 use crate::{
-    BufferContext, archive::{
-        ArchiveReader, ArchiveSource, DataKind, DirectorySource, DispatchArchiveSource, EntityType, FileEntry, SplittingZipArchiveSource, ZipArchiveBytesSource,
-    }, reader::{
+    BufferContext,
+    archive::{
+        ArchiveReader, ArchiveSource, DataKind, DirectorySource, DispatchArchiveSource, EntityType,
+        FileEntry, SplittingZipArchiveSource, ZipArchiveBytesSource,
+    },
+    reader::{
         chunk::ChunkDataReader,
         index::{
             BasicQueryIndex, ChromatogramQueryIndex, PageQuery, QueryIndex, SpanDynNumeric,
@@ -69,7 +74,7 @@ pub(crate) mod cache;
 pub(crate) use cache::{CacheBuffer, DataCacheBlock, DataCacheFrontend};
 pub(crate) mod utils;
 
-pub use utils::{IntoQueryRange, MaskSet, BatchIterator};
+pub use utils::{BatchIterator, IntoQueryRange, MaskSet};
 
 pub mod index;
 pub mod visitor;
@@ -79,7 +84,6 @@ mod object_store_async;
 
 pub use metadata::ReaderMetadata;
 use point::PointDataArrayReader;
-
 
 /// Express a preference for loading profile data, centroid data, or both, when the option
 /// is available.
@@ -117,7 +121,8 @@ pub struct MzPeakReaderTypeOfSource<
     pub metadata: ReaderMetadata,
     pub query_indices: QueryIndex,
     prefer_spectra_peaks: SignalLoadingPreference,
-    spectrum_metadata_cache: Option<Vec<SpectrumDescription>>,
+    spectrum_metadata_cache: Option<Arc<Vec<SpectrumDescription>>>,
+    wavelength_spectrum_metadata_cache: Option<Arc<Vec<SpectrumDescription>>>,
     spectrum_metadata_prefetch: HashMap<u64, SpectrumDescription>,
     chromatogram_metadata_cache: Option<Vec<ChromatogramDescription>>,
     spectrum_data_cache: CacheBuffer,
@@ -259,12 +264,15 @@ impl<
         let s = self
             .get_spectrum_metadata_by_id(id)
             .map_err(|e| SpectrumAccessError::IOError(Some(e)))?
-            .unwrap();
+            .ok_or_else(|| SpectrumAccessError::SpectrumIdNotFound(id.to_string()))?;
         self.index = s.index;
         Ok(self)
     }
 
     fn start_from_index(&mut self, index: usize) -> Result<&mut Self, SpectrumAccessError> {
+        if index >= self.len() {
+            return Err(SpectrumAccessError::SpectrumIndexNotFound(index));
+        }
         self.index = index;
         Ok(self)
     }
@@ -340,6 +348,7 @@ impl<
             metadata,
             query_indices,
             spectrum_metadata_cache: None,
+            wavelength_spectrum_metadata_cache: None,
             spectrum_metadata_prefetch: HashMap::new(),
             chromatogram_metadata_cache: None,
             spectrum_data_cache: Default::default(),
@@ -387,7 +396,9 @@ impl<
     /// ## Returns
     /// - The main status flag: `Some` if all entries have a checksum recorded. `None` otherwise.
     /// - Each failed entry and its computed checksum if it was resolved, None otherwise.
-    pub fn check_archive_integrity(&self) -> io::Result<(Option<bool>, Vec<(FileEntry, Option<String>)>)> {
+    pub fn check_archive_integrity(
+        &self,
+    ) -> io::Result<(Option<bool>, Vec<(FileEntry, Option<String>)>)> {
         self.handle.check_archive_integrity()
     }
 
@@ -420,10 +431,12 @@ impl<
                     .inspect_err(|e| log::error!("Failed to load spectrum metadata cache: {e}"))?,
             );
         }
-        Ok(self.spectrum_metadata_cache.as_deref())
+        Ok(self.spectrum_metadata_cache.as_deref().map(|v| &**v))
     }
 
     /// Load the descriptive metadata for all chromatograms
+    ///
+    /// This method caches the data after its first use.
     pub fn load_all_chromatogram_metadata(
         &mut self,
     ) -> io::Result<Option<Cow<'_, [ChromatogramDescription]>>> {
@@ -437,12 +450,23 @@ impl<
     }
 
     /// Load the descriptive metadata for all wavelength spectra
+    ///
+    /// This method caches the data after its first use.
     pub fn load_all_wavelength_spectrum_metadata(
         &mut self,
-    ) -> io::Result<Option<Cow<'_, [SpectrumDescription]>>> {
-        Ok(Some(Cow::Owned(
-            self.load_all_wavelength_spectrum_metadata_impl()?,
-        )))
+    ) -> io::Result<Option<&[SpectrumDescription]>> {
+        if self.wavelength_spectrum_metadata_cache.is_none() {
+            self.wavelength_spectrum_metadata_cache = Some(
+                self.load_all_wavelength_spectrum_metadata_impl()
+                    .inspect_err(|e| {
+                        log::error!("Failed to load wavelength spectrum metadata cache: {e}")
+                    })?,
+            );
+        }
+        Ok(self
+            .wavelength_spectrum_metadata_cache
+            .as_deref()
+            .map(|v| &**v))
     }
 
     /// The location of the archive.
@@ -643,10 +667,7 @@ impl<
         let builder = self.handle.spectrum_metadata().ok()?;
 
         let schema = builder.parquet_schema();
-        let i = schema
-            .columns()
-            .iter()
-            .position(|c| c.name() == "time")?;
+        let i = schema.columns().iter().position(|c| c.name() == "time")?;
 
         let mask = ProjectionMask::leaves(schema, [i]);
         let mut reader = builder
@@ -658,9 +679,9 @@ impl<
         let batch = reader.next()?;
         let arr = batch.ok()?.column(0).clone();
         if matches!(arr.data_type(), DataType::Float64) {
-            return Some(arr)
+            return Some(arr);
         } else {
-            return arrow::compute::cast(&arr, &DataType::Float64).ok()
+            return arrow::compute::cast(&arr, &DataType::Float64).ok();
         }
     }
 
@@ -697,9 +718,12 @@ impl<
                     let time_axis = time_axis.as_primitive::<Float64Type>();
                     let start = time_axis.value(index_range.start() as usize);
                     let end = time_axis.value(index_range.end() as usize);
-                    self.get_spectrum_index_range_for_time_range(SimpleInterval::new(start, end), ms_level_range)?
+                    self.get_spectrum_index_range_for_time_range(
+                        SimpleInterval::new(start, end),
+                        ms_level_range,
+                    )?
                 } else {
-                    return Ok((Box::new(std::iter::empty()), Default::default()))
+                    return Ok((Box::new(std::iter::empty()), Default::default()));
                 }
             }
         };
@@ -923,30 +947,25 @@ impl<
         };
         if let Some(fentry) = self
             .file_index()
-            .find_entry(&EntityType::Spectrum, &DataKind::Scans) {
+            .find_entry(&EntityType::Spectrum, &DataKind::Scans)
+        {
             if let Some(col) = fentry.column_mapping_for(curie!(MS:1000016)) {
                 let (min, max) = col.parquet_statistics(&arc);
 
                 let min = min.and_then(|min| match min.data_type() {
                     DataType::Float32 => {
-                        arrow::compute::min(min.as_primitive::<Float32Type>())
-                            .map(|v| v as f64)
+                        arrow::compute::min(min.as_primitive::<Float32Type>()).map(|v| v as f64)
                     }
-                    DataType::Float64 => {
-                        arrow::compute::min(min.as_primitive::<Float64Type>())
-                    }
+                    DataType::Float64 => arrow::compute::min(min.as_primitive::<Float64Type>()),
                     dtype => {
                         unimplemented!("Lowest scan start time type {dtype:?} not yet implemented")
                     }
                 });
                 let max = max.and_then(|max| match max.data_type() {
                     DataType::Float32 => {
-                        arrow::compute::max(max.as_primitive::<Float32Type>())
-                            .map(|v| v as f64)
+                        arrow::compute::max(max.as_primitive::<Float32Type>()).map(|v| v as f64)
                     }
-                    DataType::Float64 => {
-                        arrow::compute::max(max.as_primitive::<Float64Type>())
-                    }
+                    DataType::Float64 => arrow::compute::max(max.as_primitive::<Float64Type>()),
                     dtype => {
                         unimplemented!("Highest scan start time type {dtype:?} not yet implemented")
                     }
@@ -955,8 +974,7 @@ impl<
             } else {
                 (None, None)
             }
-        }
-        else {
+        } else {
             (None, None)
         }
     }
@@ -1053,7 +1071,11 @@ impl<
         &self,
         cache_capacity: usize,
     ) -> Option<MzPeakWavelengthSpectrumFacet<'_, T, C, D>> {
-        let facet = MzPeakWavelengthSpectrumFacet(self, CacheBuffer::with_max_size(cache_capacity));
+        let facet = MzPeakWavelengthSpectrumFacet(
+            self,
+            CacheBuffer::with_max_size(cache_capacity),
+            self.wavelength_spectrum_metadata_cache.clone(),
+        );
         facet.has_facet().then(|| facet)
     }
 
@@ -1274,9 +1296,12 @@ impl<
                     let time_axis = time_axis.as_primitive::<Float64Type>();
                     let start = time_axis.value(index_range.start() as usize);
                     let end = time_axis.value(index_range.end() as usize);
-                    self.get_spectrum_index_range_for_time_range(SimpleInterval::new(start, end), ms_level_range)?
+                    self.get_spectrum_index_range_for_time_range(
+                        SimpleInterval::new(start, end),
+                        ms_level_range,
+                    )?
                 } else {
-                    return Ok((Box::new(std::iter::empty()), Default::default()))
+                    return Ok((Box::new(std::iter::empty()), Default::default()));
                 }
             }
         };
@@ -1419,7 +1444,7 @@ impl<
         if let Some(description) = self.spectrum_metadata_prefetch.get(&index) {
             return Ok(Some(description.clone()));
         }
-        MzPeakMassSpectrumFacet(self, CacheBuffer::with_max_size(0)).get_metadata(index)
+        MzPeakMassSpectrumFacet(self, CacheBuffer::with_max_size(0), self.spectrum_metadata_cache.clone()).get_metadata(index)
     }
 
     /// Replace the bounded read-ahead buffer with metadata for nearby spectrum IDs.
@@ -1435,7 +1460,7 @@ impl<
         if indices.len() <= 1 || last - first > 8192 {
             return Ok(());
         }
-        let facet = MzPeakMassSpectrumFacet(self, CacheBuffer::with_max_size(0));
+        let facet = MzPeakMassSpectrumFacet(self, CacheBuffer::with_max_size(0), self.spectrum_metadata_cache.clone());
         let indices: std::sync::Arc<[u64]> = indices.into();
         let descriptions = facet.load_metadata_matching(first, last, move |id| indices.binary_search(&id).is_ok())?;
         for description in descriptions {
@@ -1603,7 +1628,14 @@ impl<
         &mut self,
         index: u64,
     ) -> io::Result<Option<SpectrumDescription>> {
-        let mut facet = MzPeakWavelengthSpectrumFacet(self, CacheBuffer::with_max_size(0));
+        if let Some(cache) = self.wavelength_spectrum_metadata_cache.as_ref() {
+            return Ok(cache.get(index as usize).cloned());
+        }
+        let mut facet = MzPeakWavelengthSpectrumFacet(
+            self,
+            CacheBuffer::with_max_size(0),
+            self.wavelength_spectrum_metadata_cache.clone(),
+        );
         if facet.has_facet() {
             facet.get_metadata(index)
         } else {
@@ -1616,7 +1648,11 @@ impl<
         &mut self,
         index: u64,
     ) -> io::Result<Option<BinaryArrayMap>> {
-        let mut facet = MzPeakWavelengthSpectrumFacet(self, CacheBuffer::with_max_size(0));
+        let mut facet = MzPeakWavelengthSpectrumFacet(
+            self,
+            CacheBuffer::with_max_size(0),
+            self.wavelength_spectrum_metadata_cache.clone(),
+        );
         if facet.has_facet() {
             facet.get_data(index)
         } else {
@@ -1792,23 +1828,27 @@ impl<
         Ok(())
     }
 
-    pub(crate) fn load_all_spectrum_metadata_impl(&self) -> io::Result<Vec<SpectrumDescription>> {
-        let mut facet = MzPeakMassSpectrumFacet(self, CacheBuffer::with_max_size(0));
+    pub(crate) fn load_all_spectrum_metadata_impl(&self) -> io::Result<Arc<Vec<SpectrumDescription>>> {
+        let mut facet = MzPeakMassSpectrumFacet(self, CacheBuffer::with_max_size(0), self.spectrum_metadata_cache.clone());
         if facet.has_facet() {
             facet.load_all_metadata()
         } else {
-            Ok(Vec::new())
+            Ok(Arc::new(Vec::new()))
         }
     }
 
     pub(crate) fn load_all_wavelength_spectrum_metadata_impl(
         &self,
-    ) -> io::Result<Vec<SpectrumDescription>> {
-        let mut facet = MzPeakWavelengthSpectrumFacet(self, CacheBuffer::with_max_size(0));
+    ) -> io::Result<Arc<Vec<SpectrumDescription>>> {
+        let mut facet = MzPeakWavelengthSpectrumFacet(
+            self,
+            CacheBuffer::with_max_size(0),
+            self.wavelength_spectrum_metadata_cache.clone(),
+        );
         if facet.has_facet() {
             facet.load_all_metadata()
         } else {
-            Ok(Vec::new())
+            Ok(Arc::new(Vec::new()))
         }
     }
 
@@ -2433,7 +2473,7 @@ pub trait MzPeakSpectrumFacet: Sized {
 
     /// Load all metadata in one shot. This consumes more memory but is more efficient working in
     /// batches than [`Self::get_metadata`]
-    fn load_all_metadata(&mut self) -> io::Result<Vec<SpectrumDescription>> {
+    fn load_all_metadata(&mut self) -> io::Result<Arc<Vec<SpectrumDescription>>> {
         log::trace!("Loading all {:?} metadata", self.buffer_context());
 
         let mut decoder = SpectrumMetadataDecoder::new(self.metadata());
@@ -2502,8 +2542,13 @@ pub trait MzPeakSpectrumFacet: Sized {
 
         let descriptions = decoder.finish();
         log::trace!("Finished loading all {:?} metadata", self.buffer_context());
-        Ok(descriptions)
+        Ok(Arc::new(descriptions))
     }
+
+    /// Borrow the cached metadata, if it is available
+    fn metadata_cache(&self) -> Option<&Arc<Vec<SpectrumDescription>>>;
+
+    fn cache_metadata(&mut self, metadata_collection: Arc<Vec<SpectrumDescription>>);
 
     /// Load the auxiliary arrays for a single observation.
     fn load_auxiliary_arrays_for(&self, index: u64) -> io::Result<Vec<DataArray>> {
@@ -2637,13 +2682,58 @@ pub trait MzPeakSpectrumFacet: Sized {
     }
 }
 
+pub struct FacetIter<T: MzPeakSpectrumFacet> {
+    source: T,
+    index: usize,
+}
+
+impl<T: MzPeakSpectrumFacet> Iterator for FacetIter<T> {
+    type Item = T::Item;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.read_next()
+    }
+}
+
+impl<T: MzPeakSpectrumFacet> FacetIter<T> {
+    pub fn new(source: T, index: usize) -> Self {
+        Self { source, index }
+    }
+
+    fn read_next(&mut self) -> Option<T::Item> {
+        let i = self.index;
+        self.index += 1;
+        self.source.get(i)
+    }
+}
+
 /// A [`MzPeakSpectrumFacet`] for wavelength spectra
 pub struct MzPeakWavelengthSpectrumFacet<
     'a,
     T: ArchiveSource,
     C: CentroidLike + BuildArrayMapFrom + BuildFromArrayMap,
     D: DeconvolutedCentroidLike + BuildArrayMapFrom + BuildFromArrayMap,
->(&'a MzPeakReaderTypeOfSource<T, C, D>, CacheBuffer);
+>(
+    &'a MzPeakReaderTypeOfSource<T, C, D>,
+    CacheBuffer,
+    Option<Arc<Vec<SpectrumDescription>>>,
+);
+
+impl<
+    'a,
+    T: ArchiveSource,
+    C: CentroidLike + BuildArrayMapFrom + BuildFromArrayMap,
+    D: DeconvolutedCentroidLike + BuildArrayMapFrom + BuildFromArrayMap,
+> IntoIterator for MzPeakWavelengthSpectrumFacet<'a, T, C, D>
+{
+    type Item = <Self as MzPeakSpectrumFacet>::Item;
+
+    type IntoIter = FacetIter<Self>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        FacetIter::new(self, 0)
+    }
+}
 
 impl<
     'a,
@@ -2725,6 +2815,14 @@ impl<
     {
         None
     }
+
+    fn metadata_cache(&self) -> Option<&Arc<Vec<SpectrumDescription>>> {
+        self.2.as_ref()
+    }
+
+    fn cache_metadata(&mut self, metadata_collection: Arc<Vec<SpectrumDescription>>) {
+        self.2 = Some(metadata_collection);
+    }
 }
 
 /// A [`MzPeakSpectrumFacet`] for mass spectra
@@ -2733,7 +2831,27 @@ pub struct MzPeakMassSpectrumFacet<
     T: ArchiveSource,
     C: CentroidLike + BuildArrayMapFrom + BuildFromArrayMap,
     D: DeconvolutedCentroidLike + BuildArrayMapFrom + BuildFromArrayMap,
->(&'a MzPeakReaderTypeOfSource<T, C, D>, CacheBuffer);
+>(
+    &'a MzPeakReaderTypeOfSource<T, C, D>,
+    CacheBuffer,
+    Option<Arc<Vec<SpectrumDescription>>>,
+);
+
+impl<
+    'a,
+    T: ArchiveSource,
+    C: CentroidLike + BuildArrayMapFrom + BuildFromArrayMap,
+    D: DeconvolutedCentroidLike + BuildArrayMapFrom + BuildFromArrayMap,
+> IntoIterator for MzPeakMassSpectrumFacet<'a, T, C, D>
+{
+    type Item = <Self as MzPeakSpectrumFacet>::Item;
+
+    type IntoIter = FacetIter<Self>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        FacetIter::new(self, 0)
+    }
+}
 
 impl<
     'a,
@@ -2753,6 +2871,14 @@ impl<
 
     fn has_facet(&self) -> bool {
         self.0.handle.has_entry(&EntityType::Spectrum, &DataKind::Metadata)
+    }
+
+    fn metadata_cache(&self) -> Option<&Arc<Vec<SpectrumDescription>>> {
+        self.2.as_ref()
+    }
+
+    fn cache_metadata(&mut self, metadata_collection: Arc<Vec<SpectrumDescription>>) {
+        self.2 = Some(metadata_collection);
     }
 
     fn metadata_index(&self) -> &Self::MetadataIndex {
@@ -2879,6 +3005,8 @@ mod test {
         if descr.ms_level() > 1 {
             assert_eq!(descr.precursor_iter().count(), 1);
             assert_eq!(descr.precursor().unwrap().ions.len(), 1);
+            assert!(descr.precursor().unwrap().activation.energy > 0.0);
+            assert!(descr.precursor().unwrap().activation.method().is_some());
         }
         let descr = reader.get_spectrum(25).unwrap();
         assert_eq!(descr.index(), 25);
@@ -2890,7 +3018,6 @@ mod test {
         Ok(())
     }
 
-
     #[test_log::test]
     #[rstest::rstest]
     #[case::packed("small.mzpeak")]
@@ -2900,8 +3027,14 @@ mod test {
     fn test_integrity_check(#[case] path: &str) -> io::Result<()> {
         let reader = MzPeakReader::new(path)?;
         let (state, failed) = reader.check_archive_integrity()?;
-        assert!(state.unwrap(), "Overall validation status failed: {failed:?}");
-        assert!(failed.is_empty(), "Failed file list is not empty: {failed:?}");
+        assert!(
+            state.unwrap(),
+            "Overall validation status failed: {failed:?}"
+        );
+        assert!(
+            failed.is_empty(),
+            "Failed file list is not empty: {failed:?}"
+        );
         Ok(())
     }
 
@@ -3062,6 +3195,91 @@ mod test {
     #[rstest::rstest]
     #[case::packed("small.mzpeak")]
     #[case::unpacked("small.unpacked.mzpeak")]
+    #[case::packed_chunks("small.chunked.mzpeak")]
+    fn test_chromatogram_metadata_cache(#[case] path: &str) -> io::Result<()> {
+        let mut reader = MzPeakReader::new(path)?;
+        let expected = reader.load_all_chromatgram_metadata_impl()?;
+        assert!(reader.chromatogram_metadata_cache.is_none());
+
+        // Point lookups fill the cache and agree with the uncached decoder
+        let first = reader.get_chromatogram_metadata(0)?.unwrap();
+        assert_eq!(first.id, expected[0].id);
+        assert_eq!(first.index, expected[0].index);
+        assert_eq!(
+            reader.chromatogram_metadata_cache.as_ref().map(|v| v.len()),
+            Some(expected.len())
+        );
+        assert!(
+            reader
+                .get_chromatogram_metadata(expected.len() as u64)?
+                .is_none()
+        );
+
+        // Bulk access borrows from the cache rather than rebuilding it
+        let all = reader.load_all_chromatogram_metadata()?.unwrap();
+        let bulk_ptr = all.as_ptr();
+        assert_eq!(all.len(), expected.len());
+        assert!(std::ptr::eq(
+            bulk_ptr,
+            reader
+                .chromatogram_metadata_cache
+                .as_ref()
+                .unwrap()
+                .as_ptr()
+        ));
+
+        let by_id = reader.get_chromatogram_by_id(&expected[0].id).unwrap();
+        assert_eq!(by_id.index(), expected[0].index);
+        assert!(
+            reader
+                .get_chromatogram_by_id("no such chromatogram")
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test_log::test]
+    fn test_wavelength_metadata_cache_absent() -> io::Result<()> {
+        // A file without a wavelength facet caches an empty list and yields no spectra
+        let mut reader = MzPeakReader::new("small.mzpeak")?;
+        assert!(reader.wavelength_spectrum_metadata_cache.is_none());
+        assert!(reader.get_wavelength_spectrum_metadata(0)?.is_none());
+        let all = reader.load_all_wavelength_spectrum_metadata()?.unwrap();
+        assert!(all.is_empty());
+        assert!(reader.wavelength_spectrum_metadata_cache.is_some());
+        assert!(reader.get_wavelength_spectrum_metadata(0)?.is_none());
+        Ok(())
+    }
+
+    #[test_log::test]
+    fn test_wavelength_metadata_cache() -> io::Result<()> {
+        let mut reader = MzPeakReader::new("has_uv.mzpeak")?;
+        let expected = reader.load_all_wavelength_spectrum_metadata_impl()?;
+        assert!(!expected.is_empty());
+        let first = reader.get_wavelength_spectrum_metadata(0)?.unwrap();
+        assert_eq!(first.id, expected[0].id);
+
+        let all = reader.load_all_wavelength_spectrum_metadata()?.unwrap();
+        assert_eq!(all.len(), expected.len());
+
+        // Cached lookups match the uncached facet path
+        let last = expected.len() - 1;
+        let cached = reader
+            .get_wavelength_spectrum_metadata(last as u64)?
+            .unwrap();
+        assert_eq!(cached.id, expected[last].id);
+        assert!(
+            reader
+                .get_wavelength_spectrum_metadata(expected.len() as u64)?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test_log::test]
+    #[rstest::rstest]
+    #[case::packed("small.mzpeak")]
+    #[case::unpacked("small.unpacked.mzpeak")]
     fn test_eic(#[case] path: &str) -> io::Result<()> {
         let mut reader = MzPeakReader::new(path)?;
 
@@ -3170,6 +3388,38 @@ mod test {
 
         let peaks = reader.get_spectrum_peaks_for(1)?.unwrap();
         assert!(peaks.len() > 0);
+        Ok(())
+    }
+
+    #[test_log::test]
+    fn test_read_grids() -> io::Result<()> {
+        let reader = MzPeakReader::new("diaPASEF.grid.mzpeak")?;
+        let ref_reader = MzPeakReader::new("diaPASEF.ref.mzpeak")?;
+
+        for (test, reference) in reader.zip(ref_reader) {
+            assert_eq!(test.id(), reference.id());
+            assert_eq!(test.index(), reference.index());
+            let test_arrs = test.raw_arrays().unwrap();
+            let ref_arrs = reference.raw_arrays().unwrap();
+            for (k, v) in test_arrs.iter() {
+                let r = ref_arrs.get(k).unwrap();
+                for (i, (a, b)) in r
+                    .to_f64()
+                    .unwrap()
+                    .iter()
+                    .zip(v.to_f64().unwrap().iter())
+                    .enumerate()
+                {
+                    let e = *a - *b;
+                    assert!(
+                        e.abs() < 1e-6,
+                        "{e} = {a} - {b} at {i} for {k} in {}",
+                        test.id()
+                    );
+                }
+            }
+        }
+
         Ok(())
     }
 }

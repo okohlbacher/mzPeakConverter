@@ -339,12 +339,15 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
     let mut w = ZipArchiveWriter::new(out);
 
     let mut dropped: Vec<String> = Vec::new();
+    let mut changed_members = HashSet::from(["mzpeak_index.json"]);
+    let mut signature_members = Vec::new();
 
     for name in &member_names {
         if name == "mzpeak_index.json" {
             continue; // regenerated at finish()
         }
         if dropped_by_request(name) {
+            changed_members.insert(name.as_str());
             dropped.push(name.clone());
             continue;
         }
@@ -352,9 +355,13 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
             .get(name)
             .cloned()
             .unwrap_or_else(|| synthesize_entry(name));
+        if fe.entity_type == EntityType::Provenance && fe.data_kind == DataKind::Signature {
+            signature_members.push(fe);
+            continue;
+        }
         let known_table = known_parquet(&fe);
-        if known_table && fe.entity_type == EntityType::WavelengthSpectrum && omit_wavelength
-        {
+        if known_table && fe.entity_type == EntityType::WavelengthSpectrum && omit_wavelength {
+            changed_members.insert(name.as_str());
             continue;
         }
         let possible_table = spectra.is_some() && matches!(fe.entity_type, EntityType::Spectrum)
@@ -387,6 +394,9 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
             // Through the hashing path: the bytes changed, so the SHA-512 must be recomputed. The
             // entry is the source's, and `start_for_entry` + `write_all` shipped its old checksum on
             // the re-encoded bytes (review 2026-09-30).
+            if out_bytes != bytes {
+                changed_members.insert(name.as_str());
+            }
             let out_bytes = bytes::Bytes::from(out_bytes);
             if known_table {
                 w.note_cv_usage(parquet_cv_usage(out_bytes.clone(), &fe)?);
@@ -412,6 +422,25 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
     }
     if opts.sdrf.is_some() {
         injected.push("sample_metadata/sdrf.tsv".to_string());
+    }
+    changed_members.extend(injected.iter().map(String::as_str));
+    for entry in signature_members {
+        let bytes = archive.read(&entry.name)?;
+        let affected = first_changed_signature_target(&bytes, &changed_members);
+        match affected {
+            Ok(None) => {
+                w.add_file_from_read(&mut std::io::Cursor::new(bytes), None::<&String>, Some(entry))
+                    .context("copying provenance member")?;
+            }
+            Ok(Some(member)) => {
+                log::warn!("Omitting {} because signed member {member} changed", entry.name);
+                dropped.push(entry.name);
+            }
+            Err(error) => {
+                log::warn!("Omitting {} because its signed scope could not be read: {error}", entry.name);
+                dropped.push(entry.name);
+            }
+        }
     }
     // The entities whose kept indices moved: a filter that keeps a leading run (an `--rt` window from
     // the first spectrum) renumbers nothing, and says so.
@@ -443,6 +472,25 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
     Ok(())
 }
 
+/// A glob row signs preceding signature rows. Their order and bytes stay intact if the table is copied.
+fn first_changed_signature_target(bytes: &[u8], changed_members: &HashSet<&str>) -> Result<Option<String>> {
+    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes_of(bytes))?;
+    let filename_index = builder.schema().index_of("filename")?;
+    let projection = ProjectionMask::roots(builder.parquet_schema(), [filename_index]);
+    for batch in builder.with_projection(projection).build()? {
+        let batch = batch?;
+        let names = arrow::compute::cast(batch.column(0), &DataType::LargeUtf8)?;
+        let names = names.as_any().downcast_ref::<arrow::array::LargeStringArray>().unwrap();
+        for name in names.iter() {
+            let name = name.context("null provenance filename")?;
+            if name != "*" && changed_members.contains(name) {
+                return Ok(Some(name.to_owned()));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Move the two contact CV terms into their Draft 6 fields. Ambiguous legacy
 /// metadata stays in its original archive if the singular string cannot express it.
 fn normalize_archive_contacts(index: &mut serde_json::Value) -> Result<()> {
@@ -464,7 +512,7 @@ fn normalize_archive_contacts(index: &mut serde_json::Value) -> Result<()> {
 /// droppable: they reference only each other, so `--drop-aux 'wavelength_spectra*'` strips the trace
 /// and leaves a readable archive.
 fn known_parquet(entry: &FileEntry) -> bool {
-    !matches!(entry.entity_type, EntityType::Other(_))
+    !matches!(entry.entity_type, EntityType::Provenance | EntityType::Other(_))
         && !matches!(entry.data_kind, DataKind::Proprietary | DataKind::Other(_))
 }
 
@@ -1755,7 +1803,7 @@ fn signal_index_key(entity: &EntityType) -> Option<(&'static str, &'static str)>
         EntityType::Spectrum => Some(("spectrum", SPECTRUM_ARRAY_INDEX)),
         EntityType::Chromatogram => Some(("chromatogram", CHROMATOGRAM_ARRAY_INDEX)),
         EntityType::WavelengthSpectrum => Some(("wavelength_spectrum", WAVELENGTH_SPECTRUM_ARRAY_INDEX)),
-        EntityType::Other(_) => None,
+        EntityType::Provenance | EntityType::Other(_) => None,
     }
 }
 

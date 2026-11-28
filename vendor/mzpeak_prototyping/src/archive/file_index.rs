@@ -1,7 +1,7 @@
 use std::{collections::HashMap, ops::Deref, str::FromStr};
 
 use mzdata::{
-    meta::{FileMetadataConfig, MSDataFileMetadata, MassSpectrometryRun},
+    meta::{FileMetadataConfig, MSDataFileMetadata},
     params::CURIE,
 };
 use serde::{Deserialize, Serialize};
@@ -13,7 +13,7 @@ use crate::{
         MS_RUN_KEY, MZPEAK_VERSION, SAMPLE_LIST_KEY, SCAN_SETTINGS_LIST_KEY, SOFTWARE_LIST_KEY,
         VERSION_KEY,
     },
-    param::{MetaParam, MetadataColumn, MetadataColumnCollection},
+    param::{MassSpectrometryRun, MetaParam, MetadataColumn, MetadataColumnCollection},
 };
 
 /// The facet of the thing being described in this file
@@ -24,6 +24,7 @@ pub enum DataKind {
     DataArray,
     #[serde(rename = "peaks")]
     Peaks,
+
     #[serde(rename = "metadata")]
     Metadata,
     #[serde(rename = "scans")]
@@ -34,6 +35,10 @@ pub enum DataKind {
     SelectedIons,
     #[serde(rename = "products")]
     Products,
+
+    #[serde(rename = "signature")]
+    Signature,
+
     #[serde(rename = "proprietary")]
     Proprietary,
     #[serde(rename = "other")]
@@ -53,6 +58,7 @@ impl FromStr for DataKind {
             "precursors" => Self::Precursors,
             "selected_ions" => Self::SelectedIons,
             "products" => Self::Products,
+            "signature" => Self::Signature,
             "proprietary" => Self::Proprietary,
             "other" => Self::Other("other".into()),
             _ => Self::Other(s.to_string()),
@@ -72,6 +78,10 @@ pub enum EntityType {
     #[serde(rename = "wavelength_spectrum")]
     #[serde(alias = "wavelength spectrum")]
     WavelengthSpectrum,
+
+    #[serde(rename = "provenance")]
+    Provenance,
+
     #[serde(rename = "other")]
     #[serde(untagged)]
     Other(String),
@@ -85,6 +95,7 @@ impl FromStr for EntityType {
             "spectrum" | "mass spectrum" | "mass_spectrum" => Self::Spectrum,
             "wavelength spectrum" | "wavelength_spectrum" => Self::WavelengthSpectrum,
             "chromatogram" => Self::Chromatogram,
+            "provenance" => Self::Provenance,
             "other" => Self::Other("other".into()),
             _ => {
                 log::warn!("Found entity type {s}, treating as 'other'");
@@ -166,6 +177,7 @@ impl FileEntry {
             (EntityType::WavelengthSpectrum, DataKind::Scans) => {
                 super::MzPeakArchiveType::WavelengthSpectrumMetadataScans
             }
+            (EntityType::Provenance, DataKind::Signature) => super::MzPeakArchiveType::ProvenanceSignature,
             (EntityType::Other(_), _) => super::MzPeakArchiveType::Other,
             (_, _) => {
                 if matches!(self.data_kind, DataKind::Proprietary) {
@@ -244,6 +256,10 @@ pub(crate) const fn entity_data_kind_to_archive_type(entity_type: &EntityType, d
                 _ => super::MzPeakArchiveType::Other,
             },
             EntityType::Other(_) => super::MzPeakArchiveType::Other,
+            EntityType::Provenance => match data_kind {
+                DataKind::Signature => super::MzPeakArchiveType::ProvenanceSignature,
+                _ => super::MzPeakArchiveType::Other,
+            },
         }
 }
 
@@ -310,6 +326,7 @@ impl From<super::MzPeakArchiveType> for FileEntry {
             super::MzPeakArchiveType::ChromatogramMetadataSelectedIons => FileEntry::new(value.tag_file_suffix().into(), EntityType::Chromatogram, DataKind::SelectedIons),
             super::MzPeakArchiveType::ChromatogramMetadataProducts => FileEntry::new(value.tag_file_suffix().into(), EntityType::Chromatogram, DataKind::Products),
             super::MzPeakArchiveType::WavelengthSpectrumMetadataScans => FileEntry::new(value.tag_file_suffix().into(), EntityType::WavelengthSpectrum, DataKind::Scans),
+            super::MzPeakArchiveType::ProvenanceSignature => FileEntry::new(value.tag_file_suffix().into(), EntityType::Provenance, DataKind::Signature),
         }
     }
 }
@@ -423,13 +440,12 @@ impl FileIndex {
                 MS_RUN_KEY => {
                     let mut wire = val.clone();
                     if let Some(run) = wire.as_object_mut() {
-                        if let Some(id) = run.remove("default_instrument_configuration_id") {
-                            run.insert("default_instrument_id".into(), id);
+                        if run.contains_key("default_instrument_configuration_id") {
+                            run.remove("default_instrument_id");
                         }
-
                     }
                     let run: MassSpectrometryRun = serde_json::from_value(wire)?;
-                    *mz_metadata.run_description_mut().unwrap() = run;
+                    *mz_metadata.run_description_mut().unwrap() = run.into();
                 }
                 _ => {}
             }

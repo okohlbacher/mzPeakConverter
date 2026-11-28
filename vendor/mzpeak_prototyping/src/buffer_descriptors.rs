@@ -2,19 +2,15 @@ use std::{borrow::Cow, collections::HashMap, fmt::Display, str::FromStr, sync::A
 
 use arrow::datatypes::{DataType, Field, FieldRef};
 use mzdata::{
-    params::{ParamLike, Unit},
-    prelude::ByteArrayView,
-    spectrum::{ArrayType, BinaryDataArrayType, DataArray, bindata::BinaryCompressionType},
+    params::{ParamLike, Unit}, prelude::ByteArrayView, spectrum::{ArrayType, BinaryDataArrayType, DataArray, bindata::BinaryCompressionType},
 };
 use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 
 use crate::{
-    constants::{CHROMATOGRAM, SPECTRUM},
-    param::{
+    constants::{CHROMATOGRAM, SPECTRUM}, param::{
         CURIE, curie_deserialize, curie_serialize, opt_curie_deserialize, opt_curie_serialize,
-    },
-    peak_series::{MZ_ARRAY, TIME_ARRAY, WAVELENGTH_ARRAY},
+    }, peak_series::{MZ_ARRAY, TIME_ARRAY, WAVELENGTH_ARRAY},
 };
 use crate::{
     constants::{
@@ -64,7 +60,7 @@ impl BufferContext {
     }
 
     pub fn time_field(&self) -> FieldRef {
-        Arc::new(Field::new(self.time_name(), DataType::Float32, true))
+        Arc::new(Field::new(self.time_name(), DataType::Float64, true))
     }
 
     pub const fn name(&self) -> &'static str {
@@ -252,8 +248,6 @@ impl BufferContextMethods for CustomBufferContext {
 /// is tied to how values are explicitly ordered elsewhere in the source code.
 #[derive(Default, Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub enum BufferFormat {
-    /// The unsigned entity index, shared by all layouts.
-    Index,
     /// A series of contiguous points
     #[default]
     Point,
@@ -272,6 +266,9 @@ pub enum BufferFormat {
     /// A contiguous list of values in a chunk contiguous with a [`BufferFormat::Chunked`] array
     ChunkSecondary,
     ChunkTransform,
+    /// A parallel index value that identifies the source entry, or an associated secondary measure
+    /// that is common for each source entry like the acquisition start time.
+    Index,
 }
 
 impl BufferFormat {
@@ -279,13 +276,13 @@ impl BufferFormat {
     pub const fn prefix(&self) -> &'static str {
         match self {
             Self::Point => "point",
-            Self::Index => "",
             Self::Chunk
             | Self::ChunkSecondary
             | Self::ChunkBoundsStart
             | Self::ChunkBoundsEnd
             | Self::ChunkEncoding
             | Self::ChunkTransform => "chunk",
+            Self::Index => "index",
         }
     }
 }
@@ -296,13 +293,13 @@ impl FromStr for BufferFormat {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_lowercase().as_str() {
             "point" => Ok(Self::Point),
-            "index" => Ok(Self::Index),
             "chunk_values" => Ok(Self::Chunk),
             "secondary_chunk" | "chunk_secondary" => Ok(Self::ChunkSecondary),
             "chunk_start" => Ok(Self::ChunkBoundsStart),
             "chunk_end" => Ok(Self::ChunkBoundsEnd),
             "chunk_encoding" => Ok(Self::ChunkEncoding),
             "chunk_transform" => Ok(Self::ChunkTransform),
+            "index" => Ok(Self::Index),
             _ => Err(format!("{s} not recognized as a buffer format")),
         }
     }
@@ -312,13 +309,13 @@ impl Display for BufferFormat {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             BufferFormat::Point => f.write_str("point"),
-            BufferFormat::Index => f.write_str("index"),
             BufferFormat::Chunk => f.write_str("chunk_values"),
             BufferFormat::ChunkSecondary => f.write_str("chunk_secondary"),
             BufferFormat::ChunkBoundsStart => f.write_str("chunk_start"),
             BufferFormat::ChunkBoundsEnd => f.write_str("chunk_end"),
             BufferFormat::ChunkEncoding => f.write_str("chunk_encoding"),
             BufferFormat::ChunkTransform => f.write_str("chunk_transform"),
+            BufferFormat::Index => f.write_str("index"),
         }
     }
 }
@@ -960,6 +957,10 @@ impl BufferName {
         let metadata = self.as_field_metadata();
         Arc::new(field.as_ref().clone().with_metadata(metadata))
     }
+
+    pub const fn arrow_dtyp(&self) -> DataType {
+        array_to_arrow_type(self.dtype)
+    }
 }
 
 impl Display for BufferName {
@@ -1013,10 +1014,10 @@ impl Display for BufferName {
         }
         if self.buffer_priority == Some(BufferPriority::Primary) {
             return match self.buffer_format {
-                BufferFormat::Index => unreachable!(),
-                BufferFormat::Point | BufferFormat::ChunkSecondary => {
+                    BufferFormat::Point | BufferFormat::ChunkSecondary => {
                     write!(f, "{tp_name}")
                 }
+                BufferFormat::Index => write!(f, "{}_{tp_name}", self.context),
                 BufferFormat::Chunk => write!(f, "{tp_name}_chunk_values"),
                 BufferFormat::ChunkBoundsStart => write!(f, "{tp_name}_chunk_start"),
                 BufferFormat::ChunkBoundsEnd => write!(f, "{tp_name}_chunk_end"),
@@ -1395,6 +1396,16 @@ impl ArrayIndexEntry {
     pub const fn is_ion_mobility(&self) -> bool {
         self.array_type.is_ion_mobility()
     }
+
+    /// Whether [`Self::buffer_format`] is [`BufferFormat::Index`]
+    pub const fn is_index_buffer(&self) -> bool {
+        matches!(self.buffer_format, BufferFormat::Index)
+    }
+
+    /// Whether [`Self::is_index_buffer`] holds and [`Self::array_type`] is [`ArrayType::IndexArray`]
+    pub const fn is_series_index(&self) -> bool {
+        self.is_index_buffer() && matches!(self.array_type, ArrayType::IndexArray)
+    }
 }
 
 /// A collection of [`ArrayIndexEntry`] under a specific prefix.
@@ -1418,6 +1429,7 @@ impl ArrayIndex {
         }
     }
 
+    /// Get the *first* [`ArrayIndexEntry`] where [`ArrayIndexEntry::array_type`] matches `key`
     pub fn get(&self, key: &ArrayType) -> Option<&ArrayIndexEntry> {
         // A signal column first: an `index`-role column of the same type (the parallel
         // `<entity>_time`, a time array) is not the axis even when the index lists it first.
@@ -1427,6 +1439,7 @@ impl ArrayIndex {
             .or_else(|| of_type().find(|v| v.buffer_format == BufferFormat::Index))
     }
 
+    /// Get an iterator over *all* [`ArrayIndexEntry`] where [`ArrayIndexEntry::array_type`] matches `key`
     pub fn get_all(&self, key: &ArrayType) -> impl Iterator<Item = &ArrayIndexEntry> {
         self.entries
             .iter()
@@ -1482,6 +1495,26 @@ impl ArrayIndex {
     pub fn from_json(text: &str) -> Self {
         let serialized: SerializedArrayIndex = serde_json::from_str(text).unwrap();
         serialized.into()
+    }
+
+    /// Get the sorted dimensions in ascending rank (descending priority)
+    pub fn sorted_dimensions(&self) -> Vec<&ArrayIndexEntry> {
+        let mut tmp: Vec<&ArrayIndexEntry> = self.iter().filter(|e| e.sorting_rank.is_some()).collect();
+        tmp.sort_by(|a, b| a.sorting_rank.cmp(&b.sorting_rank));
+        tmp
+    }
+
+    /// Get the highest sorting rank currently used
+    pub fn maximum_sorting_rank(&self) -> Option<u32> {
+        self.iter().map(|v| v.sorting_rank).max().flatten()
+    }
+
+    /// Get an iterator over all the [`ArrayIndexEntry`] in the index that are not
+    /// [`ArrayIndexEntry::is_index_buffer`].
+    ///
+    /// Equivalent to `self.iter().filter(|e| !e.is_index_buffer())`
+    pub fn iter_non_index_arrays(&self) -> impl Iterator<Item = &ArrayIndexEntry> {
+        self.iter().filter(|e| !e.is_index_buffer())
     }
 }
 

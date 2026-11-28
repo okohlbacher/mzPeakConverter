@@ -578,6 +578,7 @@ impl<'a> BufferNameCache<'a> {
             .array_indices
             .iter()
             .find(|col| col.path.split(".").last().unwrap() == field_name)
+            .and_then(|v| (v.buffer_format != BufferFormat::Index).then_some(v))
             .map(|v| v.as_buffer_name())
             .map(Arc::new);
         self.buffer_name_cache
@@ -1008,11 +1009,10 @@ impl<'a> ChunkDecoder<'a> {
                             self.delta_model,
                         );
                     }
-                    NUMPRESS_LINEAR => {
+                    NUMPRESS_LINEAR | GRID_ENCODING => {
                         // This chunk is never empty if it is valid
                     }
                     // A grid row always holds its first index, so it is never empty either.
-                    GRID_ENCODING => {}
                     _ => {
                         unimplemented!("{encoding}")
                     }

@@ -1,9 +1,6 @@
 use mzdata::{
-    curie,
-    params::{CURIE, Param, Unit},
-    spectrum::{
-        ArrayType, BinaryDataArrayType, DataArray,
-        bindata::{ArrayRetrievalError, BinaryCompressionType},
+    curie, params::{CURIE, Param, Unit}, spectrum::{
+        ArrayType, BinaryDataArrayType, DataArray, bindata::{ArrayRetrievalError, BinaryCompressionType},
     },
 };
 use serde::{Deserialize, Serialize};

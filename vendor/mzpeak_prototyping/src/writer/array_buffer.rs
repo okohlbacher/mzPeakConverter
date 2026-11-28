@@ -8,7 +8,7 @@ use arrow::{
     array::{Array, ArrayRef, AsArray, RecordBatch, StructArray, new_null_array},
     datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef, UInt64Type},
 };
-use mzdata::{prelude::BuildArrayMapFrom, spectrum::ArrayType};
+use mzdata::{params::Unit, prelude::BuildArrayMapFrom, spectrum::ArrayType};
 
 /// General memory safeguard: flush a writer's in-RAM array buffers once their approximate byte size
 /// crosses this threshold — independent of spectrum or point counts, so it adapts to any dtype or
@@ -162,7 +162,7 @@ pub trait ArrayBufferWriter {
     fn add<T: ToMzPeakDataSeries>(
         &mut self,
         series_index: u64,
-        series_time: Option<f32>,
+        series_time: Option<f64>,
         peaks: &[T],
     ) -> (Vec<AuxiliaryArray>, usize);
 
@@ -246,32 +246,49 @@ pub trait ArrayBufferWriter {
     /// Get the override table to control how array data types should be mapped to [`BufferName`]
     fn overrides(&self) -> &BufferOverrideTable;
 
+    fn series_index_array_entry(&self) -> ArrayIndexEntry {
+        ArrayIndexEntry::new(
+            self.buffer_context(),
+            self.index_path().to_string(),
+            self.buffer_context().index_name().to_string(),
+            DataType::UInt64,
+            ArrayType::IndexArray,
+            Unit::Unknown,
+            BufferFormat::Index,
+            None,
+            None,
+            Some(BufferPriority::Primary),
+            Some(0))
+    }
+
+    fn series_time_array_entry(&self) -> ArrayIndexEntry {
+        ArrayIndexEntry::new(
+            self.buffer_context(),
+            format!("{}.{}", self.prefix(), self.buffer_context().time_name()),
+            self.buffer_context().time_name().to_string(),
+            DataType::Float64,
+            ArrayType::TimeArray,
+            Unit::Minute,
+            BufferFormat::Index,
+            None,
+            None,
+            Some(BufferPriority::Primary),
+            None)
+    }
+
     /// Convert the registered set of [`BufferName`] embedded in the Arrow schema.
     ///
     /// If the column doesn't have any Arrow metadata, it will not be tracked.
     fn as_array_index(&self) -> ArrayIndex {
         let mut array_index: ArrayIndex =
             ArrayIndex::new(self.prefix().to_string(), HashMap::new());
+        array_index.push(self.series_index_array_entry());
+        if self.include_time() {
+            array_index.push(self.series_time_array_entry());
+        }
         if let Ok(sub) = self.schema().field_with_name(self.prefix()).cloned() {
             if let DataType::Struct(fields) = sub.data_type() {
                 for f in fields.iter() {
-                    let context = self.buffer_context();
-                    if f.name() == context.index_name() {
-                        array_index.push(ArrayIndexEntry::new(
-                            context,
-                            format!("{}.{}", self.prefix(), f.name()),
-                            f.name().clone(),
-                            DataType::UInt64,
-                            ArrayType::IndexArray,
-                            mzdata::params::Unit::Unknown,
-                            BufferFormat::Index,
-                            None,
-                            None,
-                            Some(BufferPriority::Primary),
-                            Some(0),
-                        ));
-                        continue;
-                    }
                     if let Some(buffer_name) =
                         BufferName::from_field(self.buffer_context(), f.clone())
                     {
@@ -527,7 +544,7 @@ impl PointBuffers {
     pub fn add<T: ToMzPeakDataSeries>(
         &mut self,
         series_index: u64,
-        series_time: Option<f32>,
+        series_time: Option<f64>,
         peaks: &[T],
     ) -> (Vec<AuxiliaryArray>, usize) {
         let n_pts = peaks.len();
@@ -723,7 +740,7 @@ impl ArrayBufferWriter for PointBuffers {
     fn add<T: ToMzPeakDataSeries>(
         &mut self,
         series_index: u64,
-        series_time: Option<f32>,
+        series_time: Option<f64>,
         peaks: &[T],
     ) -> (Vec<AuxiliaryArray>, usize) {
         self.add(series_index, series_time, peaks)
@@ -839,7 +856,7 @@ impl ChunkBuffers {
     pub fn add_raw_mz_boundary(
         &mut self,
         series_index: u64,
-        series_time: Option<f32>,
+        series_time: Option<f64>,
         arrays: &mzdata::spectrum::BinaryArrayMap,
     ) -> Option<Result<(Vec<AuxiliaryArray>, usize), mzdata::spectrum::bindata::ArrayRetrievalError>> {
         let boundary = self.mz_boundary?;
@@ -937,7 +954,7 @@ impl ArrayBufferWriter for ChunkBuffers {
     fn add<T: ToMzPeakDataSeries>(
         &mut self,
         series_index: u64,
-        series_time: Option<f32>,
+        series_time: Option<f64>,
         peaks: &[T],
     ) -> (Vec<AuxiliaryArray>, usize) {
         self.is_profile_buffer.push(false);
@@ -1075,7 +1092,7 @@ impl ArrayBufferWriterVariants {
     pub fn add_raw_mz_boundary(
         &mut self,
         series_index: u64,
-        series_time: Option<f32>,
+        series_time: Option<f64>,
         arrays: &mzdata::spectrum::BinaryArrayMap,
     ) -> Option<Result<(Vec<AuxiliaryArray>, usize), mzdata::spectrum::bindata::ArrayRetrievalError>> {
         match self {
@@ -1136,7 +1153,7 @@ impl ArrayBufferWriter for ArrayBufferWriterVariants {
     fn add<T: ToMzPeakDataSeries>(
         &mut self,
         series_index: u64,
-        series_time: Option<f32>,
+        series_time: Option<f64>,
         peaks: &[T],
     ) -> (Vec<AuxiliaryArray>, usize) {
         match self {
@@ -1175,12 +1192,8 @@ impl ArrayBufferWriter for ArrayBufferWriterVariants {
 
     fn drain(&mut self) -> impl Iterator<Item = RecordBatch> {
         let chunks: Vec<_> = match self {
-            ArrayBufferWriterVariants::ChunkBuffers(chunk_buffers) => {
-                chunk_buffers.drain().collect()
-            }
-            ArrayBufferWriterVariants::PointBuffers(array_buffers) => {
-                array_buffers.drain().collect()
-            }
+            ArrayBufferWriterVariants::ChunkBuffers(chunk_buffers) => chunk_buffers.drain().collect(),
+            ArrayBufferWriterVariants::PointBuffers(array_buffers) => array_buffers.drain().collect(),
         };
         log::trace!("Draining {} chunks", chunks.len());
         chunks.into_iter()
@@ -1407,6 +1420,7 @@ impl ArrayBuffersBuilder {
         self
     }
 
+    /// A convenience wrapper around [`Self::add_override`] to add an iterator of mappings
     pub fn extend_overrides(
         mut self,
         iter: impl Iterator<Item = (BufferName, BufferName)>,
@@ -1417,7 +1431,7 @@ impl ArrayBuffersBuilder {
         self
     }
 
-    /// Get a copy of the set of registered override rules
+    /// Get a copy of the set of registered array mapping rules
     pub fn overrides(&self) -> BufferOverrideTable {
         self.overrides.clone()
     }
@@ -1465,12 +1479,14 @@ impl ArrayBuffersBuilder {
         self.array_fields.is_empty()
     }
 
+    /// Set the grid policies for this array writer
     pub fn grid_policies(mut self, policies: GridPolicyTable) -> Self {
         let _ = self.grid_policies.insert(policies);
         self
     }
 
-    pub fn grid_policies_ref(&self) -> Option<&HashMap<ArrayType, GridPolicy>> {
+    /// Borrow the grid policy table to make configuration decisions with
+    pub fn grid_policies_ref(&self) -> Option<&GridPolicyTable> {
         self.grid_policies.as_ref()
     }
 

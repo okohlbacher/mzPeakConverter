@@ -294,6 +294,55 @@ fn with_index(archive: &Path, dst: &Path, edit: impl FnOnce(&mut serde_json::Val
     zout.finish().unwrap();
 }
 
+#[test]
+fn provenance_is_copied_only_when_its_signed_members_are_unchanged() {
+    use std::io::Write;
+
+    let dir = scratch("signed-scope");
+    let input = convert(TINY, &dir);
+    let signed = dir.join("signed.mzpeak");
+    let proof_name = "provenance.parquet";
+    let target = "spectra_metadata.parquet";
+    with_index(&input, &signed, |index| {
+        index["files"].as_array_mut().unwrap().push(serde_json::json!({
+            "name": proof_name,
+            "entity_type": "provenance",
+            "data_kind": "signature"
+        }));
+    });
+    // Scope inspection only needs filenames. The synthetic proof does not claim cryptographic validity.
+    let batch = RecordBatch::try_from_iter([(
+        "filename",
+        std::sync::Arc::new(LargeStringArray::from(vec![target, "*"])) as ArrayRef,
+    )]).unwrap();
+    let mut proof = Vec::new();
+    let mut parquet = parquet::arrow::ArrowWriter::try_new(&mut proof, batch.schema(), None).unwrap();
+    parquet.write(&batch).unwrap();
+    parquet.close().unwrap();
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(&signed).unwrap();
+    let mut zip = zip::ZipWriter::new_append(file).unwrap();
+    let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zip.start_file(proof_name, stored).unwrap();
+    zip.write_all(&proof).unwrap();
+    zip.finish().unwrap();
+
+    let unchanged = dir.join("unchanged.mzpeak");
+    ok(&mzpc(&signed, &unchanged, &[]));
+    assert_eq!(member(&unchanged, target), member(&signed, target));
+    assert_eq!(member(&unchanged, proof_name), proof);
+
+    let filtered = dir.join("filtered.mzpeak");
+    let result = mzpc(&signed, &filtered, &["--ms-level", "2"]);
+    ok(&result);
+    assert_ne!(member(&filtered, target), member(&signed, target));
+    let mut zip = zip::ZipArchive::new(File::open(&filtered).unwrap()).unwrap();
+    assert!(zip.by_name(proof_name).is_err());
+    let index: serde_json::Value = serde_json::from_slice(&member(&filtered, "mzpeak_index.json")).unwrap();
+    assert!(!index["files"].as_array().unwrap().iter().any(|entry| entry["name"] == proof_name));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("because signed member spectra_metadata.parquet changed"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `metadata.imaging.mz_range` is the stored m/z range over the positioned MS1 spectra of the
 /// archive it is in, as the object `{"min": …, "max": …}`. The rewrite copied the marker as found,
 /// so an `--ms-level 2` output kept the MS1 range of spectra it no longer held (the profile: absent

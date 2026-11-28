@@ -627,7 +627,6 @@ fn prune_all_null_dup_point_columns(
 
 /// Array type inference from inputs
 impl MzPeakWriterBuilder {
-
     /// Check the kinds of arrays to expect from sampled spectra *without* updating any configurations.
     ///
     /// This is useful for planning how to extract certain higher order configuration states like grid

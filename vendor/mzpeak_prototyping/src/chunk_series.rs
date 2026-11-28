@@ -27,13 +27,13 @@ use bytemuck::Pod;
 use num_traits::{Float, NumCast, ToPrimitive};
 
 use crate::buffer_descriptors::{BufferOverrideTable, BufferPriority};
-use crate::filter::{delta_decode_integer, delta_encode_integer};
-use crate::grid::{GridEncoding, GridModelLike, GridPolicy, GridPolicyTable};
+use crate::filter::{delta_decode_integer, delta_encode_integer, _skip_zero_runs_gen};
+use crate::grid::{GridEncoding, GridModelLike, GridPolicy, GridPolicyTable, GridPolicyTableMethods};
 use crate::writer::StructVisitor;
 use crate::{
     buffer_descriptors::BufferTransform,
     filter::{
-        _skip_zero_runs_gen, RegressionDeltaModel, fill_nulls_for, is_zero_pair_mask,
+        RegressionDeltaModel, fill_nulls_for, is_zero_pair_mask_gen,
         null_chunk_every_k, null_delta_decode, null_delta_encode,
     },
     peak_series::{
@@ -254,49 +254,11 @@ impl ChunkingStrategy {
                 }
                 visited.insert(idx);
                 let b: &mut StructBuilder = chunk_builder.field_builder(idx).unwrap();
+                let mut b = GridArrayBuilder::new(b);
                 if chunk.chunk_encoding.is_grid() {
                     let encoded = chunk.chunk_values.as_struct();
-                    let indices_builder: &mut LargeListBuilder<Box<dyn ArrayBuilder>> =
-                        b.field_builder(2).unwrap();
-                    let indices_values_builder: &mut UInt32Builder = indices_builder
-                        .values()
-                        .as_any_mut()
-                        .downcast_mut()
-                        .unwrap();
-                    let indices = encoded.column(2).as_list::<i64>();
-                    indices_values_builder
-                        .append_array(indices.value(0).as_primitive::<UInt32Type>());
-                    indices_builder.append(true);
-
-                    let parameters_builder: &mut LargeListBuilder<Box<dyn ArrayBuilder>> =
-                        b.field_builder(1).unwrap();
-                    let parameters_values_builder: &mut Float64Builder = parameters_builder
-                        .values()
-                        .as_any_mut()
-                        .downcast_mut()
-                        .unwrap();
-                    let parameters = encoded.column(1).as_list::<i64>();
-                    parameters_values_builder
-                        .append_array(parameters.value(0).as_primitive::<Float64Type>());
-                    parameters_builder.append(true);
-
-                    let grid_type_builder: &mut LargeStringBuilder = b.field_builder(0).unwrap();
-                    let grid_type = encoded.column(0).as_string::<i64>();
-                    grid_type_builder.append_value(grid_type.value(0));
-
-                    b.append(true);
+                    b.append(encoded);
                 } else {
-                    let grid_type_builder: &mut LargeStringBuilder = b.field_builder(0).unwrap();
-                    grid_type_builder.append_null();
-
-                    let parameters_builder: &mut LargeListBuilder<Box<dyn ArrayBuilder>> =
-                        b.field_builder(1).unwrap();
-                    parameters_builder.append_null();
-
-                    let indices_builder: &mut LargeListBuilder<Box<dyn ArrayBuilder>> =
-                        b.field_builder(2).unwrap();
-                    indices_builder.append_null();
-
                     b.append_null();
                 }
             }
@@ -583,6 +545,89 @@ impl ChunkingStrategy {
     }
 }
 
+
+struct GridArrayBuilder<'a> {
+    builder: &'a mut StructBuilder,
+}
+
+impl<'a> GridArrayBuilder<'a> {
+    const fn new(builder: &'a mut StructBuilder) -> Self {
+        Self { builder }
+    }
+
+    fn append_indices(&mut self, indices: &ArrayRef) {
+        let indices_builder: &mut LargeListBuilder<Box<dyn ArrayBuilder>> =
+            self.builder.field_builder(2).unwrap();
+        match indices.data_type() {
+            DataType::UInt32 => {
+                let indices_values_builder: &mut UInt32Builder = indices_builder
+                    .values()
+                    .as_any_mut()
+                    .downcast_mut()
+                    .unwrap();
+                indices_values_builder.append_array(indices.as_primitive::<UInt32Type>());
+                indices_builder.append(true);
+            }
+            DataType::UInt16 => {
+                let indices_values_builder: &mut UInt16Builder = indices_builder
+                    .values()
+                    .as_any_mut()
+                    .downcast_mut()
+                    .unwrap();
+                indices_values_builder.append_array(indices.as_primitive::<UInt16Type>());
+                indices_builder.append(true);
+            }
+            DataType::UInt8 => {
+                let indices_values_builder: &mut UInt8Builder = indices_builder
+                    .values()
+                    .as_any_mut()
+                    .downcast_mut()
+                    .unwrap();
+                indices_values_builder.append_array(indices.as_primitive::<UInt8Type>());
+                indices_builder.append(true);
+            }
+            x => unimplemented!("{x:?}"),
+        }
+    }
+
+    fn append(&mut self, encoded: &StructArray) {
+        let indices = encoded.column(2).as_list::<i64>();
+        self.append_indices(&indices.value(0));
+
+        let parameters_builder: &mut LargeListBuilder<Box<dyn ArrayBuilder>> =
+            self.builder.field_builder(1).unwrap();
+        let parameters_values_builder: &mut Float64Builder = parameters_builder
+            .values()
+            .as_any_mut()
+            .downcast_mut()
+            .unwrap();
+        let parameters = encoded.column(1).as_list::<i64>();
+        parameters_values_builder.append_array(parameters.value(0).as_primitive::<Float64Type>());
+        parameters_builder.append(true);
+
+        let grid_type_builder: &mut LargeStringBuilder = self.builder.field_builder(0).unwrap();
+        let grid_type = encoded.column(0).as_string::<i64>();
+        grid_type_builder.append_value(grid_type.value(0));
+
+        self.builder.append(true);
+    }
+
+    fn append_null(&mut self) {
+        let grid_type_builder: &mut LargeStringBuilder = self.builder.field_builder(0).unwrap();
+        grid_type_builder.append_null();
+
+        let parameters_builder: &mut LargeListBuilder<Box<dyn ArrayBuilder>> =
+            self.builder.field_builder(1).unwrap();
+        parameters_builder.append_null();
+
+        let indices_builder: &mut LargeListBuilder<Box<dyn ArrayBuilder>> =
+            self.builder.field_builder(2).unwrap();
+        indices_builder.append_null();
+
+        self.builder.append_null();
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BufferTransformEncoder(BufferTransform, Option<GridEncoding>);
 
@@ -701,49 +746,11 @@ impl BufferTransformEncoder {
             }
             BufferTransform::GridEncoding => {
                 let b: &mut StructBuilder = chunk_builder.field_builder(idx).unwrap();
+                let mut b = GridArrayBuilder::new(b);
                 if let Some(chunk_segment) = chunk.arrays.get(buffer_name)  {
                     let encoded = chunk_segment.as_struct();
-                    let indices_builder: &mut LargeListBuilder<Box<dyn ArrayBuilder>> =
-                        b.field_builder(2).unwrap();
-                    let indices_values_builder: &mut UInt32Builder = indices_builder
-                        .values()
-                        .as_any_mut()
-                        .downcast_mut()
-                        .unwrap();
-                    let indices = encoded.column(2).as_list::<i64>();
-                    indices_values_builder
-                        .append_array(indices.value(0).as_primitive::<UInt32Type>());
-                    indices_builder.append(true);
-
-                    let parameters_builder: &mut LargeListBuilder<Box<dyn ArrayBuilder>> =
-                        b.field_builder(1).unwrap();
-                    let parameters_values_builder: &mut Float64Builder = parameters_builder
-                        .values()
-                        .as_any_mut()
-                        .downcast_mut()
-                        .unwrap();
-                    let parameters = encoded.column(1).as_list::<i64>();
-                    parameters_values_builder
-                        .append_array(parameters.value(0).as_primitive::<Float64Type>());
-                    parameters_builder.append(true);
-
-                    let grid_type_builder: &mut LargeStringBuilder = b.field_builder(0).unwrap();
-                    let grid_type = encoded.column(0).as_string::<i64>();
-                    grid_type_builder.append_value(grid_type.value(0));
-
-                    b.append(true);
+                    b.append(encoded);
                 } else {
-                    let grid_type_builder: &mut LargeStringBuilder = b.field_builder(0).unwrap();
-                    grid_type_builder.append_null();
-
-                    let parameters_builder: &mut LargeListBuilder<Box<dyn ArrayBuilder>> =
-                        b.field_builder(1).unwrap();
-                    parameters_builder.append_null();
-
-                    let indices_builder: &mut LargeListBuilder<Box<dyn ArrayBuilder>> =
-                        b.field_builder(2).unwrap();
-                    indices_builder.append_null();
-
                     b.append_null();
                 }
             }
@@ -862,7 +869,21 @@ impl BufferTransformEncoder {
 
     pub fn encode_arrow(&self, chunk_segment: &ArrayRef) -> ArrayRef {
         match self.0 {
-            BufferTransform::NumpressLinear => todo!(),
+            BufferTransform::NumpressLinear => {
+                let bytes_of = if matches!(chunk_segment.data_type(), DataType::Float64) {
+                    let array: &PrimitiveArray<Float64Type> =
+                        chunk_segment.as_any().downcast_ref().unwrap();
+                    let fp = numpress_rs::optimal_scaling(array.values());
+                    numpress_rs::numpress_compress(array.values(), fp).unwrap()
+                } else {
+                    let array = arrow::compute::cast(chunk_segment, &DataType::Float64).unwrap();
+                    let array = array.as_primitive::<Float64Type>();
+                    let values = array.values();
+                    let fp = numpress_rs::optimal_scaling(&values);
+                    numpress_rs::numpress_compress(&values, fp).unwrap()
+                };
+                Arc::new(UInt8Array::from(bytes_of))
+            },
             BufferTransform::NumpressPIC => {
                 let mut bytes = Vec::new();
                 if let Some(vals) = chunk_segment.as_primitive_opt::<Float32Type>() {
@@ -1103,7 +1124,9 @@ impl BufferTransformDecoder {
             };
         }
         match self.0 {
-            BufferTransform::NumpressLinear => todo!(),
+            BufferTransform::NumpressLinear => {
+                numpress_decoder!(numpress_rs::decode_linear);
+            },
             BufferTransform::NumpressSLOF => {
                 numpress_decoder!(numpress_rs::decode_slof);
             }
@@ -1165,7 +1188,7 @@ impl TryFrom<BufferTransform> for BufferTransformDecoder {
 pub struct ArrowArrayChunk {
     /// The index of source entity
     pub series_index: u64,
-    series_time: Option<f32>,
+    series_time: Option<f64>,
     /// The starting coordinate of the chunk axis
     pub chunk_start: f64,
     /// The ending coordinate of the chunk axis
@@ -1286,7 +1309,7 @@ impl ArrowArrayChunk {
     /// See [`Self::from_arrays`] for parameter descriptions
     pub fn build(
         series_index: u64,
-        series_time: Option<f32>,
+        series_time: Option<f64>,
         buffer_context: BufferContext,
         arrays: &BinaryArrayMap,
         encoding: &ChunkingStrategy,
@@ -1318,7 +1341,7 @@ impl ArrowArrayChunk {
     /// caller, so default behavior is unchanged.
     pub fn build_with_axis(
         series_index: u64,
-        series_time: Option<f32>,
+        series_time: Option<f64>,
         buffer_context: BufferContext,
         arrays: &BinaryArrayMap,
         encoding: ChunkingStrategy,
@@ -1370,7 +1393,7 @@ impl ArrowArrayChunk {
     /// Prefer [`ArrowArrayChunk::from_arrays`] for constructing a block of [`ArrowArrayChunk`]
     pub fn new(
         series_index: u64,
-        series_time: Option<f32>,
+        series_time: Option<f64>,
         chunk_start: f64,
         chunk_end: f64,
         chunk_axis: BufferName,
@@ -1495,7 +1518,7 @@ impl ArrowArrayChunk {
 
             if include_time {
                 let b = this_builder
-                    .field_builder::<Float32Builder>(time_index)
+                    .field_builder::<Float64Builder>(time_index)
                     .unwrap();
                 b.append_option(chunk.series_time);
                 visited.insert(time_index);
@@ -1644,7 +1667,7 @@ impl ArrowArrayChunk {
     /// If `fields` is provided, any array not found in it will be returned as a [`AuxiliaryArray`].
     pub fn from_arrays(
         series_index: u64,
-        series_time: Option<f32>,
+        series_time: Option<f64>,
         main_axis: BufferName,
         arrays: &BinaryArrayMap,
         chunk_encoding: &ChunkingStrategy,
@@ -1717,9 +1740,7 @@ impl ArrowArrayChunk {
         let main_axis_grid = chunk_encoding
             .is_grid()
             .then(|| {
-                grid_policies
-                    .as_ref()
-                    .and_then(|v| v.get(&main_axis.array_type)?.current_grid.clone())
+                grid_policies.get_grid(&main_axis.array_type).cloned()
             })
             .flatten();
 
@@ -1815,19 +1836,19 @@ impl ArrowArrayChunk {
                     let (masked, _) = match array_to_arrow_type(intensity_name.dtype) {
                         DataType::Float32 => {
                             let intensity_array = intensity_array.as_primitive::<Float32Type>();
-                            (is_zero_pair_mask(&intensity_array), intensity_array.len())
+                            (is_zero_pair_mask_gen(&intensity_array), intensity_array.len())
                         }
                         DataType::Float64 => {
                             let intensity_array = intensity_array.as_primitive::<Float64Type>();
-                            (is_zero_pair_mask(&intensity_array), intensity_array.len())
+                            (is_zero_pair_mask_gen(&intensity_array), intensity_array.len())
                         }
                         DataType::Int32 => {
                             let intensity_array = intensity_array.as_primitive::<Int32Type>();
-                            (is_zero_pair_mask(&intensity_array), intensity_array.len())
+                            (is_zero_pair_mask_gen(&intensity_array), intensity_array.len())
                         }
                         DataType::Int64 => {
                             let intensity_array = intensity_array.as_primitive::<Int64Type>();
-                            (is_zero_pair_mask(&intensity_array), intensity_array.len())
+                            (is_zero_pair_mask_gen(&intensity_array), intensity_array.len())
                         }
                         _ => {
                             // DELIBERATE DEVIATION (not upstream): an error, as above.
@@ -1987,17 +2008,9 @@ impl ArrowArrayChunk {
                 let v = v.slice(step.start, step.end - step.start);
                 if let Ok(transform) = BufferTransformEncoder::try_from(k.transform) {
                     let vi = if matches!(transform.method(), BufferTransform::GridEncoding) {
-
-                        let grid = grid_policies
-                            .and_then(|v| {
-                                v.get(&k.array_type).and_then(|v| v.current_grid().cloned())
-                            })
-                            .or_else(|| {
-                                arrays
-                                    .get(&k.array_type)
-                                    .and_then(|a| GridPolicy::find_grid_model_param(a))
-                            })
-                            .unwrap();
+                        let grid = grid_policies.get_grid(&k.array_type).cloned()
+                            .or_else(|| { GridPolicy::find_grid_model_param(arrays.get(&k.array_type)?) })
+                            .unwrap_or_else(|| panic!("Column {k} expected to have a grid encoding but none were found"));
                         let transform = BufferTransformEncoder::from(grid);
                         transform.encode_arrow(&v)
                     } else {

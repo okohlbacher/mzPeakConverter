@@ -3,8 +3,8 @@ use std::hash::Hash;
 
 use mzdata::io::tdf::{MzCalibrationModel2, TimsCalibrationModel2, clamp_u32};
 use mzdata::params::{ParamDescribed, ParamLike};
-use mzdata::spectrum::{ArrayType, BinaryArrayMap};
 use mzdata::spectrum::bindata::{BuildArrayMapFrom, ByteArrayView};
+use mzdata::spectrum::{ArrayType, BinaryArrayMap};
 use mzdata::{
     curie,
     params::{CURIE, Param, ParamValue},
@@ -25,32 +25,71 @@ fn param_list_to_floats(param: &Param) -> Option<impl Iterator<Item = Option<f64
 }
 
 pub trait GridModelLike {
+    /// Get the CURIE of the grid model used
     fn grid_type(&self) -> CURIE;
+    /// Convert from a real-value coordinate to a grid index
     fn to_index(&self, value: f64) -> u32;
+    /// A vectorized implementation of [`Self::to_index`].
+    ///
+    /// If no implementation is provided, this falls back to the scalar version
+    fn to_index_vector<const N: usize>(&self, value: &[f64; N]) -> [u32; N] {
+        value.map(|v| self.to_index(v))
+    }
+    /// Convert from a grid index to a real-value coordinate
     fn from_index(&self, index: u32) -> f64;
+    /// A vectorized version of [`Self::from_index`].
+    ///
+    /// If no implementation is provided, this falls back to the scalar version
+    fn from_index_vector<const N: usize>(&self, index: &[u32; N]) -> [f64; N] {
+        index.map(|i| self.from_index(i))
+    }
+    /// Get the parameters of the grid model in their expected serialization order
     fn parameters(&self) -> Vec<f64>;
+    /// Construct a grid model from a [`Param`] passed through from another source
     fn from_param(parameters: &Param) -> Option<Self>
     where
         Self: Sized;
 
+    /// Construct a grid model from just the grid type [`CURIE`] and its serialized parameters
     fn from_parameters(grid_type: CURIE, parameters: &[f64]) -> Option<Self>
     where
         Self: Sized;
 
+    /// Compute the round-trip error for encoding `values` with this model.
+    ///
+    /// If `ppm` is `true`, the error is reported in parts-per-million relative error.
     fn error(&self, values: &[f64], ppm: bool) -> Vec<f64> {
+        let mut out = Vec::with_capacity(values.len());
+        let it = values.chunks_exact(4);
+        let tail = it.remainder();
         if ppm {
-            values
-                .iter()
-                .copied()
-                .map(|v| (v - self.from_index(self.to_index(v))) / v * 1e6)
-                .collect()
+            for chunk in it {
+                let chunk = chunk.try_into().expect("must have 4 elements");
+                let idxs = self.to_index_vector::<4>(chunk);
+                let remap = self.from_index_vector::<4>(&idxs);
+                for (vt, v) in remap.into_iter().zip(chunk) {
+                    out.push((*v - vt) / v * 1e6);
+                }
+            }
+            for v in tail {
+                let vt = self.from_index(self.to_index(*v));
+                out.push((*v - vt) / v * 1e6);
+            }
         } else {
-            values
-                .iter()
-                .copied()
-                .map(|v| v - self.from_index(self.to_index(v)))
-                .collect()
+            for chunk in it {
+                let chunk = chunk.try_into().expect("must have 4 elements");
+                let idxs = self.to_index_vector::<4>(chunk);
+                let remap = self.from_index_vector::<4>(&idxs);
+                for (vt, v) in remap.into_iter().zip(chunk) {
+                    out.push(*v - vt);
+                }
+            }
+            for v in tail {
+                let vt = self.from_index(self.to_index(*v));
+                out.push(*v - vt);
+            }
         }
+        out
     }
 }
 
@@ -91,6 +130,15 @@ impl LinearGrid {
         let slope = vals.next()??;
         let scale = vals.next().unwrap_or(Some(1.0))?;
         Some(Self::new(intercept, slope, scale))
+    }
+
+    pub fn fit_uniform(values: &[f64], scale: Option<f64>) -> Option<Self> {
+        if values.is_empty() {
+            return None
+        }
+        let (v, _) = crate::filter::estimate_median_delta(values.iter().copied());
+        let step = v * scale.unwrap_or(1e-3);
+        (step.is_finite() && step > 0.0).then(|| Self::new(values[0], step, 1.0))
     }
 
     pub fn fit(values: &[f64], low: f64, high: f64, scale: f64) -> Option<Self> {
@@ -193,6 +241,20 @@ impl GridModelLike for LinearGrid {
 
     fn from_index(&self, index: u32) -> f64 {
         (index as f64 * self.slope + self.intercept) / self.scale
+    }
+
+    fn to_index_vector<const N: usize>(&self, value: &[f64; N]) -> [u32; N] {
+        value
+            .map(|v| v.mul_add(self.scale, -self.intercept))
+            .map(|v| v / self.slope)
+            .map(clamp_u32)
+    }
+
+    fn from_index_vector<const N: usize>(&self, index: &[u32; N]) -> [f64; N] {
+        let v_index = index.map(f64::from);
+        v_index
+            .map(|i| i.mul_add(self.slope, self.intercept))
+            .map(|v| v / self.scale)
     }
 
     fn parameters(&self) -> Vec<f64> {
@@ -435,6 +497,22 @@ impl GridModelLike for SquareRootLinearGrid {
         ((index as f64) * self.slope + self.intercept).powi(2) / self.scale
     }
 
+    fn to_index_vector<const N: usize>(&self, value: &[f64; N]) -> [u32; N] {
+        value
+            .map(|v| (v * self.scale).sqrt())
+            .map(|v| v - self.intercept)
+            .map(|v| v / self.slope)
+            .map(clamp_u32)
+    }
+
+    fn from_index_vector<const N: usize>(&self, index: &[u32; N]) -> [f64; N] {
+        let v_index = index.map(f64::from);
+        v_index
+            .map(|i| i.mul_add(self.slope, self.intercept))
+            .map(|i| i.powi(2))
+            .map(|v| v / self.scale)
+    }
+
     fn parameters(&self) -> Vec<f64> {
         // DELIBERATE DEVIATION: upstream wrote `[b, a]` and dropped the scale, but `from_index`
         // divides by it and the writer fits with scale 5e-4, so a reader (c defaults to 1, PSI-MS
@@ -581,7 +659,7 @@ impl GridModelLike for TimsTofMzGrid2 {
             return None;
         }
         Some(Self::new(MzCalibrationModel2::new(
-            0,
+            2,
             parameters[0],
             parameters[1],
             parameters[2],
@@ -776,6 +854,18 @@ impl GridModelLike for GridEncoding {
         }
     }
 
+    fn to_index_vector<const N: usize>(&self, value: &[f64; N]) -> [u32; N] {
+        grid_dp!(self, grid, grid.to_index_vector::<N>(value))
+    }
+
+    fn from_index_vector<const N: usize>(&self, index: &[u32; N]) -> [f64; N] {
+        grid_dp!(self, grid, grid.from_index_vector::<N>(index))
+    }
+
+    fn error(&self, values: &[f64], ppm: bool) -> Vec<f64> {
+        grid_dp!(self, grid, grid.error(values, ppm))
+    }
+
     fn from_parameters(grid_type: CURIE, parameters: &[f64]) -> Option<Self>
     where
         Self: Sized,
@@ -868,10 +958,14 @@ impl GridPolicy {
         ((high - low) * 0.05).min(5.0).max(0.0)
     }
 
-    pub fn model_from_array_map(&self, arrays: &BinaryArrayMap, scale: Option<f64>) -> Option<GridEncoding> {
+    pub fn model_from_array_map(
+        &self,
+        arrays: &BinaryArrayMap,
+        scale: Option<f64>,
+    ) -> Option<GridEncoding> {
         arrays.get(&self.array_type).and_then(|v| {
             if let Some(model) = Self::find_grid_model_param(v) {
-                return Some(model)
+                return Some(model);
             }
             let v = v.to_f64().ok()?;
             // DELIBERATE DEVIATION: an empty array has no range and gets no model, as
@@ -926,6 +1020,69 @@ impl GridPolicy {
         }
     }
 
+    fn max_fit_error(model: &impl GridModelLike, array: &[f64], tolerance: Tolerance) -> (bool, f64) {
+        let (relative, limit) = match tolerance {
+            Tolerance::PPM(limit) => (true, limit),
+            Tolerance::Da(limit) => (false, limit),
+        };
+        let max_error = model.error(array, relative).into_iter().fold(0.0_f64, |max, error| {
+            if error.is_finite() { max.max(error.abs()) } else { f64::INFINITY }
+        });
+        (max_error.is_finite() && max_error <= limit, max_error)
+    }
+
+    fn fit_model(&self, array: &[f64], low: f64, high: f64, scale: Option<f64>, fallback_square_root_linear: bool) -> Option<GridEncoding> {
+        if array.is_empty() {
+            return None;
+        }
+        let model: GridEncoding = if fallback_square_root_linear {
+            SquareRootLinearGrid::fit(array, low, high, scale.unwrap_or(1.0))?.into()
+        } else {
+            LinearGrid::fit(array, low, high, scale.unwrap_or(1.0))?.into()
+        };
+
+        if let Some(thresh) = self.maximum_error_tolerance {
+            let (passes, max_err) = Self::max_fit_error(&model, array, thresh);
+            if passes {
+                Some(model)
+            } else {
+                log::trace!(
+                    "Failed to construct satisfactory {} model from {low} to {high} over {} points with scale {scale:?}, error was {max_err}",
+                    if fallback_square_root_linear { "square root linear" } else { "linear" },
+                    array.len()
+                );
+                if fallback_square_root_linear {
+                    if let Some(scale) = scale {
+                        if !(0.0..=1.0).contains(&(scale * 1.5)) || scale * 1.5 <= scale {
+                            self.fit_model(array, low, high, None, false)
+                        }
+                        else {
+                            self.fit_model(array, low, high, Some((scale * 1.5).min(1.0)), true)
+                        }
+                    } else {
+                        self.fit_model(array, low, high, scale, false)
+                    }
+                } else {
+                    None
+                }
+            }
+        } else {
+            Some(model)
+        }
+    }
+
+    fn fit_model_uniform(&self, array: &[f64], scale: Option<f64>) -> Option<GridEncoding> {
+        let model = LinearGrid::fit_uniform(array, scale)?;
+
+        if let Some(thresh) = self.maximum_error_tolerance {
+            let (passes, max_err) = Self::max_fit_error(&model, array, thresh);
+            log::trace!("Uniform grid model had error {max_err} with spacing {} and offset {}", model.slope, model.intercept);
+            passes.then(|| model.into())
+        } else {
+            Some(model.into())
+        }
+    }
+
     pub fn model_from(
         &self,
         array: &[f64],
@@ -933,37 +1090,12 @@ impl GridPolicy {
         high: f64,
         scale: Option<f64>,
     ) -> Option<GridEncoding> {
-        if array.is_empty() {
-            return None;
-        }
-        let model: GridEncoding = if self.fallback_square_root_linear {
-            SquareRootLinearGrid::fit(array, low, high, scale.unwrap_or(1.0))?.into()
-        } else {
-            LinearGrid::fit(array, low, high, scale.unwrap_or(1.0))?.into()
-        };
-
-        if let Some(thresh) = self.maximum_error_tolerance {
-            let (passes, max_err) = match thresh {
-                Tolerance::PPM(t) => {
-                    let err = model.error(array, true);
-                    let max_err = err.iter().copied().reduce(|a, b| a.max(b)).unwrap();
-                    (t >= max_err, max_err)
-                }
-                Tolerance::Da(t) => {
-                    let err = model.error(array, false);
-                    let max_err = err.iter().copied().reduce(|a, b| a.max(b)).unwrap();
-                    (t >= max_err, max_err)
-                }
-            };
-            if passes {
-                Some(model)
-            } else {
-                log::warn!("Failed to construct satisfactory model, error was {max_err}");
-                None
+        if self.maximum_error_tolerance.is_some() {
+            if let Some(model) = self.fit_model_uniform(array, scale) {
+                return Some(model)
             }
-        } else {
-            Some(model)
         }
+        self.fit_model(array, low, high, scale, self.fallback_square_root_linear)
     }
 
     pub fn current_grid(&self) -> Option<&GridEncoding> {
@@ -976,3 +1108,69 @@ impl GridPolicy {
 }
 
 pub type GridPolicyTable = HashMap<ArrayType, GridPolicy>;
+
+pub(crate) trait GridPolicyTableMethods {
+    fn get(&self, array_type: &ArrayType) -> Option<&GridPolicy>;
+    fn get_grid(&self, array_type: &ArrayType) -> Option<&GridEncoding> {
+        self.get(array_type)?.current_grid()
+    }
+}
+
+
+impl GridPolicyTableMethods for GridPolicyTable {
+    fn get(&self, array_type: &ArrayType) -> Option<&GridPolicy> {
+        self.get(array_type)
+    }
+}
+
+impl<'a> GridPolicyTableMethods for Option<&'a GridPolicyTable> {
+    fn get(&self, array_type: &ArrayType) -> Option<&GridPolicy> {
+        self.as_ref()?.get(array_type)
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    use mzdata::{self, prelude::*};
+    use std::io;
+
+    #[test]
+    fn test_load_from_tdf() -> io::Result<()> {
+        let mut reader = mzdata::MZReader::open_path("test/data/diaPASEF.d")?;
+        match &mut reader {
+            mzdata::io::MZReaderType::BrukerTDF(reader) => {
+                reader.set_export_models_as_params(true);
+            }
+            _ => panic!("Not a Bruker TDF"),
+        }
+
+        let spectrum = reader.get_spectrum_by_index(0).unwrap();
+        let arrays = spectrum.raw_arrays().unwrap();
+
+        let mz_grid =
+            GridPolicy::find_grid_model_param(arrays.get(&ArrayType::MZArray).unwrap()).unwrap();
+        let im_grid = GridPolicy::find_grid_model_param(
+            arrays
+                .get(&ArrayType::MeanInverseReducedIonMobilityArray)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(mz_grid, GridEncoding::TimsTofMzGrid2(_)));
+        assert!(matches!(im_grid, GridEncoding::TimsTofTims2(_)));
+
+        let dup =
+            GridEncoding::from_parameters(mz_grid.grid_type(), &mz_grid.parameters()).unwrap();
+        assert_eq!(mz_grid, dup);
+
+        let dup =
+            GridEncoding::from_parameters(im_grid.grid_type(), &im_grid.parameters()).unwrap();
+        assert_eq!(im_grid, dup);
+
+        for (i, j) in im_grid.parameters().into_iter().zip(dup.parameters()) {
+            assert_eq!(i, j);
+        }
+        Ok(())
+    }
+}

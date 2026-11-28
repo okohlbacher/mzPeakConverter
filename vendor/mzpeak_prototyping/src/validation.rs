@@ -1,13 +1,14 @@
 use std::io;
 use std::sync::Arc;
 
-use parquet::{basic::ZstdLevel, encryption::encrypt::FileEncryptionProperties, file::properties::WriterPropertiesBuilder};
+use parquet::{arrow::arrow_reader::ParquetRecordBatchReaderBuilder, file::reader::ChunkReader};
 use sha2::{self, Digest};
 
-use crate::archive::{FileEntry, FileIndex};
-
 use arrow::{
-    array::{ArrayRef, RecordBatch},
+    array::{
+        Array, ArrayRef, LargeBinaryArray, LargeStringArray, LargeStringBuilder, RecordBatch,
+        UInt64Array, UInt64Builder,
+    },
     datatypes::{DataType, Field, Schema},
 };
 
@@ -122,65 +123,451 @@ impl<T: io::Seek + io::Write> io::Seek for SHA512HashingStream<T> {
     }
 }
 
-pub fn join_summaries_with_index<'a>(
-    summaries: &'a [DigestSummary],
-    file_index: &'a FileIndex,
-) -> Vec<(&'a DigestSummary, &'a FileEntry)> {
-    let mut joined_entries = Vec::new();
-    for fe in file_index.iter() {
-        if let Some(c) = fe.checksum.as_ref() {
-            if let Some(s) = summaries.iter().find(|s| s.digest == *c) {
-                joined_entries.push((s, fe))
+/// The SHA-512 checksum of the raw bytes of a single Parquet column chunk
+/// (dictionary page, if any, plus all data pages), as laid out in the file.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SegmentSignature {
+    /// The name of the file the column chunk was read from
+    pub filename: String,
+    /// The index of the row group this column chunk belongs to
+    pub row_group: Option<usize>,
+    /// The index of the column within the row group
+    pub column: Option<usize>,
+    /// The dotted path of the column in the Parquet schema
+    pub path: Option<String>,
+    /// The byte offset of the first page of the chunk in the file
+    pub offset: Option<u64>,
+    /// The number of bytes in the chunk (total compressed size)
+    pub length: Option<u64>,
+    /// The SHA-512 digest of the chunk, or its signed form
+    pub signature: Vec<u8>,
+    /// Whether the segment has been signed yet, or just digested
+    pub signed: bool,
+}
+
+impl SegmentSignature {
+    pub fn new(
+        filename: String,
+        row_group: Option<usize>,
+        column: Option<usize>,
+        path: Option<String>,
+        offset: Option<u64>,
+        length: Option<u64>,
+        signature: Vec<u8>,
+        signed: bool,
+    ) -> Self {
+        Self {
+            filename,
+            row_group,
+            column,
+            path,
+            offset,
+            length,
+            signature,
+            signed,
+        }
+    }
+
+    pub fn read_digest_from<R: io::Read + io::Seek>(&self, source: &mut R) -> io::Result<Vec<u8>> {
+        if let Some(offset) = self.offset {
+            source.seek(io::SeekFrom::Start(offset))?;
+        }
+        let mut read_length = if let Some(z) = self.length {
+            z
+        } else {
+            let offset = source.stream_position()?;
+            source.seek(io::SeekFrom::End(0))?;
+            let z = source.stream_position()?;
+            source.seek(io::SeekFrom::Start(offset))?;
+            z
+        };
+        let mut chk = sha2::Sha512::new();
+        let mut buffer = vec![0u8; 65536];
+        while read_length > 0 {
+            let upper = read_length.min(buffer.len() as u64) as usize;
+            let z = source.read(&mut buffer[..upper])?;
+            if z == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated provenance segment"));
+            }
+            chk.update(&buffer[..z]);
+            read_length -= z as u64;
+        }
+        Ok(chk.finalize().to_vec())
+    }
+}
+
+#[allow(unused_imports)]
+#[cfg(feature = "verification")]
+mod verify {
+    use std::ops::Not;
+
+    use super::*;
+    use cms::{
+        attr::{MessageDigest, SigningTime},
+        cert::{
+            CertificateChoices,
+            x509::{
+                attr::{Attribute, AttributeType, AttributeValue},
+                der::{
+                    Decode, Encode, Tagged,
+                    asn1::{OctetString, OctetStringRef, SetOfVec, UtcTime},
+                },
+            },
+        },
+        content_info::ContentInfo,
+        signed_data::{SignedAttributes, SignedData, SignerIdentifier, SignerInfo},
+    };
+    use const_oid::db::{rfc5911, rfc5912, rfc8410};
+    use ed25519::SignatureEncoding;
+    use ed25519_dalek::{self, Signer, Verifier, VerifyingKey, pkcs8::DecodePublicKey};
+
+    #[derive(Debug, Clone)]
+    pub enum VerificationStatus {
+        /// The signature itself was verified, and the chain of trust was
+        /// extracted but the chain is not yet validated
+        VerifiedSignature {
+            signing_certificate: CertificateChoices,
+            intermediate_certificates: Vec<CertificateChoices>,
+            signing_time: Option<UtcTime>,
+        },
+        /// The signature itself did not pass verification
+        InvalidSignature,
+    }
+
+    impl Not for VerificationStatus {
+        type Output = bool;
+
+        fn not(self) -> Self::Output {
+            match self {
+                VerificationStatus::VerifiedSignature {
+                    signing_certificate: _,
+                    intermediate_certificates: _,
+                    signing_time: _,
+                } => false,
+                VerificationStatus::InvalidSignature => true,
             }
         }
     }
-    joined_entries
-}
 
-pub fn build_provenance_table<'a>(
-    mut entries: Vec<(&'a DigestSummary, &'a FileEntry)>,
-) -> RecordBatch {
-    let mut salts = Vec::new();
-    let mut names = Vec::new();
-    let mut digests = Vec::new();
-
-    for (d, e) in entries.iter() {
-        if d.salted_digest.is_none() {
-            continue;
-        }
-        salts.push(d.salted_digest.clone().unwrap());
-        names.push(e.name.clone());
-        digests.push(d.digest.clone());
+    #[derive(Debug, thiserror::Error)]
+    pub enum VerificationError {
+        #[error("Segment has no signature")]
+        UnsignedSegment,
+        #[error("DER decoding error: {0}")]
+        DerError(
+            #[source]
+            #[from]
+            cms::cert::x509::der::Error,
+        ),
+        #[error("Incorrect digest algorithm found: {0:?}")]
+        IncorrectDigestAlgorithm(const_oid::ObjectIdentifier),
+        #[error("Incorrect signing algorithm found: {0:?}")]
+        IncorrectSignatureAlgorithm(const_oid::ObjectIdentifier),
+        #[error("Incorrect message content type: {0:?}")]
+        IncorrectContentType(const_oid::ObjectIdentifier),
+        #[error("No signer found")]
+        MissingSigner,
+        #[error("No issuing certificate found")]
+        MissingCertificate,
+        #[error("No signing attributes found")]
+        MissingSignedAttributes,
+        #[error("Missing signed attribute {0:?}")]
+        MissingSignedAttribute(const_oid::ObjectIdentifier),
+        #[error("Signature verification error: {0}")]
+        SignatureError(
+            #[source]
+            #[from]
+            ed25519_dalek::SignatureError
+        ),
     }
 
-    entries.sort_by(|a, b| a.0.digest.cmp(&b.0.digest));
 
-    let salts = Arc::new(arrow::array::LargeStringArray::from_iter_values(salts));
-    let names = Arc::new(arrow::array::LargeStringArray::from_iter_values(names));
-    let digests = Arc::new(arrow::array::LargeStringArray::from_iter_values(digests));
+    fn find_attr_single_attr_value(
+        signed_attrs: &SetOfVec<Attribute>,
+        attr: const_oid::ObjectIdentifier,
+    ) -> Option<&AttributeValue> {
+        let content_tp = signed_attrs.iter().find(|v| v.oid == attr)?;
+        if content_tp.values.len() != 1 {
+            log::error!("Found {} values for {:?}", content_tp.values.len(), attr);
+            None
+        } else {
+            content_tp.values.get(0)
+        }
+    }
 
-    let schema = Arc::new(Schema::new(vec![
-        Arc::new(Field::new("name", DataType::LargeUtf8, false)),
-        Arc::new(Field::new("salted_digest", DataType::LargeUtf8, false)),
-        Arc::new(Field::new("digest", DataType::LargeUtf8, false)),
-    ]));
+    impl SegmentSignature {
+        // pub fn sign_with(&mut self, certificate: &cms::cert::CertificateChoices) {
+        //     if self.signed {
+        //         return;
+        //     }
 
-    RecordBatch::try_new(schema, vec![names as ArrayRef, salts, digests]).unwrap()
+        //     let mut signed_attrs = SignedAttributes::new();
+        //     Attribute { oid: rfc5911::ID_CONTENT_TYPE, values: [] }
+        // }
+
+        pub fn verify_against(
+            &self,
+            digest: &[u8],
+        ) -> Result<VerificationStatus, VerificationError> {
+            if !self.signed {
+                return Err(VerificationError::UnsignedSegment);
+            }
+
+            let content = cms::content_info::ContentInfo::from_der(&self.signature)?;
+            if content.content_type != rfc5911::ID_SIGNED_DATA {
+                return Err(VerificationError::IncorrectContentType(
+                    content.content_type,
+                ));
+            }
+
+            let content = content.content.decode_as::<SignedData>()?;
+            if content.signer_infos.as_ref().is_empty() {
+                return Err(VerificationError::MissingSigner);
+            }
+
+            let signer_info = content.signer_infos.as_ref().get(0).unwrap();
+            if signer_info.digest_alg.oid != rfc5912::ID_SHA_512 {
+                log::error!(
+                    "Digest algorithm {:?} was not ID_SHA_512",
+                    signer_info.digest_alg
+                );
+                return Err(VerificationError::IncorrectDigestAlgorithm(
+                    signer_info.digest_alg.oid.clone(),
+                ));
+            }
+
+            if signer_info.signature_algorithm.oid != rfc8410::ID_ED_25519 {
+                log::error!(
+                    "Signature algorithm {:?} was not ID_ED_25519",
+                    signer_info.signature_algorithm
+                );
+                return Err(VerificationError::IncorrectSignatureAlgorithm(
+                    signer_info.signature_algorithm.oid.clone(),
+                ));
+            }
+
+            // Find the signing certificate
+            let sid = &signer_info.sid;
+            let mut intermediate_certs = Vec::new();
+            let mut cert = None;
+            if let SignerIdentifier::IssuerAndSerialNumber(issuer_serial) = sid {
+                if let Some(cs) = content.certificates.as_ref() {
+                    cs.as_ref().iter().for_each(|c| match c {
+                        cms::cert::CertificateChoices::Certificate(c_inner) => {
+                            if c_inner.tbs_certificate.issuer == issuer_serial.issuer
+                                && c_inner.tbs_certificate.serial_number
+                                    == issuer_serial.serial_number
+                            {
+                                cert = Some(c_inner.clone());
+                            } else {
+                                intermediate_certs.push(c.clone())
+                            }
+                        }
+                        cms::cert::CertificateChoices::Other(_) => intermediate_certs.push(c.clone()),
+                    })
+                }
+            }
+
+            if cert.is_none() {
+                log::error!("Certificate not found");
+                return Err(VerificationError::MissingCertificate);
+            }
+            let cert = cert.unwrap();
+
+            let pk = VerifyingKey::from_public_key_der(
+                &cert.tbs_certificate.subject_public_key_info.to_der()?,
+            )
+            .unwrap();
+
+            if signer_info.signed_attrs.is_none() {
+                log::error!("Signed attributes were missing");
+                return Err(VerificationError::MissingSignedAttributes);
+            }
+
+            // Recreate signed attributes for verification, retagged according https://www.rfc-editor.org/info/rfc5652/#section-5.4
+            let mut raw_to_verify = Vec::new();
+            let signed_attrs = signer_info.signed_attrs.as_ref().unwrap();
+            signed_attrs.encode_to_vec(&mut raw_to_verify)?;
+            raw_to_verify[0] = 49;
+            let signature =
+                ed25519::Signature::from_slice(signer_info.signature.as_bytes()).unwrap();
+            pk.verify(&raw_to_verify, &signature)?;
+
+            let content_tp = find_attr_single_attr_value(signed_attrs, rfc5911::ID_MESSAGE_DIGEST)
+                .ok_or(VerificationError::MissingSignedAttribute(
+                    rfc5911::ID_MESSAGE_DIGEST,
+                ))?;
+            let message_digest = content_tp.decode_as::<OctetString>()?;
+            if digest != message_digest.as_bytes() {
+                log::warn!("The encoded digest was {message_digest:?}, did not match {digest:?}");
+                return Ok(VerificationStatus::InvalidSignature);
+            }
+
+            let signing_time = find_attr_single_attr_value(signed_attrs, rfc5911::ID_SIGNING_TIME);
+            let sigining_time = if let Some(time) = signing_time {
+                Some(time.decode_as::<UtcTime>()?)
+            } else {
+                None
+            };
+
+            Ok(VerificationStatus::VerifiedSignature {
+                signing_certificate: CertificateChoices::Certificate(cert),
+                intermediate_certificates: intermediate_certs,
+                signing_time: sigining_time,
+            })
+        }
+    }
 }
 
-pub fn write_provenance_table<W: io::Write + Send>(stream: &mut W, provenance_table: RecordBatch, encryption_props: Arc<FileEncryptionProperties>) -> io::Result<()> {
-    let props = WriterPropertiesBuilder::default()
-        .set_compression(parquet::basic::Compression::ZSTD(ZstdLevel::default()))
-        .with_file_encryption_properties(encryption_props).build();
-    let mut writer = parquet::arrow::ArrowWriter::try_new(stream, provenance_table.schema(), Some(props))?;
-    writer.write(&provenance_table)?;
-    writer.finish()?;
-    Ok(())
+/// Compute a SHA-512 checksum of every column chunk in every row group of a Parquet file
+///
+/// # Note
+/// `filename` should be the file's name relative to the root of the archive, without
+///  any leading slashes.
+pub fn checksum_parquet_segments<T: ChunkReader + 'static>(
+    reader: &'static T,
+    filename: &str,
+) -> io::Result<Vec<SegmentSignature>>
+where
+    &'static T: ChunkReader + 'static,
+{
+    let builder = ParquetRecordBatchReaderBuilder::try_new(reader)?;
+    let meta = builder.metadata();
+    let mut checksums = Vec::new();
+    for (row_group, rg) in meta.row_groups().iter().enumerate() {
+        for (column, col) in rg.columns().iter().enumerate() {
+            // `byte_range` starts at the dictionary page when present, else the first data page
+            let (offset, length) = col.byte_range();
+            let blob = reader.get_bytes(offset, length as usize)?;
+            if blob.len() as u64 != length {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "Expected {length} bytes for row group {row_group} column {}, read {}",
+                        col.column_path(),
+                        blob.len()
+                    ),
+                ));
+            }
+            checksums.push(SegmentSignature::new(
+                filename.to_string(),
+                Some(row_group),
+                Some(column),
+                Some(col.column_path().string()),
+                Some(offset),
+                Some(length),
+                sha2::Sha512::digest(&blob).to_vec(),
+                false,
+            ));
+        }
+    }
+    Ok(checksums)
+}
+
+/// The Arrow schema used to store [`SegmentSignature`] records
+pub fn segment_signature_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        Field::new("filename", DataType::LargeUtf8, false),
+        Field::new("row_group", DataType::UInt64, false),
+        Field::new("column", DataType::UInt64, false),
+        Field::new("path", DataType::LargeUtf8, false),
+        Field::new("offset", DataType::UInt64, false),
+        Field::new("length", DataType::UInt64, false),
+        Field::new("signature", DataType::LargeBinary, false),
+    ]))
+}
+
+/// Convert a slice of [`SegmentSignature`] into a [`RecordBatch`] with the
+/// schema from [`segment_signature_schema`], suitable for writing to Parquet.
+pub fn segment_signature_to_record_batch(checksums: &[SegmentSignature]) -> RecordBatch {
+    let filenames =
+        LargeStringArray::from_iter_values(checksums.iter().map(|c| c.filename.as_str()));
+    let signatures =
+        LargeBinaryArray::from_iter_values(checksums.iter().map(|c| c.signature.as_slice()));
+
+    let mut row_groups = UInt64Builder::new();
+    let mut columns = UInt64Builder::new();
+    let mut paths = LargeStringBuilder::new();
+    let mut offsets = UInt64Builder::new();
+    let mut lengths = UInt64Builder::new();
+    for seg in checksums {
+        row_groups.append_option(seg.row_group.map(|v| v as u64));
+        columns.append_option(seg.column.map(|v| v as u64));
+        offsets.append_option(seg.offset.map(|v| v as u64));
+        lengths.append_option(seg.length.map(|v| v as u64));
+        paths.append_option(seg.path.as_deref());
+    }
+    RecordBatch::try_new(
+        segment_signature_schema(),
+        vec![
+            Arc::new(filenames) as ArrayRef,
+            Arc::new(row_groups.finish()),
+            Arc::new(columns.finish()),
+            Arc::new(paths.finish()),
+            Arc::new(offsets.finish()),
+            Arc::new(lengths.finish()),
+            Arc::new(signatures),
+        ],
+    )
+    .unwrap()
+}
+
+/// Convert a [`RecordBatch`] produced by [`segment_signature_to_record_batch`]
+/// (or read back from a Parquet file holding it) into [`SegmentSignature`] records.
+///
+/// Columns are looked up by name, and an error is returned if one is missing,
+/// has the wrong type, or contains nulls.
+pub fn segment_signature_from_record_batch(
+    batch: &RecordBatch,
+) -> io::Result<Vec<SegmentSignature>> {
+    fn column<'a, A: 'static>(batch: &'a RecordBatch, name: &str) -> io::Result<&'a A> {
+        let array = batch.column_by_name(name).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Missing column {name:?}"),
+            )
+        })?;
+        if array.null_count() > 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Column {name:?} contains nulls"),
+            ));
+        }
+        array.as_any().downcast_ref::<A>().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Column {name:?} has unexpected type {}", array.data_type()),
+            )
+        })
+    }
+
+    let filenames = column::<LargeStringArray>(batch, "filename")?;
+    let row_groups = column::<UInt64Array>(batch, "row_group")?;
+    let columns = column::<UInt64Array>(batch, "column")?;
+    let paths = column::<LargeStringArray>(batch, "path")?;
+    let offsets = column::<UInt64Array>(batch, "offset")?;
+    let lengths = column::<UInt64Array>(batch, "length")?;
+    let signatures = column::<LargeBinaryArray>(batch, "signature")?;
+
+    Ok((0..batch.num_rows())
+        .map(|i| SegmentSignature {
+            filename: filenames.value(i).to_string(),
+            row_group: row_groups.is_valid(i).then(|| row_groups.value(i) as usize),
+            column: columns.is_valid(i).then(|| columns.value(i) as usize),
+            path: paths.is_valid(i).then(|| paths.value(i).to_string()),
+            offset: offsets.is_valid(i).then(|| offsets.value(i)),
+            length: lengths.is_valid(i).then(|| lengths.value(i)),
+            signature: signatures.value(i).to_vec(),
+            signed: true,
+        })
+        .collect())
 }
 
 #[cfg(feature = "async")]
 mod async_impl {
     use super::*;
+    use parquet::arrow::async_reader::AsyncFileReader;
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
     /// A helper that computes a SHA-512 checksum of a readable asynchronous stream
     pub async fn checksum_stream_async<R: tokio::io::AsyncReadExt + Unpin>(
@@ -197,6 +584,80 @@ mod async_impl {
         }
         Ok(hex::encode(context.finalize()))
     }
+
+    impl SegmentSignature {
+        pub async fn read_digest_from_async<R: AsyncReadExt + AsyncSeekExt + Unpin>(
+            &self,
+            source: &mut R,
+        ) -> io::Result<Vec<u8>> {
+            if let Some(offset) = self.offset {
+                source.seek(io::SeekFrom::Start(offset)).await?;
+            }
+            let mut read_length = if let Some(z) = self.length {
+                z
+            } else {
+                let offset = source.stream_position().await?;
+                source.seek(io::SeekFrom::End(0)).await?;
+                let z = source.stream_position().await?;
+                source.seek(io::SeekFrom::Start(offset)).await?;
+                z
+            };
+            let mut chk = sha2::Sha512::new();
+            let mut buffer = vec![0u8; 65536];
+            while read_length > 0 {
+                let upper = read_length.min(buffer.len() as u64) as usize;
+                let z = source.read(&mut buffer[..upper]).await?;
+                if z == 0 {
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated provenance segment"));
+                }
+                chk.update(&buffer[..z]);
+                read_length -= z as u64;
+            }
+            Ok(chk.finalize().to_vec())
+        }
+    }
+
+    /// Compute a SHA-512 checksum of every column chunk in every row group of a Parquet file
+    /// read through an [`AsyncFileReader`]
+    ///
+    /// # Note
+    /// `filename` should be the file's name relative to the root of the archive, without
+    ///  any leading slashes.
+    pub async fn checksum_parquet_segments_async<R: AsyncFileReader>(
+        reader: &mut R,
+        filename: &str,
+    ) -> io::Result<Vec<SegmentSignature>> {
+        let meta = reader.get_metadata(None).await?;
+        let mut checksums = Vec::new();
+        for (row_group, rg) in meta.row_groups().iter().enumerate() {
+            for (column, col) in rg.columns().iter().enumerate() {
+                // `byte_range` starts at the dictionary page when present, else the first data page
+                let (offset, length) = col.byte_range();
+                let blob = reader.get_bytes(offset..offset + length).await?;
+                if blob.len() as u64 != length {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "Expected {length} bytes for row group {row_group} column {}, read {}",
+                            col.column_path(),
+                            blob.len()
+                        ),
+                    ));
+                }
+                checksums.push(SegmentSignature::new(
+                    filename.to_string(),
+                    Some(row_group),
+                    Some(column),
+                    Some(col.column_path().string()),
+                    Some(offset),
+                    Some(length),
+                    sha2::Sha512::digest(&blob).to_vec(),
+                    false,
+                ));
+            }
+        }
+        Ok(checksums)
+    }
 }
 #[cfg(feature = "async")]
-pub use async_impl::checksum_stream_async;
+pub use async_impl::{checksum_parquet_segments_async, checksum_stream_async};
