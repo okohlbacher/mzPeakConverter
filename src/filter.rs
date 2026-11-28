@@ -1135,10 +1135,14 @@ where
     // ARROW:schema, where Arrow C++ and pyarrow read the pre-filter counts back as the schema metadata.
     // The key-value list preserved below carries everything else.
     let source_schema = builder.schema().as_ref().clone().with_metadata(arrow::datatypes::Metadata::default());
-    let schema: SchemaRef = Arc::new(match &repair.ion_ownership {
+    let mut schema = match &repair.ion_ownership {
         Some(plan) => plan.schema(&source_schema),
         None => source_schema,
-    });
+    };
+    if repair.default_entity_processing.is_some() {
+        schema = mzpeak_prototyping::writer::nullable_entity_processing_schema(&schema);
+    }
+    let schema = Arc::new(schema);
     let orig_kv: Vec<KeyValue> = builder
         .metadata()
         .file_metadata()
@@ -1252,7 +1256,8 @@ where
                 out
             };
             let out = if let Some(default) = repair.default_entity_processing.as_deref() {
-                mzpeak_prototyping::writer::omit_default_entity_processing(&out, default)?.unwrap_or(out)
+                let normalized = mzpeak_prototyping::writer::omit_default_entity_processing(&out, default)?.unwrap_or(out);
+                RecordBatch::try_new(schema.clone(), normalized.columns().to_vec())?
             } else {
                 out
             };

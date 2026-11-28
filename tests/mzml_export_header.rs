@@ -505,10 +505,14 @@ fn extra_sample_vocabularies_keep_their_prefix_and_declaration() {
 
 #[test]
 fn entity_processing_defaults_are_null_on_new_writes_and_archive_rewrites() {
-    use arrow::array::{Array, LargeStringArray};
+    use arrow::{array::{Array, LargeStringArray, RecordBatch}, datatypes::Schema};
     use mzdata::{params::ParamDescribed, prelude::{MSDataFileMetadata, SpectrumSource}, MzMLReader};
     use mzpeak_prototyping::{writer::AbstractMzPeakWriter, MzPeakWriter};
-    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use parquet::{
+        arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder},
+        file::properties::{EnabledStatistics, WriterProperties},
+    };
+    use std::sync::Arc;
     use std::io::Write;
 
     fn entity_refs(path: &Path, table_name: &str) -> Vec<Option<String>> {
@@ -553,12 +557,32 @@ fn entity_processing_defaults_are_null_on_new_writes_and_archive_rewrites() {
     }
     assert_eq!(index_metadata(&path)["run"]["default_data_processing_id"], "pwiz_processing");
 
-    // Model an older archive with a redundant default in its second row while retaining the
-    // original Parquet members, including their page indexes and signal.
+    // Model an older archive with a redundant default. The chromatogram writer made its
+    // reference column REQUIRED and explicitly named the other pipeline on the first row.
     let legacy = dir.join("legacy.mzpeak");
     let rewritten = dir.join("rewrite.mzpeak");
     let mut zip = zip::ZipArchive::new(File::open(&path).unwrap()).unwrap();
     let mut output = zip::ZipWriter::new(File::create(&legacy).unwrap());
+    let chrom_table = tables[0];
+    let mut data = Vec::new();
+    zip.by_name(chrom_table).unwrap().read_to_end(&mut data).unwrap();
+    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(data)).unwrap();
+    let (column_index, field) = builder.schema().column_with_name("data_processing_id").unwrap();
+    let tags: std::collections::HashMap<_, _> = [("wire-test".to_owned(), "retained".to_owned())].into();
+    let mut fields = builder.schema().fields().to_vec();
+    fields[column_index] = Arc::new(field.clone().with_nullable(false).with_metadata(tags));
+    let schema = Arc::new(Schema::new(fields));
+    let kv = builder.metadata().file_metadata().key_value_metadata().unwrap().iter()
+        .filter(|kv| kv.key != "ARROW:schema").cloned().collect();
+    let props = WriterProperties::builder().set_statistics_enabled(EnabledStatistics::Page)
+        .set_offset_index_disabled(false).set_key_value_metadata(Some(kv)).build();
+    let batch = builder.build().unwrap().next().unwrap().unwrap();
+    let mut columns = batch.columns().to_vec();
+    columns[column_index] = Arc::new(LargeStringArray::from(names.to_vec()));
+    let mut payload = Vec::new();
+    let mut parquet = ArrowWriter::try_new(&mut payload, schema.clone(), Some(props)).unwrap();
+    parquet.write(&RecordBatch::try_new(schema, columns).unwrap()).unwrap();
+    parquet.close().unwrap();
     for i in 0..zip.len() {
         let mut member = zip.by_index(i).unwrap();
         if member.name() == "mzpeak_index.json" {
@@ -567,18 +591,43 @@ fn entity_processing_defaults_are_null_on_new_writes_and_archive_rewrites() {
             let mut index: serde_json::Value = serde_json::from_str(&text).unwrap();
             index["metadata"]["run"]["default_data_processing_id"] =
                 serde_json::json!("CompassXtract_x0020_processing");
+            use sha2::Digest;
+            let entry = index["files"].as_array_mut().unwrap().iter_mut()
+                .find(|f| f["name"] == chrom_table).unwrap();
+            entry["checksum"] = serde_json::json!(hex::encode(sha2::Sha512::digest(&payload)));
             output.start_file("mzpeak_index.json", zip::write::SimpleFileOptions::default()).unwrap();
             output.write_all(&serde_json::to_vec(&index).unwrap()).unwrap();
+        } else if member.name() == chrom_table {
+            output.start_file(chrom_table, zip::write::SimpleFileOptions::default()).unwrap();
+            output.write_all(&payload).unwrap();
         } else {
             output.raw_copy_file(member).unwrap();
         }
     }
     output.finish().unwrap();
     convert(&legacy, &rewritten, &[]);
-    for table in tables {
-        assert_eq!(entity_refs(&legacy, table), [None, vendor_override.clone()]);
-        assert_eq!(entity_refs(&rewritten, table), [None, None]);
-    }
+    let stated_override = Some("pwiz_processing".to_owned());
+    assert_eq!(entity_refs(&legacy, chrom_table), [stated_override.clone(), vendor_override.clone()]);
+    assert_eq!(entity_refs(&rewritten, chrom_table), [stated_override, None]);
+    assert_eq!(entity_refs(&legacy, tables[1]), [None, vendor_override]);
+    assert_eq!(entity_refs(&rewritten, tables[1]), [None, None]);
+    let mut check = zip::ZipArchive::new(File::open(&rewritten).unwrap()).unwrap();
+    let mut data = Vec::new();
+    check.by_name(chrom_table).unwrap().read_to_end(&mut data).unwrap();
+    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(data)).unwrap();
+    let (_, field) = builder.schema().column_with_name("data_processing_id").unwrap();
+    assert!(field.is_nullable());
+    assert_eq!(field.metadata()["wire-test"], "retained");
     assert_eq!(index_metadata(&rewritten)["run"]["default_data_processing_id"], "CompassXtract_x0020_processing");
+
+    let exported = dir.join("rewrite.mzML");
+    convert(&rewritten, &exported, &["--no-chromatograms"]);
+    let mut reader: MzMLReader<_> = MzMLReader::new_indexed(File::open(exported).unwrap());
+    let processing = |trace: mzdata::spectrum::Chromatogram| {
+        trace.params().iter().find(|p| p.name == mzpeak_prototyping::param::ENTITY_PROCESSING_PARAM)
+            .map(|p| p.value.to_string())
+    };
+    assert_eq!(processing(reader.get_chromatogram_by_index(0).unwrap()), Some("pwiz_processing".into()));
+    assert_eq!(processing(reader.get_chromatogram_by_index(1).unwrap()), None);
     let _ = std::fs::remove_dir_all(&dir);
 }

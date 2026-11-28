@@ -50,6 +50,17 @@ use crate::{
     validation::SHA512HashingStream,
 };
 
+/// A row processing reference is optional even when an old Parquet writer made it required.
+pub fn nullable_entity_processing_schema(schema: &Schema) -> Schema {
+    if let Some((index, field)) = schema.column_with_name("data_processing_id").filter(|(_, field)| !field.is_nullable()) {
+        let mut fields = schema.fields().to_vec();
+        fields[index] = Arc::new(field.clone().with_nullable(true));
+        Schema::new_with_metadata(fields, schema.metadata().clone())
+    } else {
+        schema.clone()
+    }
+}
+
 /// Entity metadata inherits the run's processing history when its row reference is null.
 pub fn omit_default_entity_processing(
     batch: &RecordBatch,
@@ -73,7 +84,8 @@ pub fn omit_default_entity_processing(
     replace.map(|array| {
         let mut columns = batch.columns().to_vec();
         columns[index] = array;
-        RecordBatch::try_new(batch.schema(), columns)
+        let schema = nullable_entity_processing_schema(batch.schema_ref());
+        RecordBatch::try_new(Arc::new(schema), columns)
     }).transpose()
 }
 
