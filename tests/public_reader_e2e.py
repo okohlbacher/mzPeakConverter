@@ -176,12 +176,16 @@ def file_hash(path):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
-def reference_entities(path, cache, export_sha=None):
-    # Pin the extraction code as well as the actual local reference export.
+def extractor_sha256():
+    """Identify the code and vocabulary used to fingerprint decoded measurements."""
     extractor = (inspect.getsource(entities) + inspect.getsource(validate_primary)
                  + inspect.getsource(signature) + repr(sorted(TYPES.items())) + repr(sorted(PRIMARY))
                  + repr(sorted(TELEMETRY)) + ASCII)
-    key = [hashlib.sha256(extractor.encode()).hexdigest(), export_sha or file_hash(path)]
+    return hashlib.sha256(extractor.encode()).hexdigest()
+
+
+def reference_entities(path, cache, export_sha=None):
+    key = [extractor_sha256(), export_sha or file_hash(path)]
     if cache.exists():
         with gzip.open(cache, "rt") as source:
             saved = json.load(source)
