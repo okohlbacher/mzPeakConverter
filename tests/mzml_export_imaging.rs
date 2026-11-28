@@ -401,7 +401,9 @@ fn metre_geometry_is_stored_with_equivalent_micrometre_values() {
         ([Some(("0.0003", "UO:0000008", "micrometer")), Some(("0.0003", "UO:0000008", "meter")), None, None], [Some(300.), Some(300.), None, None], 2),
         ([None, None, Some(("0.0001", "UO:0000008", "meter")), Some(("0.0001", "UO:0000008", "metre"))], [None, None, Some(100.), Some(100.)], 2),
         ([None, None, Some(("5e-324", "UO:0000008", "meter")), Some(("5e-324", "UO:0000008", "metre"))], [None, None, Some(f64::from_bits(1) * 1e6), Some(f64::from_bits(1) * 1e6)], 2),
-        ([Some(("3", "UO:0000017", "micrometer")), Some(("300", "UO:0000017", "micrometer")), Some(("1", "UO:0000017", "micrometer")), None], [Some(3.), Some(300.), Some(1.), Some(1.)], 0),
+        ([Some(("3", "UO:0000017", "micrometer")), Some(("3", "UO:0000017", "micrometer")), Some(("1", "UO:0000017", "micrometer")), None], [Some(3.), Some(3.), Some(1.), Some(1.)], 0),
+        ([Some(("0.0003", "UO:0000017", "meter")), Some(("0.0003", "UO:0000017", "meter")), Some(("0.0001", "UO:0000008", "meter")), None], [Some(300.), Some(300.), Some(100.), Some(100.)], 4),
+        ([Some(("0.0003", "UO:0000017", "meter")), Some(("0.0005", "UO:0000008", "micrometer")), Some(("0.0001", "UO:0000008", "meter")), None], [Some(0.0003), Some(500.), None, None], 1),
     ];
     for (case, (inputs, expected, count)) in case_inputs.into_iter().enumerate() {
         let source = dir.join(format!("{case}.imzML"));
@@ -420,7 +422,7 @@ fn metre_geometry_is_stored_with_equivalent_micrometre_values() {
         let direct = source.with_extension("mzML");
         let replay = source.with_extension("replay.mzML");
         convert(&source, &archive);
-        convert(&source, &direct);
+        let direct_log = convert_log(&source, &direct);
         convert(&archive, &replay);
 
         for file in [direct, replay] {
@@ -453,10 +455,16 @@ fn metre_geometry_is_stored_with_equivalent_micrometre_values() {
             assert_eq!(record["source_unit_accession"], unit);
             assert_eq!(record["source_unit_name"], name);
         }
+        if count == 1 {
+            assert_eq!(row["case"], "one value: no square pixel size fits both extents");
+            assert!(row["transformations"].as_array().unwrap().iter().any(|t| t == "imzml:pixel-size-dropped"));
+            assert!(direct_log.contains("no square pixel size fits both extents"));
+        }
         if count == 0 {
             assert!(row["detail"].as_str().unwrap().contains("source dimension is undetermined"));
         } else {
             assert!(row["transformations"].as_array().unwrap().iter().any(|t| t == "imzml:length-unit-rescaled-to-micrometer"));
+            assert!(direct_log.contains("imzml:length-unit-rescaled-to-micrometer"));
             assert!(!row["transformations"].as_array().unwrap().iter().any(|t| t == "imzml:unit-accession-replaced-by-name"));
         }
     }

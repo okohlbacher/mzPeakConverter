@@ -6105,7 +6105,7 @@ fn convert_file(
                 log::warn!("imzML scan settings {}: {m}", f.settings_id);
             }
             for m in &f.extent_mismatches {
-                log::warn!("imzML scan settings {}: pixel size written as stated, but {m} (listed in imaging_pixel_size)", f.settings_id);
+                log::warn!("imzML scan settings {}: {m} (listed in imaging_pixel_size)", f.settings_id);
             }
             if !f.transformations.is_empty() {
                 log::warn!("imzML scan settings {}: pixel size — {} ({})", f.settings_id, f.case, f.detail);

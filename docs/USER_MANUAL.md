@@ -988,7 +988,9 @@ m/z is a range query over the signal facets (`mz_range` says what the archive's 
 The header's **`<contact>`** is dropped unless `--keep-contact` (§4.1). The pixel size follows the
 issue author's rule (x and y with a unit are kept; without one, micrometre is assumed; x and y of
 which one is zero or negative are no pixel size and are dropped; a single value
-is tested against its own axis's count and extent — the other axis's when its own states none — both
+for x is tested against every axis with a stated count and extent, because lone x supplies both sizes.
+A single y supplies only y and is tested against its own axis first, with the other axis as fallback.
+Pixel sizes and extents are
 compared in micrometres using the stated length units, with micrometres assumed where no
 length unit is stated: it is an area when `√value × count = extent` and written as its square root, in the unit the
 area is the square of, a length when `value × count = extent`, and otherwise dropped — `one value,
@@ -999,15 +1001,20 @@ detail names; a value whose unit accession and unit name disagree — `UO:000001
 pixel; through 0.17.0-rc.2 only the name's reading was tested and that value was dropped), and a
 value neither reading fits, or that no extent tests — the issue author's `unit_contradiction` fixture
 — is dropped, whether stated alone or with the other axis. If more than one physical scale passes,
-the pixel size is dropped. If area and length both give the same physical size, the square-root
+the pixel size is dropped. A lone x is also dropped when no interpretation fits both available axis
+equations. If area and length both give the same physical size, the square-root
 calculation is used and the source dimension stays undetermined), each action
 declared and listed in the `imaging_pixel_size` index block (each row's `transformations` lists all
 it declares, `transformation` the first) together with any unit accession that
 disagrees with its unit name. If the selected length unit cannot be encoded in scan settings (currently
 metre), its pixel size or extent is numerically rescaled to micrometres. An extent with no confirmed
 reading keeps the physical scale stated by its accession. The row's `length_unit_rescales` records
-the literal value and unit labels, the interpreted unit and the written value for each rescaled
-parameter. Conversion fails with the source value and unit if the equivalent micrometre value
+the literal value and unit labels, the interpreted base length unit and the written value for each
+rescaled parameter. This record identifies a name-selected reading even when the source and output
+accessions match after rescaling. When a pixel size uses the square-root calculation, the rescale
+record names the length unit whose square was used for the source value. Common spelling variants
+such as metre, meter and µm are recognized. An extent whose conflicting labels cannot be resolved
+from available geometry keeps its source physical scale and is reported in `extent_mismatches`. Conversion fails with the source value and unit if the equivalent micrometre value
 cannot be represented as a finite number. The obsolete "one way" is written as flyback. A single
 `IMS:1000046` the rule keeps is written under the vocabulary's names as both `IMS:1000046` ("pixel
 size (x)") and `IMS:1000047` ("pixel size y"), same value and unit: the vocabulary defines

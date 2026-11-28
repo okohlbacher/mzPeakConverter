@@ -1221,8 +1221,7 @@ pub struct PixelSizeFix {
     pub mismatched: Vec<(String, String)>,
     /// What [`check_written_units`] found: the unit each mismatched param was written with.
     pub written_units: Vec<String>,
-    /// x and y both stated: the axes on which `value × count` is not the stated max dimension.
-    /// Reported only — which of the three the file has wrong is not decided, so nothing is changed.
+    /// Axis equations that do not fit and extent unit disagreements with no geometry to resolve them.
     pub extent_mismatches: Vec<String>,
     pub detail: String,
 }
@@ -1239,38 +1238,64 @@ fn approx(a: f64, b: f64) -> bool {
     a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-6 * a.abs().max(b.abs()).max(1.0)
 }
 
-/// Interpret the same equation across the stated unit alternatives. A tie
-/// between area and length at the same physical size keeps the area reading.
+struct ExtentEquation<'a> {
+    count: f64,
+    value: f64,
+    units: &'a [Reading],
+}
+
+#[derive(Clone, Copy)]
+struct GeometryMatch {
+    pixel: Reading,
+    extent: Reading,
+    other_extent: Option<Reading>,
+    square_root: bool,
+    dimension_tie: bool,
+}
+
+/// Find one physical interpretation satisfying each available axis equation.
+/// At the same physical size the established square-root computation wins.
 fn match_pixel_geometry(
-    value: f64, count: f64, extent: f64, pixels: &[Reading], extents: &[Reading], allow_area: bool,
-) -> Result<Option<(Reading, Reading, bool, bool)>, ()> {
-    let mut first: Option<(f64, f64, (Reading, Reading, bool))> = None;
-    let mut dimension_tie = false;
+    value: f64, pixels: &[Reading], axis: ExtentEquation<'_>,
+    other: Option<ExtentEquation<'_>>, allow_area: bool,
+) -> Result<Option<GeometryMatch>, ()> {
+    let mut first: Option<([f64; 3], GeometryMatch)> = None;
     let same_size = |a: f64, b: f64| (a - b).abs() <= 8.0 * f64::EPSILON * a.abs().max(b.abs());
-    for &er in extents {
-        let extent_um = extent * er.size;
-        for &pr in pixels {
-            let area = allow_area && approx(value.sqrt() * pr.size * count, extent_um);
-            let pixel_um = if area { value.sqrt() } else { value } * pr.size;
-            if !approx(pixel_um * count, extent_um) {
-                continue;
-            }
-            // At equal physical size both computations may fit even with the same unit.
-            dimension_tie |= area && same_size(value.sqrt() * pr.size, value * pr.size);
-            if let Some((old_pixel, old_extent, (_, _, old_area))) = first {
-                if !same_size(pixel_um, old_pixel) || !same_size(extent_um, old_extent) {
-                    return Err(());
+    let modes: &[bool] = if allow_area { &[true, false] } else { &[false] };
+    for &square_root in modes {
+        for &pixel in pixels {
+            let pixel_um = if square_root { value.sqrt() } else { value } * pixel.size;
+            for &extent in axis.units {
+                let extent_um = axis.value * extent.size;
+                if !approx(pixel_um * axis.count, extent_um) {
+                    continue;
                 }
-                dimension_tie |= area != old_area;
-                if area && !old_area {
-                    first = Some((pixel_um, extent_um, (er, pr, area)));
+                let other_units = other.iter().flat_map(|axis| axis.units.iter().copied().map(Some))
+                    .chain(other.is_none().then_some(None));
+                for other_extent in other_units {
+                    let mut other_um = 0.0;
+                    if let (Some(axis), Some(unit)) = (&other, other_extent) {
+                        other_um = axis.value * unit.size;
+                        if !approx(pixel_um * axis.count, other_um) {
+                            continue;
+                        }
+                    }
+                    let physical = [pixel_um, extent_um, other_um];
+                    if let Some((earlier, prior)) = &mut first {
+                        if !physical.into_iter().zip(*earlier).all(|(a, b)| same_size(a, b)) {
+                            return Err(());
+                        }
+                        prior.dimension_tie |= square_root != prior.square_root;
+                    } else {
+                        first = Some((physical, GeometryMatch {
+                            pixel, extent, other_extent, square_root, dimension_tie: false,
+                        }));
+                    }
                 }
-            } else {
-                first = Some((pixel_um, extent_um, (er, pr, area)));
             }
         }
     }
-    Ok(first.map(|(_, _, (er, pr, area))| (er, pr, area, dimension_tie)))
+    Ok(first.map(|(_, matched)| matched))
 }
 
 /// Adjudicate physical geometry, then encode length units where the wire has no native unit.
@@ -1281,6 +1306,9 @@ fn checked_pixel_size_fix(s: &RawSettings) -> Result<Option<PixelSizeFix>> {
     for (_, acc) in AXES {
         let Some(raw) = get(acc) else { continue };
         let selected = selected_extents.iter().find(|(a, _)| a == acc).map(|(_, unit)| *unit);
+        if selected.is_none() && readings(raw).len() > 1 {
+            fix.extent_mismatches.push(format!("{acc}: extent unit labels could not be resolved by pixel geometry; source accession retained as the physical scale"));
+        }
         let unit = selected.map(str::to_owned).or_else(|| {
             raw.unit_accession.as_ref().filter(|u| length_unit(u).is_some()).cloned().or_else(|| written_unit(raw))
         });
@@ -1437,14 +1465,14 @@ fn adjudicate_pixel_size(s: &RawSettings) -> Option<(PixelSizeFix, SelectedExten
                 let extent_tries = readings(e);
                 let eu = extent_tries[0].unit;
                 let comparable = written_unit(p).is_none_or(|u| length_unit(&u).is_some());
-                let matched = match_pixel_geometry(v, count, extent, &tries, &extent_tries, false);
+                let matched = match_pixel_geometry(v, &tries, ExtentEquation { count, value: extent, units: &extent_tries }, None, false);
                 if !comparable {
                     write.push(as_stated);
                 } else if matched.is_err() {
                     dropped = Some(("x and y: pixel and extent admit multiple physical scales", format!(
                         "{acc}={v} and {}={extent} admit more than one physical pixel and extent scale at count {count}; both sizes dropped", e.accession
                     )));
-                } else if let Ok(Some((er, r, _, _))) = matched {
+                } else if let Ok(Some(GeometryMatch { pixel: r, extent: er, .. })) = matched {
                     if let Some(unit) = selected_extent_unit(er) {
                         selected_extents.push((e.accession.clone(), unit));
                     }
@@ -1490,12 +1518,11 @@ fn adjudicate_pixel_size(s: &RawSettings) -> Option<(PixelSizeFix, SelectedExten
             let Some(v) = num(acc).filter(|v| *v > 0.0) else {
                 return Some(fix("one value, not numeric", vec![DROPPED], vec![], format!("{acc}={:?}", p.value)));
             };
-            // Tested against its own axis's count and extent; the other axis's only when its own
-            // states none — pixels are square in every surveyed file that states both (review
-            // 2026-09-30 B17: x was tried first whatever the axis).
+            // A lone x supplies both sizes. Its interpretation must satisfy both axes where
+            // available. A lone y keeps its original own-axis-first fallback and supplies y only.
             let axes = if acc == PIXEL_X { AXES } else { [AXES[1], AXES[0]] };
-            let tested = axes.into_iter().find_map(testable);
-            let Some((count, extent, e)) = tested else {
+            let mut available = axes.into_iter().filter_map(testable);
+            let Some((count, extent, e)) = available.next() else {
                 // Nothing was tested: its own case, and the detail names what the header lacks (it
                 // said "no pixel count and max dimension" of a header stating both counts).
                 let counted = AXES.iter().any(|a| num(a.0).is_some_and(|v| v > 0.0));
@@ -1513,18 +1540,27 @@ fn adjudicate_pixel_size(s: &RawSettings) -> Option<(PixelSizeFix, SelectedExten
             // Conflicting label pairs must support one physical pixel and extent scale (D4).
             let tries = readings(p);
             let extent_tries = readings(e);
+            let secondary = if acc == PIXEL_X { available.next() } else { None };
+            let secondary_units = secondary.map(|(_, _, extent)| readings(extent));
+            let secondary_equation = secondary.zip(secondary_units.as_deref()).map(
+                |((count, value, _), units)| ExtentEquation { count, value, units },
+            );
             // What a kept value is written as: itself, and — a lone x — the same value as y. The
             // vocabulary gives `IMS:1000046` that meaning when no `IMS:1000047` is stated, so the
             // y states nothing new and declares nothing; a lone y says nothing about x.
             let kept = |v: f64, um: bool| if acc == PIXEL_X { vec![(PIXEL_X, v, um), (PIXEL_Y, v, um)] } else { vec![(PIXEL_Y, v, um)] };
             let also_y = if acc == PIXEL_X { "; also written as IMS:1000047, which the vocabulary's IMS:1000046 gives when none is stated" } else { "" };
             // `(reading, as an area)` of the first reading that passes.
-            let passed = match match_pixel_geometry(v, count, extent, &tries, &extent_tries, true) {
+            let passed = match match_pixel_geometry(v, &tries, ExtentEquation { count, value: extent, units: &extent_tries }, secondary_equation, true) {
                 Ok(passed) => passed,
                 Err(()) => return Some(fix("one value: pixel and extent admit multiple physical scales", vec![DROPPED], vec![],
-                    format!("{acc}={v} and {}={extent} admit more than one physical pixel and extent scale at count {count}; size dropped", e.accession))),
+                    format!("{acc}={v} admits more than one physical pixel and extent scale across the available axes; size dropped"))),
             };
-            let Some((er, r, area, dimension_tie)) = passed else {
+            let Some(GeometryMatch { pixel: r, extent: er, other_extent, square_root: area, dimension_tie }) = passed else {
+                if let Some((other_count, other_extent, other)) = secondary {
+                    return Some(fix("one value: no square pixel size fits both extents", vec![DROPPED], vec![],
+                        format!("{acc}={v} cannot account for {}={extent} at count {count} and {}={other_extent} at count {other_count}; size dropped", e.accession, other.accession)));
+                }
                 let eu = extent_tries[0].unit;
                 let note = assumed_length_note([(p, tries[0]), (e, extent_tries[0])]);
                 let both = if tries.len() > 1 { format!("; neither as {} (the unit name) nor as {} (the unit accession)", tries[0].unit, tries[1].unit) } else { String::new() };
@@ -1578,8 +1614,16 @@ fn adjudicate_pixel_size(s: &RawSettings) -> Option<(PixelSizeFix, SelectedExten
                 f.case = "one value: area and length give the same physical size";
                 f.detail.push_str(" Both area and length give the same physical size. The square-root calculation was retained. The source dimension is undetermined.");
             }
-            let extent = selected_extent_unit(er).map(|unit| (e.accession.clone(), unit));
-            Some((f, extent.into_iter().collect()))
+            let mut selected: SelectedExtents = selected_extent_unit(er)
+                .map(|unit| (e.accession.clone(), unit)).into_iter().collect();
+            if let Some(((other_count, other_value, other), unit)) = secondary.zip(other_extent) {
+                if let Some(accession) = selected_extent_unit(unit) {
+                    selected.push((other.accession.clone(), accession));
+                }
+                f.detail.push_str(&format!("; also fits {}={other_value} {} at count {other_count}{}", other.accession,
+                    unit.unit, if unit.assumed { " (micrometre assumed)" } else { "" }));
+            }
+            Some((f, selected))
         }
     }
 }
