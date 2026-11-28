@@ -10,7 +10,7 @@
 > production tool yet** — the output layout and semantics may change as the
 > specification evolves.
 
-The 0.19.0-rc.11 release candidate targets HUPO-PSI mzPeak 0.9 Draft 6. The conformance report identifies the exact draft, verified acquisition types, independent-reader results and outstanding interoperability issues. [Draft 6 review](docs/DRAFT6-RESULTS.md) · [Conformance plan and reproduction commands](docs/DRAFT6-CONFORMANCE.md) · [Dependency review](docs/DEPENDENCY-REVIEW.md) · [Historical examples and benchmarks](docs/LOCAL-EXAMPLES.md)
+The 0.19.0-rc.12 release candidate targets HUPO-PSI mzPeak 0.9 Draft 6. It updates the Thermo RAW reader and native SDK loader. The conformance report identifies the verified acquisition types, independent-reader results and outstanding interoperability issues. [Draft 6 review](docs/DRAFT6-RESULTS.md) · [Conformance plan and reproduction commands](docs/DRAFT6-CONFORMANCE.md) · [Dependency review](docs/DEPENDENCY-REVIEW.md) · [Historical examples and benchmarks](docs/LOCAL-EXAMPLES.md)
 
 A unified converter from mass-spectrometry formats to the **mzPeak** format
 (HUPO-PSI, v0.9). It reads via [`mzdata`](https://github.com/mobiusklein/mzdata)

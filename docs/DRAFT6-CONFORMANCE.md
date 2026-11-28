@@ -96,6 +96,8 @@ incorrect ancestry. For a declared imaging profile, the checker reads the scan p
 | --- | --- |
 | [PSI-MS 4.2.18](https://raw.githubusercontent.com/HUPO-PSI/psi-ms-CV/v4.2.18/psi-ms.obo) | `dc44e4de316d35f1ad62d018b921647c08ba9c36b5aae8cb970d733cd174a221` |
 | [Units of Measurement 2026-01-16](https://purl.obolibrary.org/obo/uo/releases/2026-01-16/uo.obo) | `a9d9fe43416f1fc8e07dc9c1cf968443f317cc0bc2f0a9c28f53505853898815` |
+| [Units of Measurement 2026-10-12](https://purl.obolibrary.org/obo/uo/releases/2026-10-12/uo.obo), additional RC12 compatibility check | `ade7be5a515551d3d653bda8ad256563df322e83c96b41da4f848e8a470c2846` |
+| [Imaging MS 1.1.0 at `2c28b05`](https://raw.githubusercontent.com/imzML/imzML/2c28b05ca297430303627d8c7d192cac1a2b1374/imagingMS.obo) | `17ffe976d212ee434e31e77a4b21b5b40788105bcacab336115c0a2ace42827d` |
 | [Converter MZP 0.2.0](https://raw.githubusercontent.com/okohlbacher/mzPeakConverter/mzp-cv-0.2.0/cv/mzpeak.obo) | `8becada8856f82ed35e0d8c439c5032eea9e5d635c021fb16dc9b4a1a81a96c5` |
 
 ```sh

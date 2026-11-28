@@ -63,12 +63,16 @@ jobs:
           MZPEAK_SPEC=mzpeak-draft6 MZPEAK_CONVERT=./target/release/mzpeak-convert python -m unittest discover -s tests -p 'test_*draft6*.py'
           python tests/zip_finalization.py ./target/release/mzpeak-convert
           curl -fsSL --retry 3 https://raw.githubusercontent.com/HUPO-PSI/psi-ms-CV/v4.2.18/psi-ms.obo -o psi-ms.obo
-          curl -fsSL --retry 3 https://purl.obolibrary.org/obo/uo/releases/2026-01-16/uo.obo -o uo.obo
+          curl -fsSL --retry 3 https://purl.obolibrary.org/obo/uo/releases/2026-01-16/uo.obo -o uo-declared.obo
+          curl -fsSL --retry 3 https://purl.obolibrary.org/obo/uo/releases/2026-10-12/uo.obo -o uo-current.obo
           curl -fsSL --retry 3 https://raw.githubusercontent.com/imzML/imzML/2c28b05ca297430303627d8c7d192cac1a2b1374/imagingMS.obo -o imagingMS.obo
           echo 'dc44e4de316d35f1ad62d018b921647c08ba9c36b5aae8cb970d733cd174a221  psi-ms.obo' | sha256sum -c -
-          echo 'a9d9fe43416f1fc8e07dc9c1cf968443f317cc0bc2f0a9c28f53505853898815  uo.obo' | sha256sum -c -
+          echo 'a9d9fe43416f1fc8e07dc9c1cf968443f317cc0bc2f0a9c28f53505853898815  uo-declared.obo' | sha256sum -c -
+          echo 'ade7be5a515551d3d653bda8ad256563df322e83c96b41da4f848e8a470c2846  uo-current.obo' | sha256sum -c -
           echo '17ffe976d212ee434e31e77a4b21b5b40788105bcacab336115c0a2ace42827d  imagingMS.obo' | sha256sum -c -
-          python tools/check_draft6.py --deep-signal --spec mzpeak-draft6 --obo psi-ms.obo --obo uo.obo --obo cv/mzpeak.obo --obo imagingMS.obo out.mzpeak point.mzpeak imaging.mzpeak
+          for units in uo-declared.obo uo-current.obo; do
+            python tools/check_draft6.py --deep-signal --spec mzpeak-draft6 --obo psi-ms.obo --obo "$units" --obo cv/mzpeak.obo --obo imagingMS.obo out.mzpeak point.mzpeak imaging.mzpeak
+          done
       # Real end-to-end test of the Bruker timsdata SDK path (--bruker-sdk) — Linux only (no macOS SDK).
       # Runs ONLY when the runner exposes libtimsdata.so + a sample .d via repo variables (github-hosted
       # runners lack the licensed SDK, so it is skipped there). Set repo variables TIMSDATA_LIB_DIR (dir
