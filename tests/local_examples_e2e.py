@@ -19,7 +19,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-from compare_lcd_native_mzml import NS, MZ_ARRAY, INTENSITY_ARRAY, decode_binary
+from compare_lcd_native_mzml import NS, MZ_ARRAY, INTENSITY_ARRAY, decode_binary, find_rotation
 
 WAVELENGTH_ARRAY = "MS:1000617"
 TIME_ARRAY = "MS:1000595"
@@ -82,19 +82,27 @@ def compare(expected, actual, mz_atol, match_ids=True):
             if kind not in source:
                 continue
             a, b = source[kind], export[kind]
+            n = min(a.size, b.size)
+            if kind == MZ_ARRAY and n:
+                finite = np.isfinite(a[:n]) & np.isfinite(b[:n])
+                if finite.any():
+                    residual = np.max(np.abs(a[:n][finite] - b[:n][finite]))
+                    counts["max_abs_mz_prefix_error"] = max(counts["max_abs_mz_prefix_error"], float(residual))
             if a.shape != b.shape:
                 counts[label + "_length_mismatch"] += 1
-                if kind == INTENSITY_ARRAY and min(a.size, b.size) >= 16:
-                    for shift in range(1, 9):
-                        n = min(a.size, b.size - shift)
-                        if np.array_equal(a[:n], b[shift:shift + n]):
-                            counts["rotated_intensities"] += 1
-                            break
-                continue
-            counts[label + "_points"] += a.size
-            ok = np.array_equal(a, b, equal_nan=True) if tol == 0 else np.allclose(a, b, rtol=0, atol=tol, equal_nan=True)
-            if not ok:
+                if b.size + 1 == a.size:
+                    counts[label + "_one_value_short"] += 1
+            else:
+                counts[label + "_points"] += a.size
+                ok = np.array_equal(a, b, equal_nan=True) if tol == 0 else np.allclose(a, b, rtol=0, atol=tol, equal_nan=True)
+                if ok:
+                    continue
                 counts[label + "_value_mismatch"] += 1
+            if kind == INTENSITY_ARRAY and n >= 16:
+                shift = find_rotation(b, a)
+                if shift is not None:
+                    counts["rotated_intensities"] += 1
+                    counts[f"rotation_shift_{shift}"] += 1
     return counts
 
 
@@ -236,8 +244,14 @@ def replay(case, path, converter, scratch, imaging_source, wavelength_source, na
         counts = compare(oracle, export, mz_atol=1e-6, match_ids=".from-mzml." in path.name)
         if case == "historical-archive":
             print(path.name, "stale-library negative oracle", dict(counts), flush=True)
-            if not counts["rotated_intensities"]:
-                raise ValueError(f"{path.name}: no captured intensity rotation")
+            if not counts["rotated_intensities"] or not counts["intensity_one_value_short"]:
+                raise ValueError(f"{path.name}: expected captured intensity rotation and clipping")
+            residual = counts["max_abs_mz_prefix_error"]
+            if ".pre-fix-0.9.0." in path.name:
+                if not 1e-6 < residual <= 5.1e-5:
+                    raise ValueError(f"{path.name}: unexpected coarse m/z residual {residual:.3g} Da")
+            elif not residual <= 1e-6:
+                raise ValueError(f"{path.name}: unexpected MassHigh m/z residual {residual:.3g} Da")
         else:
             require_equal(counts, path.name)
     else:
