@@ -4,6 +4,7 @@ from pathlib import Path
 import struct
 import tempfile
 import unittest
+import zlib
 
 from public_reader_e2e import compare, entities, file_hash, reusable_candidate
 
@@ -70,6 +71,28 @@ class PublicPrimary(unittest.TestCase):
             self.assertEqual(compare(row, changed)["identical_primary"], 0)
         mixed = self.parse("chromatogram", 2, time + pressure + flow + array("MS:1000515", [1, 2]))
         self.assertEqual(len(next(iter(mixed.values()))[1]), 4)
+
+    def test_numeric_wire_encodings_fail_closed(self):
+        time = array("MS:1000595", [1, 2])
+        payload = array("MS:1000821", [10, 20])
+
+        def with_terms(data, *terms):
+            tags = "".join(f'<cvParam accession="{term}"/>' for term in terms)
+            return data.replace("<binary>", tags + "<binary>")
+
+        for terms in (("MS:1002312",), ("MS:1002748", "MS:1000574"),
+                      ("MS:1003782",), ("MS:1002841",), ("IMS:1000104",),
+                      ("MS:1000574", "MS:1000576")):
+            with self.subTest(terms=terms), self.assertRaisesRegex(ValueError, "binary compression/storage"):
+                self.parse("chromatogram", 2, time + with_terms(payload, *terms))
+        with self.assertRaisesRegex(ValueError, "binary compression/storage"):
+            self.parse("spectrum", 2, array("MS:1000514", [1, 2])
+                       + with_terms(array("MS:1000515", [10, 20]), "MS:1003088"))
+        raw = struct.pack("<2d", 10, 20)
+        compressed = with_terms(payload, "MS:1000574").replace(base64.b64encode(raw).decode(),
+                         base64.b64encode(zlib.compress(raw)).decode())
+        plain = self.parse("chromatogram", 2, time + with_terms(payload, "MS:1000576"))
+        self.assertEqual(compare(plain, self.parse("chromatogram", 2, time + compressed))["identical_primary"], 1)
 
     def test_ascii_telemetry_keeps_string_boundaries(self):
         time = array("MS:1000595", [1, 2])

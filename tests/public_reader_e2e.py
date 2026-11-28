@@ -28,6 +28,17 @@ TYPES = {"MS:1000521": "<f4", "MS:1000523": "<f8", "MS:1000519": "<i4", "MS:1000
 ASCII = "MS:1001479"
 TELEMETRY = {"MS:1000820", "MS:1000821", "MS:1000822", "MS:1000786"}
 PRIMARY = {"MS:1000514", "MS:1000515", "MS:1000595", "MS:1000617"}
+UNSUPPORTED_WIRE_ENCODING = {
+    "MS:1000572",  # Binary data compression type, without a concrete codec
+    "MS:1002312", "MS:1002313", "MS:1002314",  # Numpress
+    "MS:1002746", "MS:1002747", "MS:1002748",  # Numpress with zlib
+    "MS:1003088", "MS:1003089", "MS:1003090",  # Truncation/prediction with zlib
+    "MS:1003780", "MS:1003781", "MS:1003782",  # Zstandard
+    "MS:1003783", "MS:1003784", "MS:1003785",  # Numpress with Zstandard
+    "MS:1003826",  # Coordinate grid
+    "MS:1002840", "MS:1002841", "MS:1002842", "MS:1002843",  # External mzMLb data
+    "IMS:1000101", "IMS:1000102", "IMS:1000103", "IMS:1000104",  # External imzML data
+}
 
 
 def signature(values):
@@ -88,6 +99,8 @@ def entities(path):
                 unit, name = terms[kind]
                 length = int(array.get("arrayLength", declared))
                 telemetry = kind in TELEMETRY
+                if UNSUPPORTED_WIRE_ENCODING.intersection(terms) or {"MS:1000574", "MS:1000576"} <= terms.keys():
+                    raise ValueError(f"unsupported or ambiguous binary compression/storage in {key}: {sorted(terms)}")
                 raw = base64.b64decode(array.findtext(NS + "binary") or "")
                 if "MS:1000574" in terms and raw:
                     raw = zlib.decompress(raw)
@@ -180,7 +193,7 @@ def extractor_sha256():
     """Identify the code and vocabulary used to fingerprint decoded measurements."""
     extractor = (inspect.getsource(entities) + inspect.getsource(validate_primary)
                  + inspect.getsource(signature) + repr(sorted(TYPES.items())) + repr(sorted(PRIMARY))
-                 + repr(sorted(TELEMETRY)) + ASCII)
+                 + repr(sorted(TELEMETRY)) + ASCII + repr(sorted(UNSUPPORTED_WIRE_ENCODING)))
     return hashlib.sha256(extractor.encode()).hexdigest()
 
 
