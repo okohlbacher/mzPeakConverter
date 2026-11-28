@@ -5,7 +5,7 @@ import struct
 import tempfile
 import unittest
 
-from public_reader_e2e import compare, entities
+from public_reader_e2e import compare, entities, file_hash, reusable_candidate
 
 
 def array(role, values, unit="", grouped=False):
@@ -55,3 +55,26 @@ class PublicPrimary(unittest.TestCase):
         self.assertEqual(compare(seconds, minutes)["identical_primary"], 1)
         empty = self.parse("chromatogram", 0, "")
         self.assertEqual(compare(empty, empty)["identical_primary"], 1)
+
+
+
+class CandidateReceipt(unittest.TestCase):
+    def test_known_source_binary_options_and_bytes_allow_comparison_rerun(self):
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "candidate.mzML"
+            output.write_bytes(b"finished candidate export")
+            options = ["--force", "--no-chromatograms"]
+            before = {"input_sha256": "source", "binary_sha256": "candidate",
+                      "harness_sha256": "old harness", "candidate_exit": 0,
+                      "candidate_options": options, "candidate_mzml_sha256": file_hash(output)}
+            result = {**before, "harness_sha256": "new harness", "openms_sha256": "new oracle"}
+            self.assertTrue(reusable_candidate(before, result, output, options, None))
+            self.assertFalse(reusable_candidate(before, result, output, ["--force"], None))
+            for key in ("input_sha256", "binary_sha256"):
+                self.assertFalse(reusable_candidate(before, {**result, key: "changed"}, output,
+                                                    options, None))
+            del before["candidate_options"]
+            self.assertFalse(reusable_candidate(before, result, output, options, None))
+            self.assertTrue(reusable_candidate(before, result, output, options, "old harness"))
+            output.write_bytes(b"changed candidate export")
+            self.assertFalse(reusable_candidate(before, result, output, options, "old harness"))

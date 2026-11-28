@@ -189,6 +189,21 @@ def openms_reference(source, dest, tool, input_sha, tool_sha):
         return 0, export_sha
 
 
+def reusable_candidate(previous, result, output, options, legacy_harness_sha):
+    """Verify a candidate export separately from the comparison that consumed it."""
+    if previous.get("candidate_exit") != 0 or not output.is_file():
+        return False
+    if any(previous.get(key) != result[key] for key in ("input_sha256", "binary_sha256")):
+        return False
+    if "candidate_options" in previous:
+        if previous["candidate_options"] != options:
+            return False
+    elif legacy_harness_sha is None or previous.get("harness_sha256") != legacy_harness_sha:
+        return False
+    expected = previous.get("candidate_mzml_sha256")
+    return bool(expected and expected == file_hash(output))
+
+
 def check(path, *, args, sha, tool, tool_sha):
     rel = path.relative_to(args.corpus)
     dest = args.work / rel.with_suffix("")
@@ -203,18 +218,23 @@ def check(path, *, args, sha, tool, tool_sha):
         status, ref_sha = openms_reference(path, dest, tool, input_sha, tool_sha)
         result.update(independent_exit=status, independent_mzml_sha256=ref_sha)
         if not args.prepare_reference:
-            if report.exists() and output.is_file() and not status:
-                old = json.loads(report.read_text())
-                if ("comparison" in old and "error" not in old
-                        and all(old.get(key) == value for key, value in result.items())
-                        and old.get("candidate_mzml_sha256") == file_hash(output)):
-                    return old
-            with (dest / "release-export.log").open("w") as log:
-                proc = subprocess.run([args.binary, path, "-o", output, "--force", "--no-chromatograms"],
-                                      stdout=log, stderr=subprocess.STDOUT)
-            result["candidate_exit"] = proc.returncode
-            if proc.returncode == 0:
-                result["candidate_mzml_sha256"] = file_hash(output)
+            options = ["--force", "--no-chromatograms"]
+            previous = json.loads(report.read_text()) if report.is_file() else {}
+            result["candidate_options"] = options
+            if reusable_candidate(previous, result, output, options,
+                                  args.reuse_candidate_from_harness):
+                if (not status and "comparison" in previous and "error" not in previous
+                        and all(previous.get(key) == value for key, value in result.items())):
+                    return previous
+                result.update(candidate_exit=0,
+                              candidate_mzml_sha256=previous["candidate_mzml_sha256"])
+            else:
+                with (dest / "release-export.log").open("w") as log:
+                    proc = subprocess.run([args.binary, path, "-o", output, *options],
+                                          stdout=log, stderr=subprocess.STDOUT)
+                result["candidate_exit"] = proc.returncode
+                if proc.returncode == 0:
+                    result["candidate_mzml_sha256"] = file_hash(output)
         if result.get("candidate_exit") or result["independent_exit"]:
             raise ValueError("one or both exports failed; see release-export.log and openms.log")
         reference_rows = reference_entities(reference, dest / "openms-primary.json.gz", ref_sha)
@@ -237,6 +257,9 @@ def main():
         parser.add_argument("--" + option, type=Path, required=True)
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--prepare-reference", action="store_true", help="cache independently decoded OpenMS signatures")
+    parser.add_argument("--reuse-candidate-from-harness", metavar="SHA256",
+                        help="allow older receipts without recorded options from a known harness "
+                             "whose candidate CLI options match this run")
     args = parser.parse_args()
     args.harness_sha = file_hash(Path(__file__))
     with args.binary.open("rb") as source:
