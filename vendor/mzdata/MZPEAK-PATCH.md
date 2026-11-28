@@ -10,6 +10,8 @@ The 0.68.0 reader replaced its spectrum and chromatogram element dispatch with a
 +    b"product" => MzMLParserState::Product,
 ```
 
+A separate, older mzML bug affected isolation windows defined through a referenceable parameter group. The group handler in `src/io/mzml/reader.rs` now routes `ProductIsolationWindow` to the same product handler used for inline parameters. The SRM integration fixture checks both Q1 and Q3 targets supplied through groups.
+
 The 0.68.0 path-based imzML reader also began propagating errors for absent sidecar UUID and checksum declarations. We retain those fields as optional in the imzML header parser. If a field is present the converter checks it, and metadata parsing, file opening and indexing still propagate I/O errors. See the retained diff in `src/io/imzml/reader.rs`.
 
 Remove the Cargo patch once an mzdata release restores these two tags and passes the converter's chromatogram and spectrum product round trips and imzML fidelity fixtures.

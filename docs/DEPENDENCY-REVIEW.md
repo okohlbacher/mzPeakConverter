@@ -1,6 +1,6 @@
 # Dependency review
 
-Upstream releases and Git revisions were checked on 2026-11-28. [The standalone reference provenance and test instructions](REFERENCE-VENDOR.md) record the source import at `d094bc2456a1035ee5ddb4b6c979e9e650b2509b`, which was the main-branch head at both the HUPO-PSI and historical `mobiusklein` repository URLs.
+Upstream releases and Git revisions were checked on 2026-11-28. The reference import used `d094bc2456a1035ee5ddb4b6c979e9e650b2509b`, which was the main-branch head at both the HUPO-PSI and historical `mobiusklein` repository URLs. [Reference provenance and test instructions](REFERENCE-VENDOR.md)
 
 ## Direct dependencies resolved by the converter
 
@@ -39,7 +39,7 @@ Versions come from the root `Cargo.lock`. Use `cargo tree --offline --locked --d
 | `zip` | 4.1.0 | 4.6.1 |
 | `zstd` | 0.12.4 | 0.13.6 |
 
-The Thermo spectrum and trailer readers now resolve to one `thermorawfilereader` 0.8.0 and one `dotnetrawfilereader-sys` 0.8.1. Previously the reader graph combined wrapper versions 0.7.2 and 0.8.0 with two independent .NET bundles. Disabling timsrust's unused miniTDF feature removed Arrow/Parquet 42.0.0. Converter and reference now share Arrow/Parquet 60.2.0. The standalone signature-verification example compiles with its optional CMS and Ed25519 dependencies. Its cryptographic status covers signature verification against the supplied key and leaves certificate-chain trust validation to a separate step.
+The Thermo spectrum and trailer readers now resolve to one `thermorawfilereader` 0.8.0 and one `dotnetrawfilereader-sys` 0.8.1. Previously the reader graph combined wrapper versions 0.7.2 and 0.8.0 with two independent .NET bundles. Disabling timsrust's unused miniTDF feature removed Arrow/Parquet 42.0.0. Converter and reference now share Arrow/Parquet 60.2.0. The standalone signature-verification example compiles with CMS 0.2.3, ed25519 3.0.0, ed25519-dalek 3.0.0 and const-oid 0.9.6 from the standalone lock. Its cryptographic status covers signature verification against the supplied key and leaves certificate-chain trust validation to a separate step.
 
 ## Version decisions
 
@@ -53,7 +53,7 @@ The Thermo spectrum and trailer readers now resolve to one `thermorawfilereader`
 
 The releases API lists 0.68.0 as the latest stable mzdata. The checked release points to `bc286f4fbcfc86945375c5699b440e98b28f17ae`, while the upstream main branch was `1c03a6f9710227e3d08ac188172fc3a54089bf2e`. The crates.io archive is the source of truth for the vendored release because its packaging metadata records a dirty checkout. [SHA-256 and local source changes](../vendor/mzdata/MZPEAK-PATCH.md)
 
-- The new mzML spectrum/chromatogram dispatch table omits `product` and `productList` in both the release and checked main branch. The local patch restores those mappings. mzML header metadata uses a separate dispatcher.
+- The new mzML spectrum/chromatogram dispatch table omits `product` and `productList` in both the release and checked main branch. The local patch restores those mappings. The group-reference handler also now reads the Q3 target from a product isolation window the same way it reads an inline value. mzML header metadata uses a separate dispatcher. [PSI mzML 1.1 schema](https://github.com/HUPO-PSI/mzML/blob/master/schema/schema_1.1/mzML1.1.0.xsd)
 - The new strict path-based imzML open started propagating missing sidecar checksum declarations as errors. Seven fidelity tests using historical imzML metadata exposed the change. The patch keeps UUID and checksum declarations optional, preserves them when present, and retains I/O and index error propagation. On a truncated sidecar the converter reports its length and the stated UUID even if the reader fails before the normal check.
 - `MassSpectrometryRun` gained native parameters. The reference adapter accepts legacy archive metadata with no parameter list, reads both default instrument field names, and transfers the new parameters in both directions. The existing pixel-size and scan-settings tests exercise mzML export from rewritten archives.
 - mzdata 0.68.0 corrected the indexed mzML SHA-1. The checksum test hashes the actual bytes through the opening checksum tag for both the original writer output and the converter-adjusted index.
@@ -61,6 +61,6 @@ The releases API lists 0.68.0 as the latest stable mzdata. The checked release p
 ## Verification
 
 - Rebuilt the baseline `8471874` converter immediately before testing it. Its 411 unit tests passed, with six fixture-dependent tests ignored. The pixel-size export, short-sidecar diagnostic, product decoding and checksum checks all passed at that baseline.
-- The combined refresh passed 478 tests on arm64 macOS using stable Rust. This includes 411 unit tests and integration suites for archive finalization, chromatograms, scan settings, spectrum products, fidelity, filtering and a real 48-spectrum Thermo RAW fixture. The Thermo test exercised spectra, trailer ordinals and the vendor status log through the installed .NET 11 runtime.
+- The combined refresh passed 702 tests on arm64 macOS using stable Rust with serial test execution, with 21 ignored. This includes 411 unit tests and integration suites for archive finalization, chromatograms, scan settings, spectrum products, fidelity, filtering and a real 48-spectrum Thermo RAW fixture. Focused follow-up checks passed for grouped SRM targets, legacy local acquisition clocks, and sidecars without a stated UUID or checksum. The Thermo test exercised spectra, trailer ordinals and the vendor status log through the installed .NET 11 runtime.
 - On arm64 macOS, Rust 1.88.0 passed the locked root `cargo check --tests` and standalone `cargo check --all-targets --features verification,thermo`. Locked `cargo metadata --filter-platform` found no declared Rust requirement above 1.88 for arm64 macOS, x86-64 Linux and x86-64 Windows. This platform metadata check confirms dependency resolution. The runtime checks in this review ran on macOS.
 - `tests/zip_finalization.py` exercised three write limits through the CLI, including a central-directory write failure. Each invocation returned an error, preserved the previous archive byte-for-byte and removed its temporary output.

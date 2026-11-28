@@ -836,6 +836,9 @@ impl<
             MzMLParserState::IsolationWindow => {
                 self.fill_isolation_window(param);
             }
+            MzMLParserState::ProductIsolationWindow => {
+                self.fill_product_isolation_window(param);
+            }
             MzMLParserState::SelectedIon | MzMLParserState::SelectedIonList => {
                 self.fill_selected_ion(param);
             }

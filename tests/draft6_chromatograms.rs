@@ -93,6 +93,18 @@ fn mzml_chromatogram_ids(text: &str) -> Vec<String> {
 fn an_srm_transition_keeps_its_q3_window_and_its_precursor_spectrum() {
     let dir = scratch("transition");
     let source = edited(&dir, "chrom-transition.mzML", TRANSITION);
+    let mut text = std::fs::read_to_string(&source).unwrap();
+    let mut groups = String::new();
+    for (id, value) in [("srm-q1", "456.69999999999999"), ("srm-q3", "678.89999999999998")] {
+        let target = text.find(&format!("value=\"{value}\"")).unwrap();
+        let start = text[..target].rfind("<cvParam ").unwrap();
+        let end = target + text[target..].find("/>").unwrap() + 2;
+        groups.push_str(&format!("<referenceableParamGroup id=\"{id}\">{}</referenceableParamGroup>", &text[start..end]));
+        text.replace_range(start..end, &format!("<referenceableParamGroupRef ref=\"{id}\"/>"));
+    }
+    text = text.replace(r#"<referenceableParamGroupList count="2">"#, r#"<referenceableParamGroupList count="4">"#);
+    text = text.replace("</referenceableParamGroupList>", &format!("{groups}</referenceableParamGroupList>"));
+    std::fs::write(&source, text).unwrap();
     let archive = dir.join("chrom-transition.mzpeak");
     mzpc(&source, &archive);
 
