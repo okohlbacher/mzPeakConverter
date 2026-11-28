@@ -47,62 +47,63 @@ def entities(path):
     result = {}
     groups = {}
     tags = tuple(NS + name for name in ("referenceableParamGroup", "spectrum", "chromatogram"))
-    for _, node in etree.iterparse(str(path), tag=tags, huge_tree=True):
-        if node.tag == NS + "referenceableParamGroup":
-            name = node.get("id")
-            if name in groups:
-                raise ValueError(f"duplicate referenceableParamGroup {name!r}")
-            groups[name] = {c.get("accession"): c.get("unitAccession") for c in node.iter(NS + "cvParam")}
-            node.clear()
-            continue
-        key = (node.tag.split("}")[-1], node.get("id"))
-        if key in result:
-            raise ValueError(f"duplicate entity {key}")
-        arrays = {}
-        for array in node.iter(NS + "binaryDataArray"):
-            terms = {}
-            for ref in array.findall(NS + "referenceableParamGroupRef"):
-                name = ref.get("ref")
-                if name not in groups:
-                    raise ValueError(f"unknown referenceableParamGroup {name!r} in {key}")
-                terms.update(groups[name])
-            terms.update({c.get("accession"): c.get("unitAccession") for c in array.iter(NS + "cvParam")})
-            known = PRIMARY & terms.keys()
-            if not known:
+    with path.open("rb") as stream:
+        for _, node in etree.iterparse(stream, tag=tags, huge_tree=True):
+            if node.tag == NS + "referenceableParamGroup":
+                name = node.get("id")
+                if name in groups:
+                    raise ValueError(f"duplicate referenceableParamGroup {name!r}")
+                groups[name] = {c.get("accession"): c.get("unitAccession") for c in node.iter(NS + "cvParam")}
+                node.clear()
                 continue
-            dtypes = TYPES.keys() & terms.keys()
-            if len(known) != 1 or len(dtypes) != 1:
-                raise ValueError(f"unsupported or ambiguous primary array descriptor in {key}: {sorted(terms)}")
-            kind, = known
-            dtype, = dtypes
-            raw = base64.b64decode(array.findtext(NS + "binary") or "")
-            if "MS:1000574" in terms and raw:
-                raw = zlib.decompress(raw)
-            x = np.frombuffer(raw, dtype=TYPES[dtype]).astype("<f8", copy=False)
-            if kind == "MS:1000595":
-                divisor = {"UO:0000010": 60, "UO:0000028": 60000, "UO:0000031": 1, None: 1}.get(terms[kind])
-                if divisor is None:
-                    raise ValueError(f"unsupported primary time unit {terms[kind]} in {key}")
-                x = x / divisor
-            # MS peak intensities exposed by OpenMS use single precision.
-            if kind == "MS:1000515":
-                x = x.astype("<f4")
-            if kind in arrays:
-                raise ValueError(f"duplicate primary array in {key}: {kind}")
-            arrays[kind] = x
-        declared = int(node.get("defaultArrayLength"))
-        validate_primary(key, declared, {term: len(x) for term, x in arrays.items()})
-        intensity = arrays.get("MS:1000515")
-        nonzero = intensity != 0 if intensity is not None else None
-        fingerprints = {}
-        for kind, x in arrays.items():
-            whole = signature(x)
-            positive = signature(x[nonzero]) if nonzero is not None and len(x) == len(nonzero) else whole
-            fingerprints[kind] = (whole, positive)
-        result[key] = declared, fingerprints
-        node.clear()
-        while node.getprevious() is not None:
-            del node.getparent()[0]
+            key = (node.tag.split("}")[-1], node.get("id"))
+            if key in result:
+                raise ValueError(f"duplicate entity {key}")
+            arrays = {}
+            for array in node.iter(NS + "binaryDataArray"):
+                terms = {}
+                for ref in array.findall(NS + "referenceableParamGroupRef"):
+                    name = ref.get("ref")
+                    if name not in groups:
+                        raise ValueError(f"unknown referenceableParamGroup {name!r} in {key}")
+                    terms.update(groups[name])
+                terms.update({c.get("accession"): c.get("unitAccession") for c in array.iter(NS + "cvParam")})
+                known = PRIMARY & terms.keys()
+                if not known:
+                    continue
+                dtypes = TYPES.keys() & terms.keys()
+                if len(known) != 1 or len(dtypes) != 1:
+                    raise ValueError(f"unsupported or ambiguous primary array descriptor in {key}: {sorted(terms)}")
+                kind, = known
+                dtype, = dtypes
+                raw = base64.b64decode(array.findtext(NS + "binary") or "")
+                if "MS:1000574" in terms and raw:
+                    raw = zlib.decompress(raw)
+                x = np.frombuffer(raw, dtype=TYPES[dtype]).astype("<f8", copy=False)
+                if kind == "MS:1000595":
+                    divisor = {"UO:0000010": 60, "UO:0000028": 60000, "UO:0000031": 1, None: 1}.get(terms[kind])
+                    if divisor is None:
+                        raise ValueError(f"unsupported primary time unit {terms[kind]} in {key}")
+                    x = x / divisor
+                # MS peak intensities exposed by OpenMS use single precision.
+                if kind == "MS:1000515":
+                    x = x.astype("<f4")
+                if kind in arrays:
+                    raise ValueError(f"duplicate primary array in {key}: {kind}")
+                arrays[kind] = x
+            declared = int(node.get("defaultArrayLength"))
+            validate_primary(key, declared, {term: len(x) for term, x in arrays.items()})
+            intensity = arrays.get("MS:1000515")
+            nonzero = intensity != 0 if intensity is not None else None
+            fingerprints = {}
+            for kind, x in arrays.items():
+                whole = signature(x)
+                positive = signature(x[nonzero]) if nonzero is not None and len(x) == len(nonzero) else whole
+                fingerprints[kind] = (whole, positive)
+            result[key] = declared, fingerprints
+            node.clear()
+            while node.getprevious() is not None:
+                del node.getparent()[0]
     return result
 
 
