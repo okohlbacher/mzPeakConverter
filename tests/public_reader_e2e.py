@@ -1,7 +1,7 @@
 """Compare two independent mzPeak readers on a directory of public archives.
 
 The mirror's OpenMS tools.json supplies the executable and runtime environment.
-Existing OpenMS exports may be reused if their per-case log records success.
+OpenMS exports are reusable when their input, executable, invocation and output digests match.
 An archive's result contains strict comparisons and separate measurements for
 empty-array representation and for nonzero primary signal. The latter two do
 not change the strict measurement.
@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 import zlib
 
 from lxml import etree
@@ -103,11 +104,10 @@ def file_hash(path):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
-def reference_entities(path, cache):
+def reference_entities(path, cache, export_sha=None):
     # Pin the extraction code as well as the actual local reference export.
-    stat = path.stat()
     extractor = inspect.getsource(entities) + inspect.getsource(signature) + repr(sorted(TYPES.items())) + repr(sorted(PRIMARY))
-    key = [hashlib.sha256(extractor.encode()).hexdigest(), stat.st_size, stat.st_mtime_ns]
+    key = [hashlib.sha256(extractor.encode()).hexdigest(), export_sha or file_hash(path)]
     if cache.exists():
         with gzip.open(cache, "rt") as source:
             saved = json.load(source)
@@ -122,40 +122,63 @@ def reference_entities(path, cache):
     return rows
 
 
+def openms_reference(source, dest, tool, input_sha, tool_sha):
+    reference = dest / "independent.mzML"
+    receipt = dest / "openms-provenance.json"
+    invocation = {"input_sha256": input_sha, "openms_sha256": tool_sha,
+                  "options": ["-threads", "2"], "environment": tool.get("env", {})}
+    if receipt.is_file() and reference.is_file():
+        saved = json.loads(receipt.read_text())
+        if all(saved.get(key) == value for key, value in invocation.items()):
+            export_sha = file_hash(reference)
+            if export_sha == saved.get("export_sha256"):
+                return 0, export_sha
+    # Stage the export separately. An older work directory may link to a shared reference.
+    with tempfile.TemporaryDirectory(dir=dest) as directory:
+        staged = Path(directory) / reference.name
+        with (dest / "openms.log").open("w") as log:
+            proc = subprocess.run([tool["path"], "-in", source, "-out", staged, *invocation["options"]],
+                                  env={**os.environ, **invocation["environment"]},
+                                  stdout=log, stderr=subprocess.STDOUT)
+        if proc.returncode:
+            return proc.returncode, None
+        export_sha = file_hash(staged)
+        staged.replace(reference)
+        staged_receipt = Path(directory) / receipt.name
+        staged_receipt.write_text(json.dumps({**invocation, "export_sha256": export_sha}, indent=2) + "\n")
+        staged_receipt.replace(receipt)
+        return 0, export_sha
+
+
 def check(path, *, args, sha, tool, tool_sha):
     rel = path.relative_to(args.corpus)
     dest = args.work / rel.with_suffix("")
     dest.mkdir(parents=True, exist_ok=True)
     report = dest / "public-result.json"
     input_sha = file_hash(path)
-    if report.exists() and not args.prepare_reference:
-        old = json.loads(report.read_text())
-        if old.get("input_sha256") == input_sha and old.get("binary_sha256") == sha and old.get("harness_sha256") == args.harness_sha and old.get("openms_sha256") == tool_sha and "comparison" in old:
-            return old
     result = {"file": str(rel), "bytes": path.stat().st_size, "input_sha256": input_sha,
               "binary_sha256": sha, "openms_sha256": tool_sha, "harness_sha256": args.harness_sha}
     try:
         output = dest / "release.mzML"
-        if not args.prepare_reference:
-            with (dest / "release-export.log").open("w") as log:
-                status = subprocess.run([args.binary, path, "-o", output, "--force", "--no-chromatograms"], stdout=log, stderr=subprocess.STDOUT)
-            result["candidate_exit"] = status.returncode
         reference = dest / "independent.mzML"
-        legacy = dest / "result.json"
-        reusable = legacy.exists() and json.loads(legacy.read_text()).get("openms") == 0
-        executable = tool["path"]
-        if not (reference.exists() and (reusable or (dest / "openms.ok").exists())):
-            with (dest / "openms.log").open("w") as log:
-                status = subprocess.run([executable, "-in", path, "-out", reference, "-threads", "2"],
-                                        env={**os.environ, **tool.get("env", {})}, stdout=log, stderr=subprocess.STDOUT)
-            result["independent_exit"] = status.returncode
-            if status.returncode == 0:
-                (dest / "openms.ok").touch()
-        else:
-            result["independent_exit"] = 0
+        status, ref_sha = openms_reference(path, dest, tool, input_sha, tool_sha)
+        result.update(independent_exit=status, independent_mzml_sha256=ref_sha)
+        if not args.prepare_reference:
+            if report.exists() and output.is_file() and not status:
+                old = json.loads(report.read_text())
+                if ("comparison" in old and "error" not in old
+                        and all(old.get(key) == value for key, value in result.items())
+                        and old.get("candidate_mzml_sha256") == file_hash(output)):
+                    return old
+            with (dest / "release-export.log").open("w") as log:
+                proc = subprocess.run([args.binary, path, "-o", output, "--force", "--no-chromatograms"],
+                                      stdout=log, stderr=subprocess.STDOUT)
+            result["candidate_exit"] = proc.returncode
+            if proc.returncode == 0:
+                result["candidate_mzml_sha256"] = file_hash(output)
         if result.get("candidate_exit") or result["independent_exit"]:
             raise ValueError("one or both exports failed; see release-export.log and openms.log")
-        reference_rows = reference_entities(reference, dest / "openms-primary.json.gz")
+        reference_rows = reference_entities(reference, dest / "openms-primary.json.gz", ref_sha)
         if not args.prepare_reference:
             comparison = compare(reference_rows, entities(output))
             result["comparison"] = comparison
