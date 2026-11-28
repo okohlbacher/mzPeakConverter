@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## [0.19.0-rc.9] — 2026-11-28
+## [0.19.0-rc.10] — 2026-11-28
 
 This release candidate targets [mzPeak 0.9 Draft 6](https://github.com/HUPO-PSI/mzPeak-specification/tree/d62f97c11f49eb1841149f390c56d49324c3e5d4).
 The on-disk format version stays at `0.9.0`.
@@ -12,6 +12,8 @@ The on-disk format version stays at `0.9.0`.
 - Refreshed the HUPO-PSI Rust reader/writer, mzdata, Thermo RAW bindings, ZIP and
   compression dependencies. The updated mzdata source restores product isolation and accepts
   historical imzML sidecars with implicit provenance. [Dependency review](docs/DEPENDENCY-REVIEW.md)
+- imzML import checks conflicting pixel-size units against the pixel count and physical extent,
+  and applies the supported interpretation consistently to the archive and exported metadata.
 - Restored calibrated Bruker TIMS isolation-window bounds after the upstream field change.
   Foreign time-series exports retain the canonical hertz and dalton unit accessions.
 - Added an opt-in intensity rounding step for direct mzML or mzML.gz conversion, together with

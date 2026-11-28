@@ -41,6 +41,18 @@ Versions come from the root `Cargo.lock`. Use `cargo tree --offline --locked --d
 
 The Thermo spectrum and trailer readers now resolve to one `thermorawfilereader` 0.8.0 and one `dotnetrawfilereader-sys` 0.8.1. Previously the reader graph combined wrapper versions 0.7.2 and 0.8.0 with two independent .NET bundles. Disabling timsrust's unused miniTDF feature removed Arrow/Parquet 42.0.0. Converter and reference now share Arrow/Parquet 60.2.0. The standalone signature-verification example compiles with CMS 0.2.3, ed25519 3.0.0, ed25519-dalek 3.0.0 and const-oid 0.9.6 from the standalone lock. Its cryptographic status covers signature verification against the supplied key and leaves certificate-chain trust validation to a separate step.
 
+## Independent implementations used for comparison
+
+The tested revisions matched their public default-branch heads on 2026-11-28. The release review distinguishes these comparison tools from the libraries linked into the converter.
+
+| Implementation | Revision or released version | Role in the review |
+|---|---|---|
+| [HUPO-PSI mzPeak](https://github.com/HUPO-PSI/mzPeak/tree/d094bc2456a1035ee5ddb4b6c979e9e650b2509b) | `d094bc2` | Vendored Rust base, independent unmodified Rust reader/writer, Python reference reader |
+| [mzPeak.NET](https://github.com/HUPO-PSI/mzPeak.NET/tree/a4c810f1a2acab508570f6c3a7047d91a5d5bc26) | `a4c810f` | Reads converter output and supplies independently written point and chunk archives |
+| [mzPeakJ](https://github.com/okohlbacher/mzPeakJ/tree/fb4724fb2b9fe4e552e4b4d4dddc4a594998d602) | 0.13.0, `fb4724f` | Reads mirror outputs and supplies plain and Numpress SLOF archives |
+| [OpenMS C++ mzpeak](https://github.com/OpenMS/mzpeak/tree/abba6126976cd260cb46fe41b6d4c082420a19d2) | `abba612` | Tests discovery and numerical interchange with the C++ implementation. The separate installed mirror FileConverter executable is identified by its own SHA-256 in each receipt |
+| [mzPeakValidator](https://github.com/okohlbacher/mzPeakValidator/releases/tag/v0.9.25) | 0.9.25, `6fa62da` | Runs both its released validation profile and a diagnostic overlay using the Draft 6 schemas and vocabularies |
+
 ## Version decisions
 
 - Arrow, Parquet, mzpeaks and TIFF were already on their latest stable releases. Arrow and Parquet stay matched across the converter and reference writer so that schema and batch types are shared.
