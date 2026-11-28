@@ -1299,9 +1299,11 @@ fn match_pixel_geometry(
 }
 
 /// Adjudicate physical geometry, then encode length units where the wire has no native unit.
-fn unrecognized_length_spelling(raw: &RawParam) -> Option<&str> {
+fn unrecognized_length_spelling<'a>(raw: &'a RawParam, unit: &str) -> Option<&'a str> {
     let name = raw.unit_name.as_deref()?;
-    (raw.unit_accession.is_none() && Unit::from_name(name) == Unit::Unknown).then_some(name)
+    let (canonical, _) = length_unit(unit)?;
+    (raw.unit_accession.is_none() && Unit::from_name(name) == Unit::Unknown
+        && normalized_unit_name(name) == canonical).then_some(name)
 }
 
 fn checked_pixel_size_fix(s: &RawSettings) -> Result<Option<PixelSizeFix>> {
@@ -1325,7 +1327,7 @@ fn checked_pixel_size_fix(s: &RawSettings) -> Result<Option<PixelSizeFix>> {
             fix.record_rescale(raw, acc, unit, value)?;
             fix.extent_units.push((acc.to_string(), Unit::Micrometer, Some(value)));
         } else {
-            let name_only = unrecognized_length_spelling(raw).filter(|_| length_unit(unit).is_some());
+            let name_only = unrecognized_length_spelling(raw, unit);
             if let Some(name) = name_only {
                 fix.written_units.push(format!("{acc}: source unit name {name:?}, written {unit}"));
             }
@@ -1342,7 +1344,7 @@ fn checked_pixel_size_fix(s: &RawSettings) -> Result<Option<PixelSizeFix>> {
         let Some(unit) = selected.clone() else { continue };
         let Some((_, scale)) = length_unit(&unit) else { continue };
         if typed_unit(&unit) != Unit::Unknown {
-            if let Some(name) = unrecognized_length_spelling(raw) {
+            if let Some(name) = unrecognized_length_spelling(raw, &unit) {
                 fix.written_units.push(format!("{acc}: source unit name {name:?}, written {unit}"));
             }
             continue;
@@ -2923,6 +2925,11 @@ mod tests {
             assert_eq!(length_unit(accession).unwrap().1, factor);
             assert_eq!(typed_unit(accession), supported);
         }
+
+        let named = RawParam { accession: PIXEL_X.into(), value: "1".into(), unit_accession: None, unit_name: Some("unknown length spelling".into()) };
+        assert_eq!(unrecognized_length_spelling(&named, "UO:0000017"), None);
+        let unknown_accession = RawParam { unit_accession: Some("UO:9999999".into()), unit_name: Some("µm".into()), ..named };
+        assert_eq!(unrecognized_length_spelling(&unknown_accession, "UO:0000017"), None);
 
         let opposite_reading = pixel_size_fix(&settings(&[
             (PIXEL_X, "1000000", Some(("UO:0000018", "micrometer"))),
