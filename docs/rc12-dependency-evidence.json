@@ -1,0 +1,358 @@
+{
+  "release": "0.19.0-rc.12",
+  "tested_source_commit": "60f91c0738f9899f95eef2727d977fb1cfcddcb0",
+  "specification_commit": "d62f97c11f49eb1841149f390c56d49324c3e5d4",
+  "rust_reference_commit": "d094bc2456a1035ee5ddb4b6c979e9e650b2509b",
+  "lock_sha256": {
+    "Cargo.lock": "7f4fbfbd32125eefb606bab32fa7c86501562ef9fcf26a64f87b81a37bb593f8",
+    "vendor/mzpeak_prototyping/Cargo.lock": "94a8e8b278cc5d39373541b005cace37c8b8c1c2c99e6ba91a188795531e971e"
+  },
+  "sbom": {
+    "sha256": "efb7d525dd8c8e8c5d56f27d012d223fb1ee32d3263b48405173c18a7f7704fd",
+    "dependency_components": 404
+  },
+  "macos_arm64": {
+    "binary_sha256": "bb200740e82a0f32320a3f00c3c5595d934afe581b838f32a23902d9e7f0dc32",
+    "regular": {
+      "passed": 716,
+      "ignored": 21
+    },
+    "supplementary": {
+      "passed": 21,
+      "ignored": 0
+    },
+    "supplementary_functions_returned_early_without_windows_lane_pairs": 2,
+    "thermo_regression": {
+      "passed": 1,
+      "ignored": 0
+    },
+    "rust_1_88_toolchain_receipt_sha256": "997e400d412806b683f43808a0cfcfa4ab99f5e6379a71c1b3abb79bb71d39a7",
+    "standalone_rust_1_88_tests_with_verification_and_thermo": {
+      "passed": 142,
+      "ignored": 0
+    },
+    "independent_python_tests": 85,
+    "zip_faults_with_destination_preserved": 3,
+    "uo_checks": {
+      "2026-01-16": {
+        "obo_sha256": "a9d9fe43416f1fc8e07dc9c1cf968443f317cc0bc2f0a9c28f53505853898815",
+        "passed": [
+          "out.mzpeak",
+          "point.mzpeak",
+          "imaging.mzpeak"
+        ]
+      },
+      "2026-10-12": {
+        "obo_sha256": "ade7be5a515551d3d653bda8ad256563df322e83c96b41da4f848e8a470c2846",
+        "passed": [
+          "out.mzpeak",
+          "point.mzpeak",
+          "imaging.mzpeak"
+        ]
+      }
+    },
+    "thermo": {
+      "source": "tests/data/small.RAW",
+      "source_sha1": "b43e9286b40e8b5dbc0dfa2e428495769ca96a96",
+      "source_sha256": "071f845dec57b5fe3a6023326acba6b179d03eae4a8e86dba416b8b50ec42e63",
+      "reference": "https://raw.githubusercontent.com/mobiusklein/mzdata/bc286f4fbcfc86945375c5699b440e98b28f17ae/test/data/small.mzML",
+      "reference_sha256": "2a1a777f762e4782a23a242b6dcafe1107c6cb76ed8d14ac086edb06f4de517a",
+      "spectra_compared_to_reference": 48,
+      "matched_fields": [
+        "id",
+        "ms_level"
+      ],
+      "facets": {
+        "chromatograms_data.parquet": {
+          "rows": 96,
+          "arrow_values_and_fields_identical": true,
+          "physical_bytes_identical": false
+        },
+        "chromatograms_metadata.parquet": {
+          "rows": 2,
+          "arrow_values_and_fields_identical": true,
+          "physical_bytes_identical": true
+        },
+        "chromatograms_metadata_precursors.parquet": {
+          "rows": 0,
+          "arrow_values_and_fields_identical": true,
+          "physical_bytes_identical": true
+        },
+        "chromatograms_metadata_selected_ions.parquet": {
+          "rows": 0,
+          "arrow_values_and_fields_identical": true,
+          "physical_bytes_identical": true
+        },
+        "spectra_data.parquet": {
+          "rows": 488,
+          "arrow_values_and_fields_identical": true,
+          "physical_bytes_identical": true
+        },
+        "spectra_metadata.parquet": {
+          "rows": 48,
+          "arrow_values_and_fields_identical": true,
+          "physical_bytes_identical": false
+        },
+        "spectra_metadata_precursors.parquet": {
+          "rows": 34,
+          "arrow_values_and_fields_identical": true,
+          "physical_bytes_identical": false
+        },
+        "spectra_metadata_scans.parquet": {
+          "rows": 48,
+          "arrow_values_and_fields_identical": true,
+          "physical_bytes_identical": false
+        },
+        "spectra_metadata_selected_ions.parquet": {
+          "rows": 34,
+          "arrow_values_and_fields_identical": true,
+          "physical_bytes_identical": false
+        },
+        "spectra_peaks.parquet": {
+          "rows": 1051,
+          "arrow_values_and_fields_identical": true,
+          "physical_bytes_identical": true
+        },
+        "vendor_scan_trailers.parquet": {
+          "rows": 1248,
+          "arrow_values_and_fields_identical": true,
+          "physical_bytes_identical": true
+        },
+        "vendor_scan_trailers_wide.parquet": {
+          "rows": 48,
+          "arrow_values_and_fields_identical": true,
+          "physical_bytes_identical": true
+        },
+        "vendor_status_log.parquet": {
+          "rows": 3335,
+          "arrow_values_and_fields_identical": true,
+          "physical_bytes_identical": true
+        }
+      },
+      "release_archives_sha256": {
+        "rc11": "6d627ab41e05ee90d2c6bfdfe121891ca8c131f3a65344e1cfe0f1830135fea1",
+        "rc12": "dfb5b611a1a15afb0cb4f314a094203f1340191ac36d15c5517bf896918984a5"
+      }
+    },
+    "historical_fixture_replays": [
+      "Example_Processed.img.mzpeak",
+      "has_uv.mzpeak"
+    ],
+    "independent_rust_reader_comparison": [
+      {
+        "writer": "reference-point",
+        "archive_sha256": "13bb02be3a37836a969ce03c1f2e67253bcad9ebf8ca99232848e87f67ec627b",
+        "common_entities": 49,
+        "all_primary_arrays_and_ids_agree": true,
+        "all_roles_identical_to_independent_reader_entities": 48,
+        "all_entities_identical_to_rc11_candidate_export": true
+      },
+      {
+        "writer": "reference-basic",
+        "archive_sha256": "eb34fc13df777e3980cc32cce0456b0c5c0885f62623e2c04958bc0702fa7206",
+        "common_entities": 49,
+        "all_primary_arrays_and_ids_agree": true,
+        "all_roles_identical_to_independent_reader_entities": 48,
+        "all_entities_identical_to_rc11_candidate_export": true
+      },
+      {
+        "writer": "reference-delta",
+        "archive_sha256": "048358fe9d3d35a1e2210cb587750735ce803bc080426435bb11ecc128b9ac2a",
+        "common_entities": 49,
+        "all_primary_arrays_and_ids_agree": true,
+        "all_roles_identical_to_independent_reader_entities": 48,
+        "all_entities_identical_to_rc11_candidate_export": true
+      },
+      {
+        "writer": "reference-numpress",
+        "archive_sha256": "a26216130d78e004622eb475203007329963c197efd0814b9ff1d1b9e05f1e05",
+        "common_entities": 49,
+        "all_primary_arrays_and_ids_agree": true,
+        "all_roles_identical_to_independent_reader_entities": 48,
+        "all_entities_identical_to_rc11_candidate_export": true
+      },
+      {
+        "writer": "candidate-lossless",
+        "archive_sha256": "b83e75445aa118db26ef6e9cf7bac52e74dd66eaeca889471c9650d6c9241ad7",
+        "common_entities": 49,
+        "all_primary_arrays_and_ids_agree": true,
+        "all_roles_identical_to_independent_reader_entities": 49,
+        "all_entities_identical_to_rc11_candidate_export": true
+      },
+      {
+        "writer": "candidate-point",
+        "archive_sha256": "fc4b2d40bf88ec767a6671d20db25a4cc2b6599fad2853d88af13ac370792a73",
+        "common_entities": 49,
+        "all_primary_arrays_and_ids_agree": true,
+        "all_roles_identical_to_independent_reader_entities": 49,
+        "all_entities_identical_to_rc11_candidate_export": true
+      },
+      {
+        "writer": "candidate-default",
+        "archive_sha256": "73f2c046d86e10baebe4a90624f65a7aaf2550ee0a5b520fc81d5844312a0c00",
+        "common_entities": 49,
+        "all_primary_arrays_and_ids_agree": true,
+        "all_roles_identical_to_independent_reader_entities": 49,
+        "all_entities_identical_to_rc11_candidate_export": true
+      },
+      {
+        "writer": "candidate-nonumpress",
+        "archive_sha256": "625e2244498057c4d2484f83decd560c51af10985dd7d62213410280f90e3a7d",
+        "common_entities": 49,
+        "all_primary_arrays_and_ids_agree": true,
+        "all_roles_identical_to_independent_reader_entities": 49,
+        "all_entities_identical_to_rc11_candidate_export": true
+      }
+    ],
+    "extracted_package_thermo_raw_spectra_reopened": 48
+  },
+  "ibmi_linux_x86_64": {
+    "binary_sha256": "03883ee2c08e810299f6f9cef3770770be555d43789fb8aabcd0d747705e1031",
+    "rust_include_ignored_tests_passed": 748,
+    "standalone_thermo_tests_passed": 141,
+    "mirror_comparison_receipt_sha256": "8889347f94a925aaa027945fa62b04410734ce23047f18d790d7d5fed4ef6beb",
+    "successful_acquisitions_by_format": {
+      "mzml": 14,
+      "thermo": 12,
+      "tdf": 4
+    },
+    "expected_damaged_input": [
+      "PXD067072-thermo"
+    ],
+    "gates_passed": 90,
+    "identical_ordered_mzml_payload_and_indexes": {
+      "spectrum": 241677,
+      "chromatogram": 60
+    },
+    "archives": 90,
+    "parquet_members_with_different_physical_bytes_and_equal_arrow_fields_and_values": 450,
+    "sdk_comparison_receipts": {
+      "baf": {
+        "spectra": 344,
+        "receipt_sha256": "8936cbdba2621ed1952e34bd599e895523e0e44ab84150980baef7695128545f"
+      },
+      "tdf": {
+        "spectra": 6481,
+        "receipt_sha256": "4b17ee928cc7b5e631d96f3bdbbd4df2ee9d86a1464e2541f88c256401eaa954"
+      },
+      "tsf": {
+        "spectra": 276,
+        "receipt_sha256": "0c44be4981bf67a4206148e0d9c06bbe96eac1a2441534248f9a9c55d086f2f2"
+      }
+    },
+    "imported_independent_archives": [
+      {
+        "writer": "independent",
+        "input_sha256": "519bf5391b34aaeaf3a252023abdd8d0388ff463cd605b6ca75d66082f97fc72",
+        "mzml_entities_equal_to_rc11": 49
+      },
+      {
+        "writer": "independent-slof",
+        "input_sha256": "67b9934b70e44eebbc01a98900cf53105429800d2bf94cb8b8500562304142ef",
+        "mzml_entities_equal_to_rc11": 49
+      },
+      {
+        "writer": "net-point",
+        "input_sha256": "83fc0db1e88de505b011fc0245d453a694c4d33468f6b2be1589c6f8c8490193",
+        "mzml_entities_equal_to_rc11": 153
+      },
+      {
+        "writer": "net-chunked",
+        "input_sha256": "e90846ca51a46352849c2be952e60dccdb79263dabc6da454f1dfc5d99492b40",
+        "mzml_entities_equal_to_rc11": 153
+      }
+    ],
+    "java_reader": {
+      "revision": "fb4724fb2b9fe4e552e4b4d4dddc4a594998d602",
+      "jar_sha256": "b4d0a3557740f2086fc3658004378354d883eeb06044327dc6915e00ba1bf2f2",
+      "cases": [
+        {
+          "id": "PXD035126-mzml",
+          "fresh_mode": "lossless",
+          "spectra_matching": 2568,
+          "mz_intensity_pairs_matching": 713086
+        },
+        {
+          "id": "PXD079838-mzml",
+          "fresh_mode": "point",
+          "spectra_matching": 15687,
+          "mz_intensity_pairs_matching": 2314447
+        },
+        {
+          "id": "PXD071075-thermo",
+          "fresh_mode": "default",
+          "spectra_matching": 5481,
+          "mz_intensity_pairs_matching": 3897120
+        }
+      ]
+    },
+    "metadata_comparison": {
+      "verified_mzml_headers": 30,
+      "verified_archive_metadata_manifests": 90,
+      "allowed_normalization": [
+        "converter software version",
+        "filter tool version",
+        "verified source archive SHA-1",
+        "ordering of instrument configuration parameters"
+      ],
+      "receipt_sha256": "b846a47ad8e7b45bb2f121aa8b2c3927cff243a496337cc83b71d1f55b7c8ee3"
+    },
+    "maximum_glibc_symbol_version": "2.39",
+    "full_receipt_manifest_sha256": "feff282f96c85cf27d08c1952ae2ddd6c8e6d042df6f37fb446b77bd3f3f3a73"
+  },
+  "windows_x86_64": {
+    "binary_sha256": "23f31053b1a3ca0b8b482f08f0f5eed2d53998b1cdbb4c9b28d548b4d00436cd",
+    "regular_tests": {
+      "command": "cargo test --release --locked --no-fail-fast",
+      "passed": 720,
+      "failed": 0,
+      "ignored": 22,
+      "suites": 69,
+      "exit_status": 0
+    },
+    "thermo_mirror_expected_outcomes": 13,
+    "thermo_mirror_readable": 12,
+    "thermo_equal_to_rc11": {
+      "spectra": 81556,
+      "chromatograms": 24,
+      "mz_values": 85045108,
+      "intensity_values_including_traces": 85208220
+    },
+    "thermo_comparison_receipt_sha256": "69a39115a7e93fd6c5051c96d94e25b0ee6db247066b7b1d5bed5d7a8f73091a",
+    "independent_labsolutions_comparison": {
+      "ingestion": "Windows RC12 native reader",
+      "export_for_comparison": "macOS arm64 RC12",
+      "pairing": "acquisition ordinal",
+      "spectra": 43613,
+      "intensities_equal": 558129491,
+      "max_mz_error_da": 1.8742832708085189e-07,
+      "receipt_sha256": "acc21d3fe54f1e480aa4bc1e7a308d3695c52b0d8423896faf0cf6a55c5c0553"
+    },
+    "changed_parquet_tables_with_equal_decoded_values": 20,
+    "package_smoke_receipt_sha256": "af5257ff89a2efee32c69a8e3f0f4d516684de81c5681e6313f8e896bebbff2c",
+    "native_export_comparison": {
+      "receipt_sha256": "336ba8ddc6d1eedaa0d8986fa474ceaf404810a44a664f30dcc493c93da44a22",
+      "matching_decoded_counts_by_case": {
+        "Bruker-BAF": {
+          "MS:1000514": 27280673,
+          "MS:1000515": 27283293,
+          "spectrum": 1310,
+          "MS:1000595": 2620,
+          "chromatogram": 2
+        },
+        "Waters-MassLynx": {
+          "MS:1000514": 294594684,
+          "MS:1000515": 294596098,
+          "spectrum": 1389,
+          "MS:1000595": 1414,
+          "chromatogram": 2
+        }
+      }
+    }
+  },
+  "binary_packages_sha256": {
+    "mzpeak-convert-0.19.0-rc.12-ibmi-linux-x86_64.tar.gz": "deb1215c98ab77c8bbd4e6e1ae265574ea2d505ed4b4e2d0e81a1fd81199c5e6",
+    "mzpeak-convert-0.19.0-rc.12-macos-arm64.tar.gz": "8ef16da7d07ca50cc448ff4e31d7d31a015245edd094277dfb0a0ceb61682981",
+    "mzpeak-convert-0.19.0-rc.12-windows-x86_64.zip": "51d7b965107d9d48a7f9b7408dc25531560c0300ddb9a9d5f3f12c4068e3ed2a"
+  }
+}
