@@ -13,7 +13,7 @@ use crate::{
         MS_RUN_KEY, MZPEAK_VERSION, SAMPLE_LIST_KEY, SCAN_SETTINGS_LIST_KEY, SOFTWARE_LIST_KEY,
         VERSION_KEY,
     },
-    param::{MassSpectrometryRun, MetaParam, MetadataColumn, MetadataColumnCollection},
+    param::{MassSpectrometryRun, MetaParam, MetadataColumn, MetadataColumnCollection, legacy_run_wall_clock},
 };
 
 /// The facet of the thing being described in this file
@@ -389,6 +389,14 @@ impl FileIndex {
         self.metadata.get(VERSION_KEY).and_then(|v| v.as_str())
     }
 
+    /// Return the local acquisition clock, including clocks stored in older run metadata.
+    pub fn acquisition_wall_clock(&self) -> Option<&str> {
+        self.metadata.get("acquisition_time")
+            .and_then(|block| block.get("wall_clock"))
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| self.metadata.get(MS_RUN_KEY).and_then(legacy_run_wall_clock))
+    }
+
     pub fn as_file_metadata(&self) -> Result<FileMetadataConfig, serde_json::Error> {
         let mut mz_metadata = FileMetadataConfig::default();
         for (k, val) in self.metadata.iter() {
@@ -438,8 +446,12 @@ impl FileIndex {
                     }
                 }
                 MS_RUN_KEY => {
+                    let is_wall_clock = legacy_run_wall_clock(val).is_some();
                     let mut wire = val.clone();
                     if let Some(run) = wire.as_object_mut() {
+                        if is_wall_clock {
+                            run.insert("start_time".into(), serde_json::Value::Null);
+                        }
                         if run.contains_key("default_instrument_configuration_id") {
                             run.remove("default_instrument_id");
                         }

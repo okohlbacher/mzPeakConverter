@@ -272,7 +272,11 @@ fn run_parameters_and_legacy_scan_settings_survive_rewrite_and_mzml_export() {
         serde_json::json!(["sf_parameters"])
     );
 
+    const LEGACY_CLOCK: &str = "2026-05-13T14:25:48.120";
     rewrite_index(&full, &legacy, |m| {
+        m["run"]["start_time"] = serde_json::json!(LEGACY_CLOCK);
+        m["run"]["default_instrument_id"] = serde_json::json!(999);
+        m.as_object_mut().unwrap().remove("acquisition_time");
         let settings = &mut m["scan_settings_list"][0];
         settings["source_file_refs"] = serde_json::json!(["sf_parameters", "tiny1.yep"]);
         let first = &mut settings["targets"][0];
@@ -286,6 +290,11 @@ fn run_parameters_and_legacy_scan_settings_survive_rewrite_and_mzml_export() {
     });
     convert(&legacy, &filtered, &["--ms-level", "1"]);
     let rewritten = index(&filtered);
+    assert!(rewritten["run"]["start_time"].is_null());
+    assert!(rewritten["run"].get("default_instrument_id").is_none());
+    assert_eq!(rewritten["run"]["default_instrument_configuration_id"], meta["run"]["default_instrument_configuration_id"]);
+    assert_eq!(rewritten["acquisition_time"]["wall_clock"], LEGACY_CLOCK);
+    assert_eq!(rewritten["acquisition_time"]["zone"], "unstated");
     assert_eq!(
         rewritten["scan_settings_list"][0]["targets"],
         given_setting["targets"]
@@ -305,6 +314,10 @@ fn run_parameters_and_legacy_scan_settings_survive_rewrite_and_mzml_export() {
         convert(from, &xml, &["--to", "mzml"]);
         let text = fs::read_to_string(&xml).unwrap();
         let run = &text[text.find("<run ").unwrap()..text.find("<spectrumList ").unwrap()];
+        if i > 0 {
+            assert!(run.contains(&format!("startTimeStamp=\"{LEGACY_CLOCK}\"")), "{run}");
+            assert!(run.contains(r#"defaultSourceFileRef="tiny1.yep""#), "{run}");
+        }
         assert_eq!(run.matches(r#"accession="MS:1000016""#).count(), 1);
         assert!(run.contains(r#"unitAccession="UO:0000031""#));
         assert!(run.contains(r#"name="Batch label" value="Batch &amp; 17""#));

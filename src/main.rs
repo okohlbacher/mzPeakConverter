@@ -3377,7 +3377,7 @@ fn filter_mzpeak_to_mzml(input: &Path, output: &Path, opts: &filter::FilterOpts)
     // version holds none that dangles, one written before 0.17.0 from such a source does.
     let mut index_refs = mzml_refs::DanglingRefs::check_metadata(&mut w, None);
     // A clock the vendor states without a zone is kept in the `acquisition_time` block.
-    let wall_clock = reader.file_index().metadata.get("acquisition_time").and_then(|b| b["wall_clock"].as_str()).map(str::to_string);
+    let wall_clock = reader.file_index().acquisition_wall_clock().map(str::to_owned);
     prepare_mzml_header(&mut w, input, wall_clock, &run);
     run.borrow_mut().as_mut().unwrap().parameters =
         mzml_run_params::from_index(reader.file_index().metadata.get("run"));

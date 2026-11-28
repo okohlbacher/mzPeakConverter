@@ -2230,13 +2230,31 @@ fn ensure_wire_category(
     !classified
 }
 
+/// A pre-Draft 6 run may have put a wall clock in its zoned start time field.
+pub(crate) fn legacy_run_wall_clock(run: &serde_json::Value) -> Option<&str> {
+    let clock = run.get("start_time")?.as_str()?;
+    chrono::NaiveDateTime::parse_from_str(clock, "%Y-%m-%dT%H:%M:%S%.f").ok()?;
+    Some(clock)
+}
+
 /// Normalize Draft 6 run metadata shared by archive conversions and rewrites.
 pub fn normalize_wire_metadata(metadata: &mut serde_json::Map<String, serde_json::Value>) {
     use serde_json::{Value, json};
+    let legacy_clock = metadata.get("run").and_then(legacy_run_wall_clock).map(str::to_owned);
     if let Some(run) = metadata.get_mut("run").and_then(Value::as_object_mut) {
         if let Some(id) = run.remove("default_instrument_id") {
             run.entry("default_instrument_configuration_id").or_insert(id);
         }
+        if legacy_clock.is_some() {
+            run.insert("start_time".into(), Value::Null);
+        }
+    }
+    if let Some(wall_clock) = legacy_clock {
+        metadata.entry("acquisition_time").or_insert_with(|| json!({
+            "wall_clock": wall_clock,
+            "zone": "unstated",
+            "source": "legacy mzPeak run.start_time",
+        }));
     }
 
     // Older producers used a different reference key and represented each target as a list.
