@@ -41,7 +41,7 @@
 //! so the direct mzML lane reads which spectra and chromatograms state which 0 ([`StatedZeros`])
 //! and keeps those. That read is one streamed pass over the source's bytes ([`SourceText`]), which
 //! also answers the two other questions the lane asks of the text — each spectrum's `sourceFileRef`
-//! and whether an imaging term is mentioned — and skips each spectrum's arrays; through 0.17.0-rc.2
+//! plus processing scopes and whether an imaging term is mentioned — and skips each spectrum's arrays; through 0.17.0-rc.2
 //! they were three passes, 0.04–0.21 s of every export of a 40–180 MB mzML.
 //!
 //! The sink also writes a spectrum's type term once. mzdata's writer prints the model's term
@@ -194,13 +194,15 @@ pub struct StatedZeros {
 
 /// The start tags the pass reads, by element name: a name counts when XML whitespace or the tag's
 /// end follows it (`<spectrum` then a line break is a spectrum, `<spectrumList` is not).
-const TAGS: [&[u8]; 6] = [
+const TAGS: [&[u8]; 8] = [
     b"<spectrum",
     b"<chromatogram",
     b"<referenceableParamGroup",
     b"<cvParam",
     b"<referenceableParamGroupRef",
     b"<binaryDataArrayList",
+    b"<spectrumList",
+    b"<chromatogramList",
 ];
 const SPECTRUM: usize = 0;
 const CHROMATOGRAM: usize = 1;
@@ -211,6 +213,8 @@ const GROUP_REF: usize = 4;
 /// pass skips to the element's end tag ([`SourceText::skip`]) instead of classifying each array's
 /// tags.
 const ARRAYS: usize = 5;
+const SPECTRUM_LIST: usize = 6;
+const CHROMATOGRAM_LIST: usize = 7;
 /// The end tags after which a `cvParam` is no spectrum's, chromatogram's or group's.
 const ENDS: [&[u8]; 3] = [b"</spectrum", b"</chromatogram", b"</referenceableParamGroup"];
 /// The bytes a block keeps while skipping arrays: the longer of the two end tags skipped to, so
@@ -269,6 +273,7 @@ pub struct SourceText<const N: usize> {
     /// The `sourceFileRef` attribute of each `<spectrum>` that states one, by spectrum id, both as
     /// mzdata would read them (entities resolved); empty for a source that states none.
     pub spectrum_files: HashMap<String, String>,
+    pub scopes: crate::mzml_refs::ProcessingScopes,
     /// Whether each needle occurs in the file's bytes, in the needles' order.
     pub mentions: [bool; N],
 }
@@ -276,7 +281,7 @@ pub struct SourceText<const N: usize> {
 impl<const N: usize> SourceText<N> {
     pub fn read(path: &Path, needles: [&str; N]) -> io::Result<Self> {
         let mut file = std::fs::File::open(path)?;
-        let mut this = Self { zeros: StatedZeros::default(), spectrum_files: HashMap::new(), mentions: [false; N] };
+        let mut this = Self { zeros: StatedZeros::default(), spectrum_files: HashMap::new(), scopes: Default::default(), mentions: [false; N] };
         let mut cursor = Cursor::default();
         let mut held: Vec<u8> = Vec::new();
         let mut block = vec![0u8; 1 << 20];
@@ -383,12 +388,28 @@ impl<const N: usize> SourceText<N> {
 
     fn tag(&mut self, kind: usize, tag: &str, cursor: &mut Cursor) {
         let unescaped = |v: &str| quick_xml::escape::unescape(v).map_or_else(|_| v.to_string(), |v| v.into_owned());
+        if kind == SPECTRUM_LIST || kind == CHROMATOGRAM_LIST {
+            let default = attribute(tag, "defaultDataProcessingRef").map(unescaped);
+            if kind == SPECTRUM_LIST {
+                self.scopes.spectrum_default = default;
+            } else {
+                self.scopes.chromatogram_default = default;
+            }
+            return;
+        }
         if kind < CV_PARAM {
             let id = attribute(tag, "id").map(unescaped);
             if kind == SPECTRUM
                 && let (Some(id), Some(file)) = (id.as_ref(), attribute(tag, "sourceFileRef"))
             {
                 self.spectrum_files.insert(id.clone(), unescaped(file));
+            }
+            if let (Some(id), Some(reference)) = (id.as_ref(), attribute(tag, "dataProcessingRef")) {
+                match kind {
+                    SPECTRUM => { self.scopes.spectra.insert(id.clone(), unescaped(reference)); }
+                    CHROMATOGRAM => { self.scopes.chromatograms.insert(id.clone(), unescaped(reference)); }
+                    _ => {}
+                }
             }
             cursor.current = id.map(|id| (kind, id));
             return;
@@ -978,8 +999,8 @@ mod tests {
         doc.push_str("<referenceableParamGroupList count=\"2\"><referenceableParamGroup id=\"scan&amp;1\"><cvParam accession=\"MS:1000016\" name=\"scan start time\" value=\"0\"/></referenceableParamGroup>");
         doc.push_str("<referenceableParamGroup\n id=\"timed\"><cvParam accession=\"MS:1000016\" value=\"1.5\"/><cvParam accession=\"MS:1000927\" value=\"0\"/></referenceableParamGroup></referenceableParamGroupList>\n");
         // After a group has ended, a 0 is not the group's: `late` refers to `timed` and gains nothing from this one.
-        doc.push_str("<instrumentConfiguration id=\"IC\"><cvParam accession=\"MS:1000042\" value=\"0\"/></instrumentConfiguration><spectrumList>\n");
-        doc.push_str("<spectrum index=\"0\" id=\"scan=1 a&gt;b\" defaultArrayLength=\"0\" sourceFileRef=\"raw&amp;1\"><cvParam cvRef=\"MS\" accession=\"MS:1000927\" name=\"ion injection time\" value=\"0.0\"/>");
+        doc.push_str("<instrumentConfiguration id=\"IC\"><cvParam accession=\"MS:1000042\" value=\"0\"/></instrumentConfiguration><spectrumList defaultDataProcessingRef=\"spec-default\">\n");
+        doc.push_str("<spectrum index=\"0\" id=\"scan=1 a&gt;b\" defaultArrayLength=\"0\" sourceFileRef=\"raw&amp;1\" dataProcessingRef=\"specific&amp;1\"><cvParam cvRef=\"MS\" accession=\"MS:1000927\" name=\"ion injection time\" value=\"0.0\"/>");
         // Longer than one read block of binary, so the next spectrum's tags straddle a boundary; the
         // needle sits right on that boundary (`IMS:1` from byte 2^20 − 2).
         let a_run = (1 << 20) - doc.len() - 36;
@@ -1015,7 +1036,7 @@ mod tests {
         let small: String = doc.replacen(&"A".repeat(a_run), "AAAA", 1);
         assert!(small.len() < 2500, "{}", small.len());
         for cut in 0..small.len() {
-            let mut text = SourceText::<0> { zeros: StatedZeros::default(), spectrum_files: HashMap::new(), mentions: [] };
+            let mut text = SourceText::<0> { zeros: StatedZeros::default(), spectrum_files: HashMap::new(), scopes: Default::default(), mentions: [] };
             let mut cursor = Cursor::default();
             let mut held = Vec::new();
             for block in [&small.as_bytes()[..cut], &small.as_bytes()[cut..]] {
@@ -1030,6 +1051,8 @@ mod tests {
                 "cut at {cut}"
             );
             assert_eq!(text.spectrum_files.len(), 1, "cut at {cut}");
+            assert_eq!(text.scopes.spectrum_default.as_deref(), Some("spec-default"), "cut at {cut}");
+            assert_eq!(text.scopes.spectra.get("scan=1 a>b").map(String::as_str), Some("specific&1"), "cut at {cut}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

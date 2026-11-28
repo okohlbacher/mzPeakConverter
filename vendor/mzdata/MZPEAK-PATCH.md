@@ -16,4 +16,6 @@ The 0.68.0 path-based imzML reader also began propagating errors for absent side
 
 The mzML writer serializes known units from their typed CURIEs, preserving canonical padding for hertz and dalton. Both reader paths resolve unit accessions by numeric CURIE, accepting canonical and older short forms. A recognized accession takes precedence over an advisory unit name regardless of XML attribute order, including in referenceable parameter groups. Literal accessions carried as application metadata keep their original representation.
 
+In `src/io/mzml/writer.rs`, `MzMLWriterType` translates the converter's internal entity processing marker into the standard spectrum or chromatogram `dataProcessingRef` attribute. Array attributes are compared with the containing entity's processing scope before falling back to the actual XML list default. The converter's ASCII array writer uses the same decision. `MzMLSpectrumBuilder` in `src/io/mzml/reader.rs` leaves omitted array references implicit so the exporter can distinguish them from explicit references to the old list's pipeline. The direct mzML lane and archive import both restore these scopes from XML.
+
 Remove the Cargo patch when an mzdata release passes the converter's inline and grouped product, mzML unit and imzML fidelity regressions.

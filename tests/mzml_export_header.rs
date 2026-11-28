@@ -622,12 +622,91 @@ fn entity_processing_defaults_are_null_on_new_writes_and_archive_rewrites() {
 
     let exported = dir.join("rewrite.mzML");
     convert(&rewritten, &exported, &["--no-chromatograms"]);
-    let mut reader: MzMLReader<_> = MzMLReader::new_indexed(File::open(exported).unwrap());
-    let processing = |trace: mzdata::spectrum::Chromatogram| {
-        trace.params().iter().find(|p| p.name == mzpeak_prototyping::param::ENTITY_PROCESSING_PARAM)
-            .map(|p| p.value.to_string())
-    };
-    assert_eq!(processing(reader.get_chromatogram_by_index(0).unwrap()), Some("pwiz_processing".into()));
-    assert_eq!(processing(reader.get_chromatogram_by_index(1).unwrap()), None);
+    let xml = std::fs::read_to_string(&exported).unwrap();
+    assert!(xml.lines().any(|line| line.contains("<chromatogram ") &&
+        line.contains("dataProcessingRef=\"pwiz_processing\"")));
+    assert!(!xml.contains(mzpeak_prototyping::param::ENTITY_PROCESSING_PARAM));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mzml_processing_attributes_preserve_entity_and_array_precedence() {
+    const RUN: &str = "pwiz_processing";
+    const ROW: &str = "CompassXtract_x0020_processing";
+
+    let dir = scratch("processing-xml-attributes");
+    let p = |name: &str| dir.join(name);
+    let text = std::fs::read_to_string(TINY).unwrap();
+    let (_, text) = text.split_once("<mzML ").unwrap();
+    let (text, _) = text.split_once("</mzML>").unwrap();
+    let text = format!("<mzML {text}</mzML>");
+    let text = text.replacen(
+        r#"<spectrum index="0" id="scan=19" defaultArrayLength="15">"#,
+        r#"<spectrum index="0" id="scan=19" defaultArrayLength="15" dataProcessingRef="CompassXtract_x0020_processing">"#, 1,
+    ).replacen(
+        r#"<binaryDataArray encodedLength="160" dataProcessingRef="CompassXtract_x0020_processing">"#,
+        r#"<binaryDataArray encodedLength="160" dataProcessingRef="pwiz_processing">"#, 1,
+    ).replacen(
+        r#"<chromatogramList count="2" defaultDataProcessingRef="pwiz_processing">"#,
+        r#"<chromatogramList count="2" defaultDataProcessingRef="CompassXtract_x0020_processing">"#, 1,
+    ).replacen(
+        r#"<chromatogram index="0" id="tic" defaultArrayLength="15" dataProcessingRef="CompassXtract_x0020_processing">"#,
+        r#"<chromatogram index="0" id="tic" defaultArrayLength="15">"#, 1,
+    );
+    let stale = serde_json::to_string(&[(mzdata::spectrum::ArrayType::MZArray, ROW)]).unwrap();
+    let stale = quick_xml::escape::escape(&stale);
+    let text = text.replacen(
+        r#"<scanList count="1">"#,
+        &format!(r#"<userParam name="mzML array processing overrides" value="{stale}"/><scanList count="1">"#),
+        1,
+    );
+    let (head, tail) = text.split_once("<chromatogramList ").unwrap();
+    let head = head.replacen(
+        r#"<binaryDataArray encodedLength="108" dataProcessingRef="CompassXtract_x0020_processing">"#,
+        r#"<binaryDataArray encodedLength="108" dataProcessingRef="pwiz_processing">"#, 1,
+    );
+    let tail = tail.replacen(
+        r#"<binaryDataArray encodedLength="160" dataProcessingRef="pwiz_processing">"#,
+        r#"<binaryDataArray encodedLength="160">"#, 1,
+    ).replace(
+        r#"<cvParam cvRef="MS" accession="MS:1000627" name="selected ion current chromatogram" value=""/>"#,
+        r#"<cvParam cvRef="MS" accession="MS:1000627" name="selected ion current chromatogram" value=""/>
+        <userParam name="mzPeak entity processing id" value="ordinary note, no pipeline"/>"#,
+    );
+    std::fs::write(p("input.mzML"), format!("{head}<chromatogramList {tail}")).unwrap();
+
+    convert(&p("input.mzML"), &p("direct.mzML"), &["--no-chromatograms"]);
+    convert(&p("input.mzML"), &p("archive.mzpeak"), &["--lossless", "--no-chromatograms"]);
+    convert(&p("archive.mzpeak"), &p("archived.mzML"), &["--no-chromatograms"]);
+    convert(&p("archive.mzpeak"), &p("rewritten.mzpeak"), &[]);
+    convert(&p("rewritten.mzpeak"), &p("rewritten.mzML"), &["--no-chromatograms"]);
+    convert(&p("rewritten.mzML"), &p("reimported.mzpeak"), &["--lossless", "--no-chromatograms"]);
+    convert(&p("reimported.mzpeak"), &p("reexported.mzML"), &["--no-chromatograms"]);
+
+    for file in ["direct.mzML", "archived.mzML", "rewritten.mzML", "reexported.mzML"] {
+        let report = read(&p(file), file);
+        assert!(report.data_processings.iter().any(|(id, _)| id == ROW));
+        assert!(report.data_processings.iter().any(|(id, _)| id == RUN));
+        let text = std::fs::read_to_string(p(file)).unwrap();
+        assert!(!text.contains(mzpeak_prototyping::param::ENTITY_PROCESSING_PARAM));
+        assert_eq!(text.matches(mzdata::io::mzml::LEGACY_ENTITY_PROCESSING_PARAM).count(), 1);
+        assert!(text.contains("ordinary note, no pipeline"));
+        let second = text.split_once(r#"<spectrum id="scan=20""#).unwrap().1.split_once("</spectrum>").unwrap().0;
+        assert!(!second.split_once('>').unwrap().0.contains("dataProcessingRef="));
+        assert!(second.contains(&format!(r#"dataProcessingRef="{RUN}""#)));
+        for (kind, id) in [("spectrum", "scan=19"), ("chromatogram", "tic")] {
+            let (open, body) = text.split_once(&format!(r#"<{kind} id="{id}""#))
+                .unwrap().1.split_once('>').unwrap();
+            assert!(open.contains(&format!(r#"dataProcessingRef="{ROW}""#)), "{file} {kind} {open}");
+            let body = body.split_once(&format!("</{kind}>")).unwrap().0;
+            let array_lines: Vec<_> = body.lines().filter(|line| line.contains("<binaryDataArray ")).collect();
+            // One array inherits the distinct entity scope. The other must explicitly name the
+            // global original pipeline, even though it would be redundant under an unmarked row.
+            assert_eq!(array_lines.len(), 2);
+            assert_eq!(array_lines.iter().filter(|line|
+                line.contains(&format!(r#"dataProcessingRef="{RUN}""#))).count(), 1, "{file} {kind} {array_lines:?}");
+            assert_eq!(array_lines.iter().filter(|line| !line.contains("dataProcessingRef=")).count(), 1);
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -39,6 +39,14 @@ use crate::{curie, impl_param_described, RawSpectrum};
 
 const BUFFER_SIZE: usize = 10000;
 
+/// Internal marker used by the converter reader when loading an entity-level processing override.
+pub const ENTITY_PROCESSING_PARAM: &str = "mzPeak internal entity processing id";
+pub const LEGACY_ENTITY_PROCESSING_PARAM: &str = "mzPeak entity processing id";
+
+fn is_entity_processing_param(param: &Param) -> bool {
+    !param.is_controlled() && matches!(param.name.as_str(), ENTITY_PROCESSING_PARAM | LEGACY_ENTITY_PROCESSING_PARAM)
+}
+
 macro_rules! bstart {
     ($e:tt) => {
         BytesStart::from_content($e, $e.len())
@@ -581,6 +589,7 @@ pub struct MzMLWriterType<
     ms_cv: ControlledVocabulary,
 
     param_groups: Vec<ParamGroup>,
+    entity_processing_id: Option<Box<str>>,
 }
 
 impl<
@@ -810,6 +819,7 @@ where
             wrote_summaries: false,
             run: MassSpectrometryRun::default(),
             param_groups: Vec::default(),
+            entity_processing_id: None,
         }
     }
 
@@ -1740,17 +1750,11 @@ where
         &mut self,
         spectrum: &S,
     ) -> WriterResult {
-        if spectrum.ms_level() > 0 {
-            self.handle.write_param_list(
-                spectrum
-                    .params()
-                    .iter()
-                    .filter(|p| **p != MS1_SPECTRUM && **p != MSN_SPECTRUM),
-            )?
-        } else {
-            self.handle.write_param_list(spectrum.params().iter())?
-        }
-        Ok(())
+        let selected = self.entity_processing_id.as_deref();
+        self.handle.write_param_list(spectrum.params().iter().filter(|p| {
+            !(is_entity_processing_param(p) && selected.is_some_and(|id| p.value.as_str() == id))
+                && (spectrum.ms_level() == 0 || (**p != MS1_SPECTRUM && **p != MSN_SPECTRUM))
+        }))
     }
 }
 
@@ -1759,6 +1763,35 @@ where
     C: BuildArrayMapFrom,
     D: BuildArrayMapFrom,
 {
+    fn entity_processing_reference(&mut self, params: &[Param]) -> Option<&str> {
+        self.entity_processing_id = params.iter().find(|p| self.is_processing_marker(p))
+            .map(|p| p.value.as_str().into());
+        self.entity_processing_id.as_deref().filter(|id| {
+            self.data_processings.first().is_none_or(|dp| dp.id != *id)
+        })
+    }
+
+    /// Once the compatibility marker has been rehydrated, write only its standard attribute.
+    /// A real user parameter with this name and an unrecognized value is still a user parameter.
+    fn is_processing_marker(&self, param: &Param) -> bool {
+        is_entity_processing_param(param) && self.data_processings.iter().any(|dp| dp.id == param.value.as_str())
+    }
+
+    pub fn write_chromatogram_params(&mut self, chromatogram: &Chromatogram) -> WriterResult {
+        let selected = self.entity_processing_id.as_deref();
+        self.handle.write_param_list(chromatogram.params().iter().filter(|p| {
+            !(is_entity_processing_param(p) && selected.is_some_and(|id| p.value.as_str() == id))
+        }))
+    }
+
+    /// Emit an array override only when its declared pipeline differs from its effective parent.
+    pub fn array_processing_reference<'a>(&self, array: &'a DataArray) -> Option<&'a str> {
+        let id = array.data_processing_reference()?;
+        let inherited = self.entity_processing_id.as_deref()
+            .or_else(|| self.data_processings.first().map(|dp| dp.id.as_str()));
+        (Some(id) != inherited && self.data_processings.iter().any(|dp| dp.id == id)).then_some(id)
+    }
+
     /// Write a `binaryDataArray` from a [`DataArray`] whose contents have been translated into a base64
     /// encoded string.
     ///
@@ -1783,12 +1816,8 @@ where
 
         let encoded_len = encoded_array.len().to_string();
         attrib!("encodedLength", encoded_len, outer);
-        if let Some(dp_id) = array.data_processing_reference() {
-            if let Some(dp_global) = self.run.default_data_processing_id.as_deref() {
-                if dp_id != dp_global {
-                    attrib!("dataProcessingRef", dp_id, outer);
-                }
-            }
+        if let Some(id) = self.array_processing_reference(array) {
+            attrib!("dataProcessingRef", id, outer);
         }
         let array_len = array.data_len()?;
         if array_len != default_array_len {
@@ -1930,6 +1959,9 @@ where
         let default_array_len = default_array_len_u.to_string();
 
         attrib!("defaultArrayLength", default_array_len, outer);
+        if let Some(id) = self.entity_processing_reference(spectrum.params()) {
+            attrib!("dataProcessingRef", id, outer);
+        }
 
         self.handle.write_event(Event::Start(outer.borrow()))?;
         self.spectrum_counter += 1;
@@ -2102,6 +2134,9 @@ where
         let default_array_len = default_array_len_u.to_string();
 
         attrib!("defaultArrayLength", default_array_len, outer);
+        if let Some(id) = self.entity_processing_reference(chromatogram.params()) {
+            attrib!("dataProcessingRef", id, outer);
+        }
 
         self.handle.write_event(Event::Start(outer.borrow()))?;
         self.chromatogram_counter += 1;
@@ -2140,7 +2175,7 @@ where
 
         let mut outer = bstart!("chromatogram");
         let default_array_len = self.start_chromatogram(chromatogram, &mut outer)?;
-        self.write_param_list(chromatogram.params().iter())?;
+        self.write_chromatogram_params(chromatogram)?;
 
         if let Some(precursor) = chromatogram.precursor() {
             self.write_precursor(core::slice::from_ref(precursor).into_iter())?;

@@ -433,11 +433,11 @@ pub struct DanglingRefs {
 }
 
 #[derive(Debug, Default)]
-struct ProcessingScopes {
-    spectrum_default: Option<String>,
-    chromatogram_default: Option<String>,
-    spectra: HashMap<String, String>,
-    chromatograms: HashMap<String, String>,
+pub(crate) struct ProcessingScopes {
+    pub(crate) spectrum_default: Option<String>,
+    pub(crate) chromatogram_default: Option<String>,
+    pub(crate) spectra: HashMap<String, String>,
+    pub(crate) chromatograms: HashMap<String, String>,
 }
 
 impl ProcessingScopes {
@@ -498,26 +498,26 @@ impl DanglingRefs {
                 log::warn!("{}: source-file and processing scopes could not be read: {error:#}", path.display());
                 Default::default()
             });
-        let mut refs = Self::check_with_spectrum_files(path, target, spectrum_files);
-        if let Some(id) = scopes.spectrum_default.as_ref().filter(|id| refs.processing.contains(*id)) {
-            if let Some(run) = target.run_description_mut() {
-                run.default_data_processing_id = Some(id.clone());
-            }
-        }
-        refs.processing_scopes = scopes;
-        refs
+        Self::check_with_scopes(path, target, scopes, spectrum_files)
     }
 
-    /// [`Self::check`] for a lane that has read the spectra's `sourceFileRef` attributes already
-    /// (the direct mzML export, in `crate::mzml_unstated::SourceText`'s one pass over the text):
-    /// the header is read, the spectra are not.
-    pub fn check_with_spectrum_files(path: &Path, target: &mut impl MSDataFileMetadata, spectrum_files: HashMap<String, String>) -> Self {
+    /// Read and restore the header using the source-file references gathered with processing scopes.
+    pub(crate) fn check_with_scopes(
+        path: &Path, target: &mut impl MSDataFileMetadata,
+        scopes: ProcessingScopes, spectrum_files: HashMap<String, String>,
+    ) -> Self {
         let header = Header::read(path)
             .inspect_err(|e| log::warn!("{}: header lists not read back, references are checked as mzdata read them: {e:#}", path.display()))
             .ok();
         let mut this = Self::check_metadata(target, header.as_ref());
         this.source = Some(path.to_path_buf());
         this.spectrum_files = spectrum_files;
+        if let (Some(id), Some(run)) = (
+            scopes.spectrum_default.as_ref().filter(|id| this.processing.contains(*id)), target.run_description_mut(),
+        ) {
+            run.default_data_processing_id = Some(id.clone());
+        }
+        this.processing_scopes = scopes;
         if !this.spectrum_files.is_empty() {
             log::info!("{} spectra name a source file (sourceFileRef); kept as the spectrum parameter {SOURCE_FILE_REF:?}", this.spectrum_files.len());
         }
@@ -546,33 +546,66 @@ impl DanglingRefs {
     }
 
     pub fn chromatogram_processing(&mut self, chrom: &mut mzdata::spectrum::Chromatogram) {
-        let entity = self.processing_scopes.chromatograms.get(chrom.id()).or(self.processing_scopes.chromatogram_default.as_ref()).cloned();
-        if let Some(id) = entity.as_ref().filter(|id| !self.processing.contains(*id)) {
-            self.note("dataProcessingRef", id.clone());
+        let entity = self.processing_scopes.chromatograms.get(chrom.id()).cloned();
+        let declared = entity.as_deref().or(self.processing_scopes.chromatogram_default.as_deref());
+        if let Some(id) = declared.filter(|id| !self.processing.contains(*id)).map(str::to_owned) {
+            self.note("dataProcessingRef", id);
         }
         self.check_arrays(&mut chrom.arrays);
         let default = self.processing_scopes.spectrum_default.as_deref();
-        let mut params = Vec::new();
-        Self::store_processing(&self.processing, &mut params, Some(&mut chrom.arrays), entity.as_deref(), default);
-        chrom.params_mut().extend(params);
+        let mut params = std::mem::take(chrom.params_mut());
+        let legacy = Self::legacy_entity_processing(&self.processing, &params);
+        let entity = entity.as_deref().or(legacy.as_deref()).or(self.processing_scopes.chromatogram_default.as_deref());
+        Self::store_processing(&self.processing, &mut params, Some(&mut chrom.arrays), entity, default);
+        *chrom.params_mut() = params;
+    }
+
+    fn legacy_entity_processing(processing: &HashSet<String>, params: &[mzdata::Param]) -> Option<String> {
+        use mzdata::io::mzml::LEGACY_ENTITY_PROCESSING_PARAM;
+        use mzdata::params::ParamValue;
+        params.iter().filter(|p| p.accession.is_none() && p.name == LEGACY_ENTITY_PROCESSING_PARAM)
+            .map(|p| p.value.as_str()).find(|id| processing.contains(id.as_ref())).map(|id| id.into_owned())
     }
 
     fn store_processing(
         processing: &HashSet<String>, params: &mut Vec<mzdata::Param>,
         arrays: Option<&mut mzdata::spectrum::BinaryArrayMap>, entity: Option<&str>, default: Option<&str>,
     ) {
-        let entity = entity.filter(|id| processing.contains(*id));
-        let resolved_entity = entity.or(default.filter(|id| processing.contains(*id)));
+        use mzdata::io::mzml::LEGACY_ENTITY_PROCESSING_PARAM;
+        use mzdata::params::ParamValue;
+        let legacy = Self::legacy_entity_processing(processing, params);
+        let entity = entity.or(legacy.as_deref()).filter(|id| processing.contains(*id) && Some(*id) != default);
+        params.retain(|p| p.accession.is_some() || p.name != LEGACY_ENTITY_PROCESSING_PARAM
+            || !processing.contains(p.value.as_str().as_ref()));
         let id_param = |name: &str, id: &str| mzdata::Param::new_key_value(name, mzdata::params::Value::String(id.into()));
-        if let Some(id) = entity.filter(|id| Some(*id) != default) {
-            params.push(id_param(ENTITY_PROCESSING_PARAM, id));
+        if let Some(id) = entity {
+            params.insert(0, id_param(ENTITY_PROCESSING_PARAM, id));
         }
         if let Some(arrays) = arrays {
+            // Earlier exports can carry overrides only in the converter's compatibility parameter.
+            // A standard array attribute is authoritative when both representations are present.
+            params.retain(|param| {
+                if param.accession.is_some() || param.name != ARRAY_PROCESSING_PARAM {
+                    return true;
+                }
+                let Ok(legacy) = serde_json::from_str::<Vec<(mzdata::spectrum::ArrayType, Box<str>)>>(&param.value.as_str()) else {
+                    return true;
+                };
+                for (kind, reference) in legacy {
+                    if processing.contains(reference.as_ref())
+                        && let Some(array) = arrays.get_mut(&kind)
+                        && array.data_processing_reference().is_none()
+                    {
+                        array.set_data_processing_reference(Some(reference));
+                    }
+                }
+                false
+            });
             // A facet-wide array index cannot represent a row-specific override. Preserve it on
             // the entity as an extension so this converter can round-trip its exact array scope.
             let mut overrides: Vec<_> = arrays.iter().filter_map(|(kind, array)| {
                 let id = array.data_processing_reference().filter(|id| processing.contains(*id))?;
-                (Some(id) != resolved_entity).then(|| (kind, id))
+                (Some(id) != entity).then_some((kind, id))
             }).collect();
             if !overrides.is_empty() {
                 overrides.sort_unstable();
@@ -763,12 +796,8 @@ impl DanglingRefs {
     }
 
     /// Clear the `dataProcessingRef` of each array of a spectrum or chromatogram that names no
-    /// entry of the processing list before an archive import or mzML export. mzdata gives an array
-    /// that states none its spectrum's, else its list's default: so the list default that was
-    /// dropped already ([`Self::check_metadata`]) comes back on every array and is cleared without
-    /// being counted again, and any other id that names nothing is counted as a `dataProcessingRef`
-    /// of its own. A cleared array is written without the attribute and falls under the output's
-    /// default processing.
+    /// entry of the processing list before an archive import or mzML export. An omitted or cleared
+    /// array reference inherits the entity's pipeline in the output.
     pub fn check_arrays(&mut self, arrays: &mut mzdata::spectrum::BinaryArrayMap) {
         for (_, array) in arrays.iter_mut() {
             let Some(id) = array.data_processing_reference().filter(|id| !self.processing.contains(*id)).map(str::to_string) else {

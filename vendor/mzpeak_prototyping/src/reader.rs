@@ -1991,14 +1991,19 @@ impl<
                         ))
                 })
             });
+            let has_peak_processing = read_peaks && !read_profiles
+                && (description.params().iter().any(|p| p.accession.is_none() && p.name == crate::param::ARRAY_PROCESSING_PARAM)
+                    || self.metadata.peak_array_indices().is_some_and(|index| {
+                        index.iter_non_index_arrays().any(|entry| entry.data_processing_id.is_some())
+                    }));
             let peaks = if read_peaks && !read_profiles
-                && (has_auxiliary || has_ascii_peaks || has_numeric_peak_annotations)
+                && (has_auxiliary || has_ascii_peaks || has_numeric_peak_annotations || has_peak_processing)
             {
                 // Typed centroid peaks carry m/z and intensity; retain the parallel arrays.
                 let arrays = self
                     .get_spectrum_peak_arrays_with_params(index as u64, Some(description.params()))?
                     .ok_or_else(missing)?;
-                if has_auxiliary || has_numeric_peak_annotations
+                if has_auxiliary || has_numeric_peak_annotations || has_peak_processing
                     || arrays.iter().any(|(_, array)| array.dtype == mzdata::spectrum::BinaryDataArrayType::ASCII)
                 {
                     PeakDataLevel::RawData(arrays)

@@ -2968,14 +2968,19 @@ fn convert_to_mzml(
     // its own lists ([`mzml_refs`]) — the entries mzdata skips for being self-closing put back, a
     // reference that names nothing dropped, one warning — and with it what else that lane reads
     // back from the header: the source files' checksums as the text stated (mzdata reads a digest
-    // of digits as a number) and each spectrum's `sourceFileRef` (read above). The ids are decoded
+    // of digits as a number), processing scopes and each spectrum's `sourceFileRef`. The ids are decoded
     // for it as that lane decodes them and written escaped again ([`encode_xml_ids`]). Through
     // 0.17.0-rc.1 this lane copied each reference as mzdata read it: a scan naming a configuration
     // the source does not state was written naming one the export did not declare either.
     let mut source_refs = scan_lane.then(|| {
         decode_pwiz_ids(&mut w);
-        let spectrum_files = text.as_mut().map(|t| std::mem::take(&mut t.spectrum_files)).unwrap_or_default();
-        let mut refs = mzml_refs::DanglingRefs::check_with_spectrum_files(&read_path, &mut w, spectrum_files);
+        let mut refs = if let Some(text) = text.as_mut() {
+            mzml_refs::DanglingRefs::check_with_scopes(
+                &read_path, &mut w, std::mem::take(&mut text.scopes), std::mem::take(&mut text.spectrum_files),
+            )
+        } else {
+            mzml_refs::DanglingRefs::check(&read_path, &mut w)
+        };
         refs.number_scans_ahead(&mut w);
         refs
     });
@@ -3012,7 +3017,7 @@ fn convert_to_mzml(
     // imzML can state one, or leave a scan without a time: a vendor reader gives every scan its
     // time and has no way to say "measured, and 0" of the others. A source whose text could not be
     // read (warned about above) keeps every 0.
-    let stated = match (scan_lane, text.take()) {
+    let stated = match (scan_lane, text) {
         (true, Some(text)) => text.zeros,
         (true, None) => mzml_unstated::StatedZeros::everything(),
         (false, _) => Default::default(),
@@ -3058,10 +3063,7 @@ fn convert_to_mzml(
         }
         if let Some(r) = source_refs.as_mut() {
             r.check_spectrum(spec.description_mut());
-            // This lane writes the source's arrays, and with them the processing each one names.
-            if let Some(arrays) = spec.arrays.as_mut() {
-                r.check_arrays(arrays);
-            }
+            r.spectrum_processing(&mut spec);
         }
         configurations.apply(spec.description_mut());
         encode_source_file_ref(spec.description_mut());
@@ -3121,7 +3123,7 @@ fn convert_to_mzml(
             let zeros = stated.chromatogram(c.id()).without_peak_intensity();
             mzml_unstated::mark_precursors(c.description_mut().precursor.iter_mut(), zeros);
             if let Some(r) = source_refs.as_mut() {
-                r.check_arrays(&mut c.arrays);
+                r.chromatogram_processing(&mut c);
             }
             c
         })

@@ -1024,34 +1024,20 @@ impl<C: CentroidLike + BuildFromArrayMap, D: DeconvolutedCentroidLike + BuildFro
                     return Ok(MzMLParserState::BinaryDataArrayList);
                 }
                 MzMLParserState::BinaryDataArray => {
-                    let mut dp_set = false;
+                    // Preserve the explicitly stated scope. Inheriting an array's processing
+                    // from its parent here loses the distinction when an exporter adds a new
+                    // default pipeline to the output list.
                     for attr_parsed in event.attributes() {
                         match attr_parsed {
-                            Ok(attr) => {
-                                if attr.key.as_ref() == b"dataProcessingRef" {
-                                    match attr.normalized_value(XmlVersion::Implicit1_0) {
-                                        Ok(v) => {
-                                            self.current_array
-                                                .set_data_processing_reference(Some(v.into()));
-                                            dp_set = true;
-                                            break;
-                                        }
-                                        Err(msg) => return Err(self.handle_xml_error(msg, state)),
-                                    }
+                            Ok(attr) if attr.key.as_ref() == b"dataProcessingRef" => {
+                                match attr.normalized_value(XmlVersion::Implicit1_0) {
+                                    Ok(v) => self.current_array.set_data_processing_reference(Some(v.into())),
+                                    Err(msg) => return Err(self.handle_xml_error(msg, state)),
                                 }
+                                break;
                             }
-                            Err(msg) => {
-                                return Err(self.handle_xml_error(msg.into(), state));
-                            }
-                        }
-                    }
-                    if !dp_set {
-                        if let Some(dp_ref) = self.spectrum_data_processing_ref.as_ref() {
-                            self.current_array
-                                .set_data_processing_reference(Some(dp_ref.clone()));
-                        } else if let Some(dp_ref) = self.run_level_data_processing.as_ref() {
-                            self.current_array
-                                .set_data_processing_reference(Some(dp_ref.clone()));
+                            Ok(_) => {}
+                            Err(msg) => return Err(self.handle_xml_error(msg.into(), state)),
                         }
                     }
 

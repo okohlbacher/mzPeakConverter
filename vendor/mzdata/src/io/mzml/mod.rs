@@ -40,7 +40,7 @@ pub use crate::io::mzml::reader::{
 
 pub(crate) use crate::io::mzml::reader::is_mzml;
 
-pub use crate::io::mzml::writer::{MzMLWriter, MzMLWriterState, MzMLWriterType, MzMLWriterError};
+pub use crate::io::mzml::writer::{MzMLWriter, MzMLWriterState, MzMLWriterType, MzMLWriterError, ENTITY_PROCESSING_PARAM, LEGACY_ENTITY_PROCESSING_PARAM};
 
 #[cfg(feature = "async_partial")]
 pub use crate::io::mzml::async_reader::{

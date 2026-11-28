@@ -2377,7 +2377,7 @@ pub fn normalize_wire_metadata(metadata: &mut serde_json::Map<String, serde_json
 }
 
 /// Internal mzdata bridge for the Draft 6 entity processing reference.
-pub const ENTITY_PROCESSING_PARAM: &str = "mzPeak entity processing id";
+pub const ENTITY_PROCESSING_PARAM: &str = mzdata::io::mzml::ENTITY_PROCESSING_PARAM;
 /// Preserves per-entity, per-array processing overrides that cannot be expressed by a static array index.
 pub const ARRAY_PROCESSING_PARAM: &str = "mzML array processing overrides";
 

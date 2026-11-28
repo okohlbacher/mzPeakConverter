@@ -48,11 +48,7 @@ pub(crate) fn write_arrays<W: Write>(
         if length != default_len {
             tag.push_attribute(("arrayLength", length_text.as_str()));
         }
-        if let (Some(id), Some(default)) = (
-            array.data_processing_reference(),
-            w.run.default_data_processing_id.as_deref(),
-        ) && id != default
-        {
+        if let Some(id) = w.array_processing_reference(array) {
             tag.push_attribute(("dataProcessingRef", id));
         }
         w.write_event(Event::Start(tag))?;
@@ -119,7 +115,7 @@ pub(crate) fn write_chromatogram<W: Write>(
     w.chromatogram_offset_index
         .insert(chromatogram.id().to_string(), position);
     let n = w.start_chromatogram(chromatogram, &mut BytesStart::new("chromatogram"))?;
-    w.write_param_list(chromatogram.params().iter())?;
+    w.write_chromatogram_params(chromatogram)?;
     if let Some(precursor) = chromatogram.precursor() {
         w.write_precursor(std::iter::once(precursor))?;
     }
