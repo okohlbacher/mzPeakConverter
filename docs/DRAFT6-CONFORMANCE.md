@@ -50,6 +50,8 @@ readers.
 
 A literal mzML user parameter can have the same name as a converter processing marker, even when its value is a declared pipeline ID. The converter escapes these literal names on import and restores them on mzML export. For older converter-generated mzML, recovery checks the recorded writer version, generated default pipeline and conversion method before interpreting the historical markers. A user-authored parameter identical to a historical marker inside that same historical output is intrinsically ambiguous. Current output carries explicit processing in the standard mzML attributes.
 
+The [field encoding test](../tests/processing_field_types_e2e.py) constructs two independent Parquet fixtures with PyArrow. Run it with `--binary`, `--fixture tests/fixtures/tiny.pwiz.1.1.mzML` and an empty `--artifacts` directory. The [historical marker test](../tests/processing_markers_e2e.py) uses an RC10 binary alongside the candidate and chains each input and executable to the build manifests recorded in the release evidence. Both tests check the standard attributes in the exported mzML.
+
 A filtered archive's index carries the new processing pipelines. Some source
 facets also contain optional snapshots of run-level metadata in their footers.
 Those snapshots are carried through a rewrite as source metadata. The archive
