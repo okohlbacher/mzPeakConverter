@@ -71,6 +71,22 @@ class PublicPrimary(unittest.TestCase):
         mixed = self.parse("chromatogram", 2, time + pressure + flow + array("MS:1000515", [1, 2]))
         self.assertEqual(len(next(iter(mixed.values()))[1]), 4)
 
+    def test_ascii_telemetry_keeps_string_boundaries(self):
+        time = array("MS:1000595", [1, 2])
+
+        def string_array(text):
+            raw = base64.b64encode(text).decode()
+            return ('<binaryDataArray><cvParam accession="MS:1001479"/>'
+                    '<cvParam accession="MS:1000786" value="Sensor state"/>'
+                    f'<binary>{raw}</binary></binaryDataArray>')
+
+        row = self.parse("chromatogram", 2, time + string_array(b"open\0closed\0"))
+        different = self.parse("chromatogram", 2, time + string_array(b"open\0locked\0"))
+        self.assertEqual(compare(row, row)["identical_primary"], 1)
+        self.assertEqual(compare(row, different)["identical_primary"], 0)
+        with self.assertRaisesRegex(ValueError, "malformed ASCII"):
+            self.parse("chromatogram", 2, time + string_array(b"open\0closed"))
+
     def test_auxiliary_lengths_and_distinct_named_arrays(self):
         time = array("MS:1000595", [1, 2])
         auxiliary = array("MS:1000786", [7], 'value="Displacement"', length='arrayLength="1"')

@@ -25,7 +25,8 @@ import numpy as np
 
 NS = "{http://psi.hupo.org/ms/mzml}"
 TYPES = {"MS:1000521": "<f4", "MS:1000523": "<f8", "MS:1000519": "<i4", "MS:1000522": "<i8"}
-TELEMETRY = {"MS:1000818", "MS:1000819", "MS:1000820", "MS:1000821", "MS:1000786"}
+ASCII = "MS:1001479"
+TELEMETRY = {"MS:1000820", "MS:1000821", "MS:1000822", "MS:1000786"}
 PRIMARY = {"MS:1000514", "MS:1000515", "MS:1000595", "MS:1000617"}
 
 
@@ -79,7 +80,7 @@ def entities(path):
                         known.discard("MS:1000786")
                 if not known:
                     continue
-                dtypes = TYPES.keys() & terms.keys()
+                dtypes = (TYPES.keys() | {ASCII}) & terms.keys()
                 if len(known) != 1 or len(dtypes) != 1:
                     raise ValueError(f"unsupported or ambiguous primary array descriptor in {key}: {sorted(terms)}")
                 kind, = known
@@ -90,7 +91,13 @@ def entities(path):
                 raw = base64.b64decode(array.findtext(NS + "binary") or "")
                 if "MS:1000574" in terms and raw:
                     raw = zlib.decompress(raw)
-                x = np.frombuffer(raw, dtype=TYPES[dtype]).astype("<f8", copy=False)
+                if dtype == ASCII:
+                    if not telemetry or (raw and not raw.endswith(b"\0")) or not raw.isascii():
+                        raise ValueError(f"unsupported or malformed ASCII array in {key}: {kind}")
+                    x = np.asarray(raw.split(b"\0")[:-1], dtype=object)
+                else:
+                    x = np.frombuffer(raw, dtype=TYPES[dtype])
+                    x = x.astype("<i8" if telemetry and x.dtype.kind == "i" else "<f8", copy=False)
                 if telemetry:
                     if len(x) != length:
                         raise ValueError(f"telemetry array {kind} in {key} has {len(x)} values; expected {length}")
@@ -115,8 +122,13 @@ def entities(path):
             nonzero = intensity != 0 if intensity is not None else None
             fingerprints = {}
             for kind, x in arrays.items():
-                whole = signature(x)
-                positive = signature(x[nonzero]) if nonzero is not None and len(x) == len(nonzero) else whole
+                if x.dtype.kind == "O":
+                    # Null separators preserve both string boundaries and trailing empty values.
+                    whole = (len(x), signature(b"ascii:" + b"".join(value + b"\0" for value in x))[1])
+                    positive = whole
+                else:
+                    whole = signature(x)
+                    positive = signature(x[nonzero]) if nonzero is not None and len(x) == len(nonzero) else whole
                 fingerprints[kind] = (whole, positive)
             result[key] = declared, fingerprints
             node.clear()
@@ -136,7 +148,7 @@ def compare(a, b):
                   example_only_candidate=sorted(b.keys() - a.keys())[:3],
                   independent_points=sum(n for n, _ in a.values()), candidate_points=sum(n for n, _ in b.values()),
                   identical_primary=0, identical_allowing_absent_empty_arrays=0,
-                  identical_nonzero_primary=0, differences={})
+                  identical_nonzero_primary=0, differences={}, trace_differences=[])
     for key in sorted(shared):
         n, x = a[key]
         m, y = b[key]
@@ -149,6 +161,9 @@ def compare(a, b):
             changed = sorted(k for k in x.keys() | y.keys() if k not in x or k not in y or x[k][0] != y[k][0])
             changed_roles = sorted({k if k in PRIMARY else "telemetry" for k in changed})
             label = f"{key[0]} {' '.join(changed_roles)}"
+            if key[0] == "chromatogram":
+                result["trace_differences"].append({"id": key[1], "class": label,
+                                                     "roles": changed})
             group = result["differences"].setdefault(label, {"count": 0, "examples": []})
             group["count"] += 1
             if len(group["examples"]) < 3:
@@ -165,7 +180,7 @@ def reference_entities(path, cache, export_sha=None):
     # Pin the extraction code as well as the actual local reference export.
     extractor = (inspect.getsource(entities) + inspect.getsource(validate_primary)
                  + inspect.getsource(signature) + repr(sorted(TYPES.items())) + repr(sorted(PRIMARY))
-                 + repr(sorted(TELEMETRY)))
+                 + repr(sorted(TELEMETRY)) + ASCII)
     key = [hashlib.sha256(extractor.encode()).hexdigest(), export_sha or file_hash(path)]
     if cache.exists():
         with gzip.open(cache, "rt") as source:
