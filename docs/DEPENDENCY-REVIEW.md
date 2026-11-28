@@ -59,7 +59,7 @@ The releases API lists 0.68.0 as the latest stable mzdata. The checked release p
 - mzdata 0.68.0 corrected the indexed mzML SHA-1. The checksum test hashes the actual bytes through the opening checksum tag for both the original writer output and the converter-adjusted index.
 
 - mzdata 0.68 emits the TDF PASEF scan-window bounds under MS:1003437 and MS:1003438. The TDF adapter recognizes the new terms, orders the original limits and applies the source calibration. The compact and noncompact paths are compared against the same real acquisition.
-- mzdata’s unit-to-parameter helper spells hertz and dalton accessions without the required leading zeros. The converter uses numeric CURIE identity for these known units and preserves literal IDs for custom units. The wire regression exercises both formats.
+- mzdata’s unit-to-parameter helper spells hertz and dalton accessions without the required leading zeros. The converter uses numeric CURIE identity for these known units and preserves literal IDs for custom units. A second defect allowed the advisory XML unit name to override an accession. Checks cover both attribute orders and inline and grouped time arrays. The wire regressions exercise both formats.
 
 ## Verification
 

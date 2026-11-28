@@ -81,3 +81,47 @@ python3 tools/bench/bench.py target/release/mzpeak-convert "$SCRATCH" intensity-
 python3 tools/bench/bench.py "$HISTORICAL_CONVERTER" "$SCRATCH" historical-replay.tsv \
     --corpus "$CORPUS_DATA"
 ```
+
+## Replay results and historical negative controls
+
+The frozen macOS 0.19.0-rc.8 replay checked all 20 manifest entries (24,541,642,570 input
+bytes), with 18 evaluated conversions or archive checks and two native LCD inventories. Its
+receipt records zero failures and candidate SHA-256
+`acd9dee56b6fd907c6d110de341b5db979925cffeb47d40b38909fb385735d99`. The 100 ng and
+20 ng LabSolutions exports retained all 278,421,588 and 279,707,903 m/z and intensity
+pairs, respectively, through lossless import and mzML re-export. Their archived native and
+mzML-sourced positive controls matched every paired intensity and met the specified m/z
+tolerance. The blank-centroid round trip matched all 2,452,010 pairs.
+
+An independent Parquet read of the first 16 spectra in each of the eight DIA archives
+established the stored layouts, observed shifts and historical footer defects. A second
+comparison of the frozen RC8 exports with the complete vendor-source spectra produced
+the following counts. `Max m/z residual` compares the common m/z prefix, where the old
+library sometimes clipped the last peak.
+
+| Run | Archived negative | Spectra paired | Shifted | One point short | Equal length, shifted | Shifts by 1 / 3 / 7 | Max m/z residual |
+|---|---|---:|---:|---:|---:|---:|---:|
+| HeLa DIA 100 ng | pre-fix 0.9.0, coarse m/z | 22,113 | 22,113 | 21,990 | 123 | 2,645 / 19,024 / 444 | 5.00000001e-5 Da |
+| HeLa DIA 100 ng | pre-IO 5, MassHigh | 22,113 | 22,113 | 21,990 | 123 | 2,645 / 19,024 / 444 | 0 Da |
+| HeLa DIA 20 ng | pre-fix 0.9.0, coarse m/z | 21,500 | 21,500 | 21,353 | 147 | 923 / 20,139 / 438 | 5.00000001e-5 Da |
+| HeLa DIA 20 ng | pre-IO 5, MassHigh | 21,500 | 21,500 | 21,353 | 147 | 923 / 20,139 / 438 | 0 Da |
+
+The two pre-fix archives and the two historical mzML-sourced archives also declare zero
+chromatogram points in their Parquet footers, although the tables have 1,770 rows (100 ng)
+or 1,720 rows (20 ng). Both later native versions declare the actual count. The direct
+read checks the archives independently of the RC8 reader. The complete negative-control
+comparison reports what the RC8 reader exports from those historical bytes.
+
+Both LCD files were hashed and inventoried directly. Each contains 157 OLE streams,
+centroid data and zero profile-data bytes. Native conversion from those raws was
+skipped on macOS because the LabSolutions IO reader requires Windows. The Blind and HEK
+results compare paired historical archives because independent vendor mzML exports for
+those samples were unavailable in the supplied checkout. The DIA spectrum comparisons
+establish signal pairing and, on the same mzML route, native spectrum IDs. They do not
+establish field-by-field equality of all vendor metadata.
+
+All 20 input files were rehashed after the replay and still matched the manifest byte for byte.
+The source checkout remained at its original commit with its pre-existing working diff.
+
+These measurements and receipt are bound to RC8. Any RC9 rerun is a separate result
+with its own converter hash and fixture-replay receipt.
