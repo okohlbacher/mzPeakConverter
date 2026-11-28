@@ -385,6 +385,19 @@ impl TdfMobilityRemap {
         let (mut lo, mut hi) = (None, None);
         let (mut lo_at, mut hi_at) = (None, None);
         for (i, p) in descr.params.iter_mut().enumerate() {
+            // mzdata 0.68 relabeled the same TDF scan-window endpoints as observed
+            // mobility CV terms. They are the acquisition window, including unobserved
+            // edge scans. Expose the window labels used by mzML and its consumers.
+            let window_name = match p.curie() {
+                Some(curie!(MS:1003437)) => Some("ion mobility lower limit"),
+                Some(curie!(MS:1003438)) => Some("ion mobility upper limit"),
+                _ => None,
+            };
+            if let Some(name) = window_name {
+                p.name = name.into();
+                p.accession = None;
+                p.controlled_vocabulary = None;
+            }
             match p.name.as_str() {
                 "ion mobility lower limit" => {
                     self.remap_param(p);
@@ -2010,14 +2023,17 @@ mod isolation_mobility_band_tests {
         assert!(linear.convert(sb) > linear.convert(se));
 
         let mut descr = SpectrumDescription::default();
-        descr.add_param(
-            Param::new_key_value("ion mobility lower limit", linear.convert(sb))
-                .with_unit_t(&Unit::VoltSecondPerSquareCentimeter),
-        );
-        descr.add_param(
-            Param::new_key_value("ion mobility upper limit", linear.convert(se))
-                .with_unit_t(&Unit::VoltSecondPerSquareCentimeter),
-        );
+        for (curie, name, scan) in [
+            (curie!(MS:1003437), "lowest observed ion mobility", sb),
+            (curie!(MS:1003438), "highest observed ion mobility", se),
+        ] {
+            descr.add_param(Param::builder()
+                .curie(curie)
+                .name(name)
+                .value(linear.convert(scan))
+                .unit(Unit::VoltSecondPerSquareCentimeter)
+                .build());
+        }
         descr.add_param(Param::new_key_value("window group", 3i64));
         let mut scan = ScanEvent::default();
         scan.add_param(
@@ -2049,6 +2065,8 @@ mod isolation_mobility_band_tests {
         // is NOT the identity — so check the first pass's arithmetic on a fresh description below
         // and here only that the band exists once and is ordered.
         assert!(im(lo) <= im(hi));
+        assert_eq!((lo.curie(), hi.curie()), (None, None));
+        assert_eq!((lo.unit, hi.unit), (Unit::VoltSecondPerSquareCentimeter, Unit::VoltSecondPerSquareCentimeter));
         let ion = &descr.precursor[0].ions[0];
         let ps = ion.params.as_ref().unwrap();
         assert_eq!(ps.iter().filter(|p| p.curie() == Some(MZP_IM_WINDOW_LOWER)).count(), 1);
