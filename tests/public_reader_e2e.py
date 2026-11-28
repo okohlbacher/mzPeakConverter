@@ -25,6 +25,7 @@ import numpy as np
 
 NS = "{http://psi.hupo.org/ms/mzml}"
 TYPES = {"MS:1000521": "<f4", "MS:1000523": "<f8", "MS:1000519": "<i4", "MS:1000522": "<i8"}
+TELEMETRY = {"MS:1000818", "MS:1000819", "MS:1000820", "MS:1000821", "MS:1000786"}
 PRIMARY = {"MS:1000514", "MS:1000515", "MS:1000595", "MS:1000617"}
 
 
@@ -36,8 +37,10 @@ def validate_primary(key, declared, sizes):
     if declared < 0:
         raise ValueError(f"invalid defaultArrayLength in {key}: {declared}")
     coordinate = {"MS:1000595"} if key[0] == "chromatogram" else {"MS:1000514", "MS:1000617"}
-    if declared and ("MS:1000515" not in sizes or not coordinate.intersection(sizes)):
-        raise ValueError(f"missing or unsupported primary coordinate/intensity pair in {key}")
+    signal = "MS:1000515" in sizes or (
+        key[0] == "chromatogram" and any(term.startswith("telemetry:") for term in sizes))
+    if declared and (not signal or not coordinate.intersection(sizes)):
+        raise ValueError(f"missing or unsupported primary coordinate/signal pair in {key}")
     for term, size in sizes.items():
         if size != declared:
             raise ValueError(f"primary array {term} in {key} has {size} values; defaultArrayLength is {declared}")
@@ -53,12 +56,13 @@ def entities(path):
                 name = node.get("id")
                 if name in groups:
                     raise ValueError(f"duplicate referenceableParamGroup {name!r}")
-                groups[name] = {c.get("accession"): c.get("unitAccession") for c in node.iter(NS + "cvParam")}
+                groups[name] = {c.get("accession"): (c.get("unitAccession"), c.get("value")) for c in node.iter(NS + "cvParam")}
                 node.clear()
                 continue
             key = (node.tag.split("}")[-1], node.get("id"))
             if key in result:
                 raise ValueError(f"duplicate entity {key}")
+            declared = int(node.get("defaultArrayLength"))
             arrays = {}
             for array in node.iter(NS + "binaryDataArray"):
                 terms = {}
@@ -67,8 +71,12 @@ def entities(path):
                     if name not in groups:
                         raise ValueError(f"unknown referenceableParamGroup {name!r} in {key}")
                     terms.update(groups[name])
-                terms.update({c.get("accession"): c.get("unitAccession") for c in array.iter(NS + "cvParam")})
+                terms.update({c.get("accession"): (c.get("unitAccession"), c.get("value")) for c in array.iter(NS + "cvParam")})
                 known = PRIMARY & terms.keys()
+                if key[0] == "chromatogram":
+                    known |= TELEMETRY & terms.keys()
+                    if not terms.get("MS:1000786", (None, None))[1]:
+                        known.discard("MS:1000786")
                 if not known:
                     continue
                 dtypes = TYPES.keys() & terms.keys()
@@ -76,14 +84,25 @@ def entities(path):
                     raise ValueError(f"unsupported or ambiguous primary array descriptor in {key}: {sorted(terms)}")
                 kind, = known
                 dtype, = dtypes
+                unit, name = terms[kind]
+                length = int(array.get("arrayLength", declared))
+                telemetry = kind in TELEMETRY
                 raw = base64.b64decode(array.findtext(NS + "binary") or "")
                 if "MS:1000574" in terms and raw:
                     raw = zlib.decompress(raw)
                 x = np.frombuffer(raw, dtype=TYPES[dtype]).astype("<f8", copy=False)
+                if telemetry:
+                    if len(x) != length:
+                        raise ValueError(f"telemetry array {kind} in {key} has {len(x)} values; expected {length}")
+                    if length != declared:
+                        # mzML permits explicitly sized auxiliary arrays.
+                        continue
+                    kind = "telemetry:" + json.dumps([kind, name if kind == "MS:1000786" else None, unit],
+                                                      separators=(",", ":"))
                 if kind == "MS:1000595":
-                    divisor = {"UO:0000010": 60, "UO:0000028": 60000, "UO:0000031": 1, None: 1}.get(terms[kind])
+                    divisor = {"UO:0000010": 60, "UO:0000028": 60000, "UO:0000031": 1, None: 1}.get(unit)
                     if divisor is None:
-                        raise ValueError(f"unsupported primary time unit {terms[kind]} in {key}")
+                        raise ValueError(f"unsupported primary time unit {unit} in {key}")
                     x = x / divisor
                 # MS peak intensities exposed by OpenMS use single precision.
                 if kind == "MS:1000515":
@@ -91,7 +110,6 @@ def entities(path):
                 if kind in arrays:
                     raise ValueError(f"duplicate primary array in {key}: {kind}")
                 arrays[kind] = x
-            declared = int(node.get("defaultArrayLength"))
             validate_primary(key, declared, {term: len(x) for term, x in arrays.items()})
             intensity = arrays.get("MS:1000515")
             nonzero = intensity != 0 if intensity is not None else None
@@ -129,7 +147,8 @@ def compare(a, b):
         result["identical_nonzero_primary"] += empty or (x.keys() == y.keys() and all(v[1] == y[k][1] for k, v in x.items()))
         if not (same or empty):
             changed = sorted(k for k in x.keys() | y.keys() if k not in x or k not in y or x[k][0] != y[k][0])
-            label = f"{key[0]} {' '.join(changed)}"
+            changed_roles = sorted({k if k in PRIMARY else "telemetry" for k in changed})
+            label = f"{key[0]} {' '.join(changed_roles)}"
             group = result["differences"].setdefault(label, {"count": 0, "examples": []})
             group["count"] += 1
             if len(group["examples"]) < 3:
@@ -145,7 +164,8 @@ def file_hash(path):
 def reference_entities(path, cache, export_sha=None):
     # Pin the extraction code as well as the actual local reference export.
     extractor = (inspect.getsource(entities) + inspect.getsource(validate_primary)
-                 + inspect.getsource(signature) + repr(sorted(TYPES.items())) + repr(sorted(PRIMARY)))
+                 + inspect.getsource(signature) + repr(sorted(TYPES.items())) + repr(sorted(PRIMARY))
+                 + repr(sorted(TELEMETRY)))
     key = [hashlib.sha256(extractor.encode()).hexdigest(), export_sha or file_hash(path)]
     if cache.exists():
         with gzip.open(cache, "rt") as source:

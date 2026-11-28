@@ -8,12 +8,12 @@ import unittest
 from public_reader_e2e import compare, entities, file_hash, reusable_candidate
 
 
-def array(role, values, unit="", grouped=False):
+def array(role, values, unit="", grouped=False, length=""):
     params = ('<referenceableParamGroupRef ref="double"/>'
               if grouped else '<cvParam accession="MS:1000523"/>')
     params += f'<cvParam accession="{role}" {unit}/>'
     raw = base64.b64encode(struct.pack(f"<{len(values)}d", *values)).decode()
-    return f"<binaryDataArray>{params}<binary>{raw}</binary></binaryDataArray>"
+    return f"<binaryDataArray {length}>{params}<binary>{raw}</binary></binaryDataArray>"
 
 
 class PublicPrimary(unittest.TestCase):
@@ -55,6 +55,37 @@ class PublicPrimary(unittest.TestCase):
         self.assertEqual(compare(seconds, minutes)["identical_primary"], 1)
         empty = self.parse("chromatogram", 0, "")
         self.assertEqual(compare(empty, empty)["identical_primary"], 1)
+
+
+    def test_time_and_telemetry_compare_values_roles_and_units(self):
+        time = array("MS:1000595", [1, 2])
+        pressure = array("MS:1000821", [10, 20], 'unitAccession="UO:0000110"')
+        flow = array("MS:1000820", [10, 20], 'unitAccession="UO:0000271"')
+        row = self.parse("chromatogram", 2, time + pressure)
+        self.assertEqual(compare(row, row)["identical_primary"], 1)
+        for other in (flow, array("MS:1000515", [10, 20]),
+                      array("MS:1000821", [10, 20], 'unitAccession="UO:0010052"'),
+                      array("MS:1000821", [11, 20], 'unitAccession="UO:0000110"')):
+            changed = self.parse("chromatogram", 2, time + other)
+            self.assertEqual(compare(row, changed)["identical_primary"], 0)
+        mixed = self.parse("chromatogram", 2, time + pressure + flow + array("MS:1000515", [1, 2]))
+        self.assertEqual(len(next(iter(mixed.values()))[1]), 4)
+
+    def test_auxiliary_lengths_and_distinct_named_arrays(self):
+        time = array("MS:1000595", [1, 2])
+        auxiliary = array("MS:1000786", [7], 'value="Displacement"', length='arrayLength="1"')
+        signal = array("MS:1000786", [7, 8], 'value="Displacement"')
+        different = array("MS:1000786", [7, 8], 'value="Temperature"')
+        mixed = self.parse("chromatogram", 2, time + auxiliary + signal + different)
+        self.assertEqual(len(next(iter(mixed.values()))[1]), 3)
+        with self.assertRaisesRegex(ValueError, "duplicate primary array"):
+            self.parse("chromatogram", 2, time + signal + signal)
+        with self.assertRaisesRegex(ValueError, "missing or unsupported primary"):
+            self.parse("chromatogram", 2, time + auxiliary)
+        with self.assertRaisesRegex(ValueError, "has 1 values; expected 2"):
+            self.parse("chromatogram", 2, time + array("MS:1000821", [7]))
+        with self.assertRaisesRegex(ValueError, "missing or unsupported primary"):
+            self.parse("spectrum", 2, array("MS:1000514", [10, 20]) + signal)
 
 
 
