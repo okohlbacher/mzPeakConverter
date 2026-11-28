@@ -97,6 +97,42 @@ def metadata(path):
     return records
 
 
+def tdf_members(archive):
+    names = {"analysis.tdf", "analysis.tdf_bin"}
+    members = [info for info in archive.infolist()
+               if Path(info.filename).name.lower() in names
+               and "__MACOSX" not in Path(info.filename).parts]
+    if len(members) != 2 or {Path(i.filename).name.lower() for i in members} != names:
+        raise ValueError(f"expected one native TDF pair in {archive.filename}")
+    if len({Path(i.filename).parent for i in members}) != 1:
+        raise ValueError(f"TDF members occupy different directories in {archive.filename}")
+    return {Path(info.filename).name.lower(): info for info in members}
+
+
+def staged_identity(source, staged, row):
+    if source.stat().st_size != int(row["bytes"]):
+        raise ValueError(f"mirror size changed for {source}")
+    input_sha = digest(source)
+    if row["format"] != "tdf":
+        staged_sha = digest(staged)
+        if staged_sha != input_sha:
+            raise ValueError(f"staged file SHA-256 differs from mirror: {staged}")
+        return input_sha, {staged.name: staged_sha}
+    with zipfile.ZipFile(source) as archive:
+        members = tdf_members(archive)
+        if {file.name for file in staged.iterdir()} != members.keys():
+            raise ValueError(f"staged directory does not contain exactly the native TDF pair: {staged}")
+        verified = {}
+        for name, info in members.items():
+            with archive.open(info) as member:
+                expected = hashlib.file_digest(member, "sha256").hexdigest()
+            actual = digest(staged / name)
+            if actual != expected:
+                raise ValueError(f"staged file SHA-256 differs from mirror ZIP member: {staged / name}")
+            verified[name] = actual
+    return input_sha, verified
+
+
 def stage(work, row):
     source = Path(row["path"])
     if source.stat().st_size != int(row["bytes"]):
@@ -109,16 +145,8 @@ def stage(work, row):
     directory = target / "staged.d"
     directory.mkdir(exist_ok=True)
     with zipfile.ZipFile(source) as archive:
-        names = {"analysis.tdf", "analysis.tdf_bin"}
-        members = [info for info in archive.infolist()
-                   if Path(info.filename).name.lower() in names
-                   and "__MACOSX" not in Path(info.filename).parts]
-        if len(members) != 2 or {Path(i.filename).name.lower() for i in members} != names:
-            raise ValueError(f"expected one native TDF pair in {source}")
-        if len({Path(i.filename).parent for i in members}) != 1:
-            raise ValueError(f"TDF members occupy different directories in {source}")
-        for info in members:
-            with archive.open(info) as src, (directory / Path(info.filename).name.lower()).open("wb") as dst:
+        for name, info in tdf_members(archive).items():
+            with archive.open(info) as src, (directory / name).open("wb") as dst:
                 shutil.copyfileobj(src, dst, 4 << 20)
 
 
@@ -146,7 +174,8 @@ def run_case(ctx, row):
         staged, = (ctx.work / "inputs" / row["id"]).iterdir()
         archive = out / "run.mzpeak"
         options = {"default": [], "point": ["--layout", "point"], "lossless": ["--lossless"]}[row["mode"]]
-        result["input_sha256"] = digest(Path(row["path"]))
+        result["input_sha256"], result["staged_sha256"] = staged_identity(
+            Path(row["path"]), staged, row)
         if expected_error := row.get("source_error"):
             cmd = list(map(str, [ctx.binary, staged, "-o", archive, "--force", *options]))
             result["commands"].append(cmd)
