@@ -58,6 +58,9 @@ The releases API lists 0.68.0 as the latest stable mzdata. The checked release p
 - `MassSpectrometryRun` gained native parameters. The reference adapter accepts legacy archive metadata with no parameter list, reads both default instrument field names, and transfers the new parameters in both directions. The existing pixel-size and scan-settings tests exercise mzML export from rewritten archives.
 - mzdata 0.68.0 corrected the indexed mzML SHA-1. The checksum test hashes the actual bytes through the opening checksum tag for both the original writer output and the converter-adjusted index.
 
+- mzdata 0.68 emits the TDF PASEF scan-window bounds under MS:1003437 and MS:1003438. The TDF adapter recognizes the new terms, orders the original limits and applies the source calibration. The compact and noncompact paths are compared against the same real acquisition.
+- mzdata’s unit-to-parameter helper spells hertz and dalton accessions without the required leading zeros. The converter uses numeric CURIE identity for these known units and preserves literal IDs for custom units. The wire regression exercises both formats.
+
 ## Verification
 
 - Rebuilt the baseline `8471874` converter immediately before testing it. Its 411 unit tests passed, with six fixture-dependent tests ignored. The pixel-size export, short-sidecar diagnostic, product decoding and checksum checks all passed at that baseline.
