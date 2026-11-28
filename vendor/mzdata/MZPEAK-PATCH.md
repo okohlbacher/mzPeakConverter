@@ -14,6 +14,6 @@ A separate, older mzML bug affected isolation windows defined through a referenc
 
 The 0.68.0 path-based imzML reader also began propagating errors for absent sidecar UUID and checksum declarations. We retain those fields as optional in the imzML header parser. If a field is present the converter checks it, and metadata parsing, file opening and indexing still propagate I/O errors. See the retained diff in `src/io/imzml/reader.rs`.
 
-The mzML writer serializes known units from their typed CURIEs. This preserves canonical padding for hertz and dalton, whose upstream unit table contains short strings. It does not rewrite literal accessions carried as application metadata.
+The mzML writer serializes known units from their typed CURIEs, preserving canonical padding for hertz and dalton. Both reader paths resolve unit accessions by numeric CURIE, accepting canonical and older short forms. A recognized accession takes precedence over an advisory unit name regardless of XML attribute order, including in referenceable parameter groups. Literal accessions carried as application metadata keep their original representation.
 
-Remove the Cargo patch once an mzdata release restores these two tags and passes the converter's chromatogram and spectrum product round trips and imzML fidelity fixtures.
+Remove the Cargo patch when an mzdata release passes the converter's inline and grouped product, mzML unit and imzML fidelity regressions.

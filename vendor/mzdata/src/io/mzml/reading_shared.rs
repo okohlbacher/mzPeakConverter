@@ -26,6 +26,13 @@ fn unit_from_accession(accession: &str) -> Unit {
     accession.parse::<CURIE>().map(|curie| Unit::from_curie(&curie)).unwrap_or_default()
 }
 
+fn resolve_unit(accession: Unit, name: Unit) -> Unit {
+    match accession {
+        Unit::Unknown => name,
+        known => known,
+    }
+}
+
 pub(crate) fn decode_latin1_escape(value: &[u8]) -> String {
     quick_xml::escape::escape(encoding_rs::mem::decode_latin1(value).as_ref()).into()
 }
@@ -230,7 +237,8 @@ pub trait CVParamParse: XMLParseBase {
         let mut value = None;
         let mut accession = None;
         let mut controlled_vocabulary = None;
-        let mut unit = Unit::Unknown;
+        let mut unit_name = Unit::Unknown;
+        let mut unit_accession = Unit::Unknown;
 
         for attr_parsed in event.attributes() {
             match attr_parsed {
@@ -288,7 +296,7 @@ pub trait CVParamParse: XMLParseBase {
                                 reader_position, e
                             )
                         });
-                        unit = Unit::from_name(&v);
+                        unit_name = Unit::from_name(&v);
                     }
                     b"unitAccession" => {
                         let v = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0).unwrap_or_else(|e| {
@@ -297,7 +305,7 @@ pub trait CVParamParse: XMLParseBase {
                                 reader_position, e
                             )
                         });
-                        unit = unit_from_accession(&v);
+                        unit_accession = unit_from_accession(&v);
                     }
                     b"unitCvRef" => {}
                     _ => {}
@@ -310,7 +318,7 @@ pub trait CVParamParse: XMLParseBase {
             value.unwrap_or_default().into(),
             accession,
             controlled_vocabulary,
-            unit,
+            resolve_unit(unit_accession, unit_name),
         );
         Ok(param)
     }
@@ -321,8 +329,8 @@ pub trait CVParamParse: XMLParseBase {
         state: MzMLParserState,
     ) -> Result<Param, MzMLParserError> {
         let mut param = Param::new();
-        let mut unit_name = None;
-        let mut unit_accession = None;
+        let mut unit_name = Unit::Unknown;
+        let mut unit_accession = Unit::Unknown;
         for attr_parsed in event.attributes() {
             match attr_parsed {
                 Ok(attr) => match attr.key.as_ref() {
@@ -387,7 +395,7 @@ pub trait CVParamParse: XMLParseBase {
                                 reader_position, e
                             )
                         });
-                        unit_name = Some(Unit::from_name(&v));
+                        unit_name = Unit::from_name(&v);
                     }
                     b"unitAccession" => {
                         let v = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0).unwrap_or_else(|e| {
@@ -396,7 +404,7 @@ pub trait CVParamParse: XMLParseBase {
                                 reader_position, e
                             )
                         });
-                        unit_accession = Some(unit_from_accession(&v));
+                        unit_accession = unit_from_accession(&v);
                     }
                     b"unitCvRef" => {}
                     _ => {}
@@ -404,22 +412,7 @@ pub trait CVParamParse: XMLParseBase {
                 Err(msg) => return Err(MzMLParserError::XMLError(state, msg.into())),
             }
         }
-        if let Some(unit_acc) = unit_accession {
-            match unit_acc {
-                Unit::Unknown => {}
-                _ => {
-                    param.unit = unit_acc;
-                }
-            }
-        }
-        if let Some(unit_name) = unit_name {
-            match unit_name {
-                Unit::Unknown => {}
-                _ => {
-                    param.unit = unit_name;
-                }
-            }
-        }
+        param.unit = resolve_unit(unit_accession, unit_name);
         Ok(param)
     }
 }

@@ -132,3 +132,40 @@ fn rt_window_is_minutes() {
     assert_eq!(kept, BTreeMap::from([(0, 1), (1, 4), (2, 4)]), "tic and sic must keep 0, 1, 2 and 3 s: {times:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn accession_controls_chromatogram_time_for_inline_and_grouped_parameters() {
+    let dir = scratch("unit-precedence");
+    let source = std::fs::read_to_string(CENTROID_ONLY).unwrap();
+    let original = r#"<cvParam cvRef="MS" accession="MS:1000595" name="time array" value="" unitCvRef="UO" unitAccession="UO:0000010" unitName="second" />"#;
+    assert_eq!(source.matches(original).count(), 2);
+    for (i, unit) in [
+        r#"unitAccession="UO:0000010" unitName="minute""#,
+        r#"unitName="minute" unitAccession="UO:0000010""#,
+    ].iter().enumerate() {
+        let conflict = original.replace(r#"unitAccession="UO:0000010" unitName="second""#, unit);
+        for grouped in [false, true] {
+            let xml = if grouped {
+                let end = "</referenceableParamGroupList>";
+                let group = format!(r#"<referenceableParamGroup id="TimeAxis">{conflict}</referenceableParamGroup>{end}"#);
+                source.replace(original, r#"<referenceableParamGroupRef ref="TimeAxis"/>"#)
+                    .replace(r#"<referenceableParamGroupList count="2">"#, r#"<referenceableParamGroupList count="3">"#)
+                    .replace(end, &group)
+            } else {
+                source.replace(original, &conflict)
+            };
+            let input = dir.join(format!("{i}-{grouped}.mzML"));
+            std::fs::write(&input, xml).unwrap();
+            let archive = input.with_extension("mzpeak");
+            mzpc(&input, &archive, &["--layout", "point"]);
+            let (unit, times) = chromatogram_times(&archive, &dir);
+            assert_eq!(unit, "UO:0000031");
+            assert!(times.values().any(|t| close(t, &(0..15).map(|v| f64::from(v) / 60.0).collect::<Vec<_>>())),
+                "TIC did not use seconds (grouped={grouped}, order={i}): {times:?}");
+            assert!(times.values().any(|t| close(t, &(0..10).map(|v| f64::from(v) / 60.0).collect::<Vec<_>>())),
+                "SIC did not use seconds (grouped={grouped}, order={i}): {times:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
