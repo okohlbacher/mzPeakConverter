@@ -32,32 +32,66 @@ def signature(values):
     return (len(values), hashlib.blake2b(values, digest_size=16).hexdigest())
 
 
+def validate_primary(key, declared, sizes):
+    if declared < 0:
+        raise ValueError(f"invalid defaultArrayLength in {key}: {declared}")
+    coordinate = {"MS:1000595"} if key[0] == "chromatogram" else {"MS:1000514", "MS:1000617"}
+    if declared and ("MS:1000515" not in sizes or not coordinate.intersection(sizes)):
+        raise ValueError(f"missing or unsupported primary coordinate/intensity pair in {key}")
+    for term, size in sizes.items():
+        if size != declared:
+            raise ValueError(f"primary array {term} in {key} has {size} values; defaultArrayLength is {declared}")
+
+
 def entities(path):
     result = {}
-    for _, node in etree.iterparse(str(path), tag=(NS + "spectrum", NS + "chromatogram"), huge_tree=True):
+    groups = {}
+    tags = tuple(NS + name for name in ("referenceableParamGroup", "spectrum", "chromatogram"))
+    for _, node in etree.iterparse(str(path), tag=tags, huge_tree=True):
+        if node.tag == NS + "referenceableParamGroup":
+            name = node.get("id")
+            if name in groups:
+                raise ValueError(f"duplicate referenceableParamGroup {name!r}")
+            groups[name] = {c.get("accession"): c.get("unitAccession") for c in node.iter(NS + "cvParam")}
+            node.clear()
+            continue
         key = (node.tag.split("}")[-1], node.get("id"))
         if key in result:
             raise ValueError(f"duplicate entity {key}")
         arrays = {}
         for array in node.iter(NS + "binaryDataArray"):
-            terms = {c.get("accession"): c.get("unitAccession") for c in array.iter(NS + "cvParam")}
+            terms = {}
+            for ref in array.findall(NS + "referenceableParamGroupRef"):
+                name = ref.get("ref")
+                if name not in groups:
+                    raise ValueError(f"unknown referenceableParamGroup {name!r} in {key}")
+                terms.update(groups[name])
+            terms.update({c.get("accession"): c.get("unitAccession") for c in array.iter(NS + "cvParam")})
             known = PRIMARY & terms.keys()
             if not known:
                 continue
+            dtypes = TYPES.keys() & terms.keys()
+            if len(known) != 1 or len(dtypes) != 1:
+                raise ValueError(f"unsupported or ambiguous primary array descriptor in {key}: {sorted(terms)}")
             kind, = known
-            dtype, = TYPES.keys() & terms.keys()
+            dtype, = dtypes
             raw = base64.b64decode(array.findtext(NS + "binary") or "")
             if "MS:1000574" in terms and raw:
                 raw = zlib.decompress(raw)
             x = np.frombuffer(raw, dtype=TYPES[dtype]).astype("<f8", copy=False)
             if kind == "MS:1000595":
-                x = x / {"UO:0000010": 60, "UO:0000028": 60000, "UO:0000031": 1, None: 1}[terms[kind]]
+                divisor = {"UO:0000010": 60, "UO:0000028": 60000, "UO:0000031": 1, None: 1}.get(terms[kind])
+                if divisor is None:
+                    raise ValueError(f"unsupported primary time unit {terms[kind]} in {key}")
+                x = x / divisor
             # MS peak intensities exposed by OpenMS use single precision.
             if kind == "MS:1000515":
                 x = x.astype("<f4")
             if kind in arrays:
                 raise ValueError(f"duplicate primary array in {key}: {kind}")
             arrays[kind] = x
+        declared = int(node.get("defaultArrayLength"))
+        validate_primary(key, declared, {term: len(x) for term, x in arrays.items()})
         intensity = arrays.get("MS:1000515")
         nonzero = intensity != 0 if intensity is not None else None
         fingerprints = {}
@@ -65,7 +99,7 @@ def entities(path):
             whole = signature(x)
             positive = signature(x[nonzero]) if nonzero is not None and len(x) == len(nonzero) else whole
             fingerprints[kind] = (whole, positive)
-        result[key] = int(node.get("defaultArrayLength")), fingerprints
+        result[key] = declared, fingerprints
         node.clear()
         while node.getprevious() is not None:
             del node.getparent()[0]
@@ -73,6 +107,9 @@ def entities(path):
 
 
 def compare(a, b):
+    for rows in (a, b):
+        for key, (declared, arrays) in rows.items():
+            validate_primary(key, declared, {term: values[0][0] for term, values in arrays.items()})
     shared = a.keys() & b.keys()
     result = dict(common=len(shared), independent=len(a), candidate=len(b),
                   only_independent=len(a.keys() - b.keys()), only_candidate=len(b.keys() - a.keys()),
@@ -106,7 +143,8 @@ def file_hash(path):
 
 def reference_entities(path, cache, export_sha=None):
     # Pin the extraction code as well as the actual local reference export.
-    extractor = inspect.getsource(entities) + inspect.getsource(signature) + repr(sorted(TYPES.items())) + repr(sorted(PRIMARY))
+    extractor = (inspect.getsource(entities) + inspect.getsource(validate_primary)
+                 + inspect.getsource(signature) + repr(sorted(TYPES.items())) + repr(sorted(PRIMARY)))
     key = [hashlib.sha256(extractor.encode()).hexdigest(), export_sha or file_hash(path)]
     if cache.exists():
         with gzip.open(cache, "rt") as source:
