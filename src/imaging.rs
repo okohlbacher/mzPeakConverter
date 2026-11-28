@@ -1737,7 +1737,7 @@ pub fn check_ibd(ibd: &Path, content: &[RawParam]) -> Result<IbdCheck> {
     .into_iter()
     .filter_map(|(acc, stated, found)| Some((acc, stated?, found?)))
     .collect();
-    let uuid = content.iter().find(|p| p.accession == "IMS:1000080").map(|p| p.value.clone()).filter(|v| !v.trim().is_empty()).map(|v| (v, hex(&head)));
+    let uuid = stated_ibd_uuid(content).map(|stated| (stated.to_owned(), hex(&head)));
     Ok(IbdCheck { sha1, stated, uuid })
 }
 
@@ -1768,10 +1768,15 @@ pub fn found_uuid_text(found: &str) -> String {
     }
 }
 
+/// The sidecar UUID as stated in the header.
+pub fn stated_ibd_uuid(content: &[RawParam]) -> Option<&str> {
+    content.iter().find(|p| p.accession == "IMS:1000080").map(|p| p.value.as_str()).filter(|v| !v.trim().is_empty())
+}
+
 /// `(stated, found)` when the header states a UUID (`IMS:1000080`) the `.ibd` does not begin with,
 /// compared as [`IbdCheck::uuid_mismatch`] compares them; `None` when it states none or they agree.
 pub fn uuid_mismatch<'a>(content: &'a [RawParam], found: &'a str) -> Option<(&'a str, &'a str)> {
-    let stated = content.iter().find(|p| p.accession == "IMS:1000080").map(|p| p.value.as_str()).filter(|v| !v.trim().is_empty())?;
+    let stated = stated_ibd_uuid(content)?;
     (uuid_hex(stated) != found).then_some((stated, found))
 }
 

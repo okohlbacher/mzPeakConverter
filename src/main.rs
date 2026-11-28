@@ -2926,6 +2926,9 @@ fn convert_to_mzml(
         if let Some(ibd) = imaging::ibd_beside(input).or_else(|| imaging::ibd_beside(&read_path)) {
             match imaging::ibd_uuid(&ibd) {
                 Ok(found) => {
+                    if imaging::stated_ibd_uuid(content).is_none() {
+                        log::warn!("{}: the imzML states no UUID, so .ibd pairing could not be verified for this mzML export", ibd.display());
+                    }
                     if let Some((stated, found)) = imaging::uuid_mismatch(content, &found) {
                         if !force() {
                             return Err(ibd_uuid_mismatch_error(&ibd, stated, found));
@@ -6041,6 +6044,9 @@ fn convert_file(
         if let Some(path) = ibd_path.clone() {
             match imaging::check_ibd(&path, content) {
                 Ok(check) => {
+                    if check.uuid.is_none() && check.stated.is_empty() {
+                        log::warn!("{}: the imzML states neither a UUID nor a checksum, so .ibd pairing could not be verified", path.display());
+                    }
                     let mismatches: Vec<String> = check
                         .mismatches()
                         .map(|(acc, stated, found)| format!("{acc} states {stated}, the file hashes to {found}"))
@@ -16468,6 +16474,28 @@ mod tests {
         let (m, _) = convert("sha256", &format!(r#"<cvParam cvRef="IMS" accession="IMS:1000092" name="ibd SHA-256" value="{sha256}"/>"#));
         assert_eq!(m["imaging"]["provenance"]["ibd_checksum"], "verified");
         ibd_source(&m, "sha256");
+
+        // Exchange the sidecar identity without changing its data layout. With no
+        // declarations in the imzML header neither lane can verify the pairing.
+        let xml = dir.join("unverified.imzML");
+        let sidecar = dir.join("unverified.ibd");
+        let no_proof = base.lines().filter(|line| !line.contains("IMS:1000080") && !line.contains("IMS:1000091")).collect::<Vec<_>>().join("\n");
+        fs::write(&xml, no_proof).unwrap();
+        let mut swapped = fs::read(ibd).unwrap();
+        swapped[..16].fill(0x34);
+        fs::write(sidecar, swapped).unwrap();
+        for suffix in ["mzpeak", "mzML"] {
+            let out = dir.join(format!("unverified.{suffix}"));
+            let (ok, _, log) = run_bin(&[xml.as_os_str(), "-o".as_ref(), out.as_os_str()], &[]);
+            assert!(ok, "{suffix}: {log}");
+            assert!(log.contains(".ibd pairing could not be verified"), "{suffix}: {log}");
+            if suffix == "mzpeak" {
+                let m = index_metadata(&out);
+                let p = &m["imaging"]["provenance"];
+                assert_eq!(p["ibd_checksum"], "not stated");
+                assert_eq!(p["ibd_uuid"], "not stated");
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
