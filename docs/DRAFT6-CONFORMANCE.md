@@ -14,6 +14,14 @@ Baseline: mzPeakConverter 0.18.0 (c4db6fc). Target: [HUPO-PSI mzPeak 0.9 Draft 6
 | Parquet physical properties | Inspect column and offset indexes and statistics on all written row groups, including all-null repeated leaves. |
 | Release | Run local regression tests and independent Draft 6 checks. Stage a representative multi-accession PXD corpus on IBMI and compare source and outputs, including rewrites and round trips. Record versions, accessions, command modes, failures and untested paths. Repeat independent adversarial review on the integrated candidate and rerun affected tests. |
 
+The dependency refresh uses the last fully tested candidate (`5f196cc`, 0.19.0-rc.7) as the numerical baseline. It adds three acceptance checks before the new candidate can be tagged.
+
+| Work | Acceptance evidence |
+|---|---|
+| Refresh upstream Rust dependencies | Compare the local library fork with the current HUPO-PSI reference source and the October experimental re-vendor. Pin the revisions, test the patched reader and writer against the complete PXD and published corpora, and record deliberate version holds with the dependency that requires them. |
+| Reconcile historical examples and decisions | Identify unique tests, benchmarks, calibration observations and review notes in the separate converter checkout. Exercise the supplied examples and preserve their provenance, historical failures, corrections and scope. |
+| Verify independent implementations | Record the actual upstream revisions and releases for the validator, C++, Java, Python and .NET readers. Compare candidate outputs with the independent readers and with physical archive or instrument measurements where readers disagree. |
+
 Track unresolved draft conflicts explicitly. In particular the contact rules disagree on dedicated fields and duplicate parameters. Treat optional provenance and SDRF conventions separately from Core requirements. A full-compliance claim requires demonstrated closure of the applicable mandatory requirements.
 
 ## Contact metadata
