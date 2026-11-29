@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.19.0-rc.13] — 2026-11-29
+
+- Updated both Thermo RAW readers to wrapper 0.8.2. Its rebuilt native reader keeps the full trailer label when no colon ends it, no longer fails on supplemental activation without an earlier reaction, and reports non-positive resolution as missing. [Upstream fixes](https://github.com/mobiusklein/thermorawfilereader.rs/compare/6c0c7e22bcd1d17c3f787016881c8783861c68be...8f86f27b616d67ee4bac2b0736fe8a9fcb377725)
+- Took the upstream mzdata Thermo trailer fix: values are trimmed, blank values are skipped and zero sentinels such as `0.00` are compared numerically. [mzdata patch](vendor/mzdata/MZPEAK-PATCH.md)
+- Refreshed the standalone reference lock (`ipnet` 2.12.3).
+
 ## [0.19.0-rc.12] — 2026-11-28
 
 - Updated both Thermo RAW readers to the same 0.8.1 wrapper and the Bruker and Waters native SDK loader to libloading 0.9.1. Refreshed the converter and standalone reference lockfiles on Rust 1.88. The dependency review compares all direct versions with 0.18.0, RC11 and current upstream releases. [Dependency review](docs/DEPENDENCY-REVIEW.md)

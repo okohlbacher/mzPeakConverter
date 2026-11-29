@@ -440,7 +440,7 @@ version = "0.11"
 optional = true
 
 [dependencies.thermorawfilereader]
-version = "=0.8.1"
+version = "=0.8.2"
 optional = true
 default-features = false
 

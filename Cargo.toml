@@ -1,6 +1,6 @@
 [package]
 name = "mzpeak-convert"
-version = "0.19.0-rc.12"
+version = "0.19.0-rc.13"
 edition = "2024"
 # MSRV floor: 1.88 for Arrow/Parquet and the RustCrypto digests.
 rust-version = "1.88"
@@ -55,7 +55,7 @@ flate2 = "1"
 # spectrum API doesn't surface, including the `MS<n> Isolation Width` that decides whether a precursor
 # window is kept (src/thermo_isolation.rs). Match mzdata's exact pin so both paths
 # share the same .NET bundle.
-thermorawfilereader = { version = "=0.8.1", features = ["net8_0", "nethost-download"] }
+thermorawfilereader = { version = "=0.8.2", features = ["net8_0", "nethost-download"] }
 
 # Optical-image first-IFD dimension reads (dimensions-only, no codecs) for --image embedding.
 # Pinned to match the mzML2mzPeak prototype exactly.
