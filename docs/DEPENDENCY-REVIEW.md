@@ -1,6 +1,6 @@
 # Dependency review
 
-Upstream releases and Git revisions were checked on 2026-11-28. The reference import used `d094bc2456a1035ee5ddb4b6c979e9e650b2509b`, which was the main-branch head at both the HUPO-PSI and historical `mobiusklein` repository URLs. [Reference provenance and test instructions](REFERENCE-VENDOR.md)
+Upstream releases and Git revisions were checked on 2026-11-28 and again on 2026-11-29 for RC13. The reference import used `d094bc2456a1035ee5ddb4b6c979e9e650b2509b`, which was the main-branch head at both the HUPO-PSI and historical `mobiusklein` repository URLs. [Reference provenance and test instructions](REFERENCE-VENDOR.md)
 
 ## Direct dependencies resolved by the converter
 
@@ -33,7 +33,7 @@ The columns compare the original 0.18.0 release (`c4db6fc`), RC11 and RC12. Each
 | `serde_yaml` | 0.9.34+deprecated | 0.9.34+deprecated | 0.9.34+deprecated | 0.9.34+deprecated |
 | `sha1` | 0.10.7 | 0.11.0 | 0.11.0 | 0.11.0 |
 | `sha2` | 0.10.9 | 0.11.2 | 0.11.2 | 0.11.2 |
-| `thermorawfilereader` | 0.7.2 | 0.8.0 | 0.8.1 | 0.8.1 |
+| `thermorawfilereader` | 0.7.2 | 0.8.0 | 0.8.1 | 0.8.2 (taken in RC13) |
 | `tiff` | 0.11.3 | 0.11.3 | 0.11.3 | 0.11.3 |
 | `timsrust` | 0.4.1 | 0.4.1 | 0.4.1 | 0.6.8 |
 | `zip` | 4.1.0 | 4.6.1 | 4.6.1 | 9.9.0 |
@@ -126,3 +126,25 @@ The frozen production source is `60f91c0738f9899f95eef2727d977fb1cfcddcb0`. The 
 - RC12 reopened four independent upstream Rust archives and four RC11-written archives. All 49 entities in each retained the same decoded fingerprints as on RC11. The primary arrays and IDs matched the independent reader in all eight. Strict comparison across all array roles still exposes the upstream TIC annotation difference in the four upstream-written archives. Two historical archives from the supplied converter checkout were also replayed against their original imaging and wavelength sources. [Historical examples](LOCAL-EXAMPLES.md)
 
 The [release report](DRAFT6-RESULTS.md) records the IBMI PXD mirror and Windows SDK comparisons. Its RC11 sections retain the larger public-archive and independent-reader campaign for that specific candidate.
+
+## RC13 upstream refresh
+
+On 2026-11-29, HUPO-PSI mzPeak (`d094bc2`), the Draft 6 specification (`d62f97c`), mzPeak.NET (`a4c810f`), mzPeakJ (0.13.0, `fb4724f`), OpenMS mzpeak (`abba612`) and mzPeakValidator (0.9.25) were still at the revisions RC12 used. mzdata 0.68.0 is still the latest release. Its main branch gained one commit, `d71fba6`, and `thermorawfilereader` published 0.8.2. RC13 takes both:
+
+- `thermorawfilereader` and `dotnetrawfilereader-sys` 0.8.2 (crate SHA-256 `628518f7…` and `8f641339…`). The Rust sources and features are unchanged. The rebuilt native `librawfilereader.dll` keeps a trailer label's last character unless it is a colon. It also stops a supplemental-activation crash on scans without an earlier reaction and reports non-positive resolution as missing. [Upstream fixes](https://github.com/mobiusklein/thermorawfilereader.rs/compare/6c0c7e22bcd1d17c3f787016881c8783861c68be...8f86f27b616d67ee4bac2b0736fe8a9fcb377725)
+- mzdata `d71fba6` in vendored `src/io/thermo/reader.rs`: trailer values are trimmed, blank values skipped, and zero sentinels compared numerically. [Upstream fix](https://github.com/mobiusklein/mzdata/commit/d71fba62b55c03b1152e1983717c2ede7e676a38) · [Patch notes](../vendor/mzdata/MZPEAK-PATCH.md)
+- Standalone reference lock: `ipnet` 2.12.3. Both lockfiles then report no further compatible updates on Rust 1.88. Converter lock SHA-256 `bd0606e2c1ec890dfd20be16b67a9eb1aa1c88b8e1a40068df628f9846eab260`, standalone lock `a698718a012b623b0be9e3ebdf892574dc3ee57f0f20615d42c70842267ec97d`.
+
+The held versions and their reasons from the RC12 review are unchanged (`quick-xml` 0.42, `netcorehost` 0.22, timsrust 0.6, rusqlite 0.43).
+
+### RC13 Linux recheck
+
+The frozen source `c3de200` was built on IBMI dax with `cargo build --release --locked`. Binary SHA-256 is `14cca9250ad43165a9e41ca694e2fdc0e82a515ad3574c5030824bd2e350cf96`.
+
+- The Rust suite passed 748 tests with `--include-ignored`.
+- The 31 pinned mirror inputs gave 30 full round trips and the expected rejection of the damaged Thermo RAW. All 90 Draft 6 gates passed with zero errors, warnings and unchecked items, across 241,677 spectra.
+- Against RC12, the 14 mzML, four TDF and four of the 12 readable Thermo cases differ only in the version string and the SHA-1 of the source archive that follows from it.
+- Eight Thermo cases differ in content, and only in the spectrum `parameters` column and the mzML user parameters exported from it. Peaks, arrays, precursors, activation and resolution are unchanged. The fix dropped zero `Monoisotopic M/Z` sentinels such as `0.00` (13 to 8,007 spectra per run). In PXD033100 and PXD071075 it also dropped blank `HCD Energy` values and parsed padded ones as numbers. In those two runs the verbatim `vendor_scan_trailers` facet now keeps the vendor's `\x01` section-marker label, which 0.8.1 truncated to an empty string.
+- No scan in this corpus reaches the supplemental-activation or non-positive-resolution paths.
+
+Receipts are under `target/ibmi-release/rc13-linux/` (`evidence/rc12-vs-rc13-mirror.json`, `evidence/thermo-column-diff.json`). Raw outputs are at `/scratch/kohlbach/mzpc-d6-rc13-20261129` on dax. The Windows SDK lanes, independent readers and the 61-archive public campaign were not rerun. RC13 changes neither the non-Thermo readers nor the writer, and the changed .NET reader is the same file on Linux and Windows.
