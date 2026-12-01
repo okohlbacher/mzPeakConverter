@@ -10,13 +10,13 @@
     "instrument_configuration": {
       "type": "object",
       "description": "Describes a single instrument configuration that was used. Analogous to https://peptideatlas.org/tmp/mzML1.1.0.html#instrumentConfiguration",
-      "required": ["id", "components", "parameters", "software_reference"],
+      "required": ["id", "components", "parameters", "software_id"],
       "properties": {
         "components": {
           "type": "array",
           "items": { "$ref": "#/definitions/component_type" }
         },
-        "software_reference": {
+        "software_id": {
           "type": "string",
           "description": "The identifier for a software that was associated with the data acquisition process."
         },

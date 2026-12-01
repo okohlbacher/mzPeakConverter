@@ -790,7 +790,8 @@ impl From<&mzdata::meta::Software> for Software {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ProcessingMethod {
     pub order: i8,
-    pub software_reference: String,
+    #[serde(alias = "software_reference")]
+    pub software_id: String,
     pub parameters: Vec<MetaParam>,
 }
 
@@ -798,7 +799,7 @@ impl From<ProcessingMethod> for mzdata::meta::ProcessingMethod {
     fn from(value: ProcessingMethod) -> Self {
         Self {
             order: value.order,
-            software_reference: value.software_reference,
+            software_reference: value.software_id,
             params: value.parameters.into_iter().map(|p| p.into()).collect(),
         }
     }
@@ -818,7 +819,7 @@ impl From<&mzdata::meta::ProcessingMethod> for ProcessingMethod {
         ensure_data_transformation_term(&mut parameters);
         Self {
             order: value.order,
-            software_reference: value.software_reference.clone(),
+            software_id: value.software_reference.clone(),
             parameters,
         }
     }
@@ -919,7 +920,8 @@ pub struct InstrumentConfiguration {
     /// A set of parameters that describe the instrument such as the model name or serial number
     pub parameters: Vec<MetaParam>,
     /// A reference to the data acquisition software involved in processing this configuration
-    pub software_reference: String,
+    #[serde(alias = "software_reference")]
+    pub software_id: String,
     /// A unique identifier translated to an ordinal identifying this configuration
     pub id: u32,
 }
@@ -929,7 +931,7 @@ impl From<InstrumentConfiguration> for mzdata::meta::InstrumentConfiguration {
         Self {
             components: value.components.into_iter().map(|v| v.into()).collect(),
             params: value.parameters.into_iter().map(|v| v.into()).collect(),
-            software_reference: value.software_reference,
+            software_reference: value.software_id,
             id: value.id,
         }
     }
@@ -945,7 +947,7 @@ impl From<&mzdata::meta::InstrumentConfiguration> for InstrumentConfiguration {
         Self {
             components: value.components.iter().map(Component::from).collect(),
             parameters,
-            software_reference: value.software_reference.clone(),
+            software_id: value.software_reference.clone(),
             id: value.id,
         }
     }

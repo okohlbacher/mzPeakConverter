@@ -11235,7 +11235,7 @@ mod tests {
         );
         let pressure = &chroms[2];
         assert_eq!(pressure.chromatogram_type(), ChromatogramType::PressureChromatogram);
-        assert!(pressure.params().iter().any(|p| p.curie() == Some(mzdata::curie!(MS:1003019))), "the type is a parameter too");
+        assert!(!pressure.params().iter().any(|p| p.curie() == Some(mzdata::curie!(MS:1003019))), "Draft 6: the type is in its column, not repeated in parameters");
         let p = pressure.arrays.get(&ArrayType::PressureArray).expect("a pressure array");
         assert_eq!((p.unit, p.dtype), (Unit::Pascal, BinaryDataArrayType::Float64));
         assert_eq!(p.to_f64().unwrap().iter().map(|pa| (pa / 1e5) as f32).collect::<Vec<_>>(), [180.0, 170.02]);
@@ -15166,7 +15166,7 @@ mod tests {
         let software: Vec<&str> = md["software_list"].as_array().unwrap().iter().filter_map(|s| s["id"].as_str()).collect();
         assert!(software.contains(&"Compass Xtract"), "{software:?}");
         let refs: Vec<&str> = md["data_processing_method_list"].as_array().unwrap().iter()
-            .flat_map(|dp| dp["methods"].as_array().unwrap().iter().filter_map(|m| m["software_reference"].as_str()))
+            .flat_map(|dp| dp["methods"].as_array().unwrap().iter().filter_map(|m| m["software_id"].as_str()))
             .collect();
         assert!(refs.contains(&"Compass Xtract") && !refs.contains(&"Compass_x0020_Xtract"), "{refs:?}");
 

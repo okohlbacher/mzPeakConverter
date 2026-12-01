@@ -1151,9 +1151,21 @@ pub struct ScanBuilder {
     scan_windows: LargeListBuilder<ScanWindowBuilder>,
     extra: Vec<Box<dyn StructVisitorBuilder<mzdata::spectrum::ScanEvent>>>,
     curies_to_mask: Vec<CURIE>,
+    /// VENDORED PATCH (Draft 6, wavelength-spectra.md): a wavelength scan has no ion mobility and
+    /// no spectrum reference, so those always-null columns are not written for it.
+    wavelength: bool,
 }
 
+/// Columns of the MS scan table that the wavelength scan table does not define.
+const MS_ONLY_SCAN_COLUMNS: &[&str] = &["ion_mobility_value", "ion_mobility_type", "spectrum_reference"];
+/// Their positions in [`ScanBuilder`]'s column list, in descending order for removal.
+const MS_ONLY_SCAN_POSITIONS: [usize; 3] = [9, 7, 6];
+
 impl ScanBuilder {
+    pub fn for_wavelength_spectra() -> Self {
+        Self { wavelength: true, ..Default::default() }
+    }
+
     pub fn extend_extra_fields(
         &mut self,
         iter: impl IntoIterator<Item = Box<dyn StructVisitorBuilder<mzdata::spectrum::ScanEvent>>>,
@@ -1176,6 +1188,9 @@ impl VisitorBase for ScanBuilder {
             field!("instrument_configuration_id", DataType::UInt32),
             field!("spectrum_reference", DataType::LargeUtf8),
         ];
+        if self.wavelength {
+            fields.retain(|f| !MS_ONLY_SCAN_COLUMNS.contains(&f.name().as_str()));
+        }
         fields.extend(self.parameters.fields());
         fields.push(field!(
             "scan_windows",
@@ -1331,6 +1346,11 @@ impl ArrayBuilder for ScanBuilder {
             self.parameters.finish(),
             finish_it!(self.scan_windows),
         ];
+        if self.wavelength {
+            for i in MS_ONLY_SCAN_POSITIONS {
+                arrays.remove(i);
+            }
+        }
         finish_extra!(self, arrays);
         Arc::new(StructArray::new(schema.into(), arrays, None))
     }
@@ -1351,6 +1371,11 @@ impl ArrayBuilder for ScanBuilder {
             self.parameters.finish_cloned(),
             finish_cloned!(self.scan_windows),
         ];
+        if self.wavelength {
+            for i in MS_ONLY_SCAN_POSITIONS {
+                arrays.remove(i);
+            }
+        }
         finish_cloned_extra!(self, arrays);
         Arc::new(StructArray::new(schema.into(), arrays, None))
     }
@@ -3054,6 +3079,9 @@ impl ChromatogramDetailsBuilder {
             self.chromatogram_type.append_null();
         } else {
             self.chromatogram_type.append_value(&ctype);
+            // VENDORED PATCH (Draft 6, metadata-tables.md): a term in the type column MUST NOT also
+            // be in `parameters`.
+            self.curies_to_mask.push(ctype);
         }
         self.data_processing_ref.append_null();
 
@@ -3551,6 +3579,9 @@ impl WavelengthSpectrumDetailsBuilder {
 
         self.curies_to_mask
             .extend_from_slice(BUILTIN_SPECTRUM_PARAMS);
+        // VENDORED PATCH (Draft 6): BUILTIN_SPECTRUM_PARAMS masks only the MS1/MSn types; mask
+        // whatever type this wavelength spectrum carries in its column (e.g. MS:1000804).
+        self.curies_to_mask.extend(spectrum_type);
 
         self.parameters
             .append_iter(item.params().iter().filter(|p| {
@@ -3743,13 +3774,25 @@ impl ArrayBuilder for WavelengthSpectrumDetailsBuilder {
     }
 }
 
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub struct WavelengthSpectrumBuilder {
     spectrum_index_counter: u64,
     scan_index_counter: u64,
     pub(crate) spectrum: WavelengthSpectrumDetailsBuilder,
     pub(crate) scan: ScanBuilder,
     id_to_index: HashMap<String, u64>,
+}
+
+impl Default for WavelengthSpectrumBuilder {
+    fn default() -> Self {
+        Self {
+            spectrum_index_counter: 0,
+            scan_index_counter: 0,
+            spectrum: Default::default(),
+            scan: ScanBuilder::for_wavelength_spectra(),
+            id_to_index: Default::default(),
+        }
+    }
 }
 
 impl WavelengthSpectrumBuilder {

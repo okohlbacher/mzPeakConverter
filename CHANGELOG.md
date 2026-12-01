@@ -4,7 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## [0.19.0] — 2026-10-23
+## [0.19.0] — 2026-12-01
+
+**Output change (every archive): mzPeak 0.9 Draft 6.** Instrument configurations and processing
+methods carry `software_id` (was `software_reference`; archives with the old key still read). The
+`chromatogram_type` and wavelength `spectrum_type` terms are no longer repeated in `parameters`.
+The lowest and highest observed ion mobility are written under their PSI-MS terms `MS:1003437` and
+`MS:1003438` (were `MS:1003439`/`MS:1003440`, the ion mobility frame terms). The wavelength scan
+table no longer has the always-null `ion_mobility_value`, `ion_mobility_type` and
+`spectrum_reference` columns, which Draft 6 does not define for it (#3).
+
 
 **Output change (every archive).** The vendored reference implementation is re-based on upstream
 `mobiusklein/mzpeak_prototyping@40c6552` (24 commits after `eb08ba0`), which follows the current

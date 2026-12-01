@@ -1923,7 +1923,7 @@ fn filter_processing_entry(opts: &FilterOpts, id: &str, software: &str) -> serde
         "id": id,
         "methods": [{
             "order": 1,
-            "software_reference": software,
+            "software_id": software,
             "parameters": [
                 {"accession": null, "name": "filter options", "unit": null, "value": desc},
                 {"accession": "MS:1001486", "name": "data filtering", "unit": null, "value": null}
@@ -2109,7 +2109,7 @@ mod tests {
             serde_json::json!({"software_list": software, "data_processing_method_list": processing})
         };
         let plan = |index: &serde_json::Value| FilterStep::plan(index.as_object().unwrap(), &opts);
-        let step = |s: &FilterStep| (s.processing["id"].as_str().unwrap().to_string(), s.processing["methods"][0]["software_reference"].as_str().unwrap().to_string());
+        let step = |s: &FilterStep| (s.processing["id"].as_str().unwrap().to_string(), s.processing["methods"][0]["software_id"].as_str().unwrap().to_string());
 
         let older = index(
             serde_json::json!([{"id": "Xcalibur", "version": ""}, {"id": "mzpeak-convert", "version": "0.16.0"}]),

@@ -419,7 +419,7 @@ fn software_and_processing_ids_stay_unique_across_round_trips() {
     assert_eq!(processing[processing.len() - 2..], ["mzpeak_convert_filter", "mzpeak_convert_filter_2"]);
     unique(&md["software_list"], "software of a filter of a filter");
     for dp in md["data_processing_method_list"].as_array().unwrap().iter().filter(|dp| dp["id"].as_str().unwrap().starts_with("mzpeak_convert_filter")) {
-        let named = dp["methods"][0]["software_reference"].as_str().unwrap();
+        let named = dp["methods"][0]["software_id"].as_str().unwrap();
         let entry = md["software_list"].as_array().unwrap().iter().find(|s| s["id"] == named).unwrap_or_else(|| panic!("{named} is not listed"));
         assert_eq!(entry["version"], VERSION);
     }

@@ -1242,7 +1242,7 @@ impl WatersReader {
             descr.add_param(
                 Param::builder()
                     .name("lowest observed ion mobility")
-                    .curie(mzdata::curie!(MS:1003439))
+                    .curie(mzdata::curie!(MS:1003437))
                     .value(lo as f64)
                     .unit(Unit::Millisecond)
                     .build(),
@@ -1250,7 +1250,7 @@ impl WatersReader {
             descr.add_param(
                 Param::builder()
                     .name("highest observed ion mobility")
-                    .curie(mzdata::curie!(MS:1003440))
+                    .curie(mzdata::curie!(MS:1003438))
                     .value(hi as f64)
                     .unit(Unit::Millisecond)
                     .build(),
