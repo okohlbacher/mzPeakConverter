@@ -12,12 +12,8 @@ use mzdata::{
     },
 };
 use parquet::{
-    arrow::{ArrowSchemaConverter, ArrowWriter, arrow_writer::ArrowWriterOptions},
-    basic::{Compression, Encoding, ZstdLevel},
-    encryption::encrypt::FileEncryptionProperties,
-    file::{
-        metadata::SortingColumn,
-        properties::{
+    arrow::{ArrowSchemaConverter, ArrowWriter, arrow_writer::ArrowWriterOptions}, basic::{Compression, Encoding, ZstdLevel}, encryption::encrypt::FileEncryptionProperties, file::{
+        metadata::SortingColumn, properties::{
             DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT, EnabledStatistics, WriterProperties, WriterVersion,
         },
     },
@@ -117,7 +113,7 @@ macro_rules! implement_mz_metadata {
             self.append_key_value_metadata(
                 "run".to_string(),
                 Some(
-                    serde_json::to_string_pretty(self.mz_metadata.run_description().unwrap())
+                    serde_json::to_string_pretty(&$crate::param::MassSpectrometryRun::from(self.mz_metadata.run_description().unwrap()))
                         .unwrap(),
                 ),
             );
@@ -163,11 +159,15 @@ impl EntryMetadataDerivedFromData {
 
 pub struct GenericDataArrayWriter {
     data_buffers: ArrayBufferWriterVariants,
+    // DELIBERATE DEVIATION (see `row_group`): upstream sizes row groups from `config.row_group_size`
+    // here; the `RowGroupCutter` does it, so the field is only carried.
+    #[allow(dead_code)]
+    config: WriteBatchConfig,
 }
 
 impl GenericDataArrayWriter {
-    pub fn new(data_buffers: ArrayBufferWriterVariants) -> Self {
-        Self { data_buffers }
+    pub fn new(data_buffers: ArrayBufferWriterVariants, config: WriteBatchConfig) -> Self {
+        Self { data_buffers, config }
     }
 
     /// Fit an [`MZDeltaModel`] instance on the provided (sparse) spectrum signal, and return the parameter
@@ -200,7 +200,7 @@ impl GenericDataArrayWriter {
         &mut self,
         binary_array_map: &BinaryArrayMap,
         is_profile: bool,
-        series_time: Option<f32>,
+        series_time: Option<f64>,
         series_index: u64,
     ) -> io::Result<EntryMetadataDerivedFromData> {
         // The sort axis is m/z when the spectrum carries one. A GRID-ENCODED spectrum carries an
@@ -322,7 +322,7 @@ impl GenericDataArrayWriter {
         &mut self,
         peaks: &[C],
         series_index: u64,
-        series_time: Option<f32>,
+        series_time: Option<f64>,
     ) -> Result<EntryMetadataDerivedFromData, ArrayRetrievalError> {
         let ctx = self.buffers().buffer_context();
         if let Some(encoding) = self.use_chunked_encoding().cloned() {
@@ -449,6 +449,8 @@ pub trait AbstractMzPeakWriter {
     fn controlled_vocabularies(&self) -> &[ControlledVocabularyEntry];
     fn controlled_vocabularies_mut(&mut self) -> &mut Vec<ControlledVocabularyEntry>;
 
+    fn write_batch_config(&self) -> WriteBatchConfig;
+
     /// Append an arbitrary key bytestring with an optional value to the (current) Parquet file
     fn append_key_value_metadata(&mut self, key: String, value: Option<String>);
 
@@ -557,13 +559,13 @@ pub trait AbstractMzPeakWriter {
         let buffers: ArrayBufferWriterVariants = ArrayBuffersBuilder::default()
             .add_default_fields_for_context(BufferContext::WavelengthSpectrum)
             .with_context(BufferContext::WavelengthSpectrum)
-            .add_override(
+            .add_mapping(
                 WAVELENGTH_ARRAY
                     .clone()
                     .with_dtype(mzdata::spectrum::BinaryDataArrayType::Float64),
                 WAVELENGTH_ARRAY.clone(),
             )
-            .add_override(
+            .add_mapping(
                 INTENSITY_ARRAY
                     .clone()
                     .with_context(BufferContext::WavelengthSpectrum)
@@ -578,7 +580,7 @@ pub trait AbstractMzPeakWriter {
                 false,
             )
             .into();
-        GenericDataArrayWriter::new(buffers)
+        GenericDataArrayWriter::new(buffers, self.write_batch_config())
     }
 
     /// Check if the data buffers are full, and flush them if so
@@ -710,7 +712,7 @@ pub trait AbstractMzPeakWriter {
                             writer
                                 .buffers()
                                 .include_time()
-                                .then(|| spectrum.start_time() as f32),
+                                .then(|| spectrum.start_time()),
                             series_index,
                         )?;
                         let entry_writer = self.wavelength_entry_buffer_mut();
@@ -789,7 +791,7 @@ pub trait AbstractMzPeakWriter {
         let is_profile = spectrum.signal_continuity() == SignalContinuity::Profile;
         let include_time = self.spectrum_data_buffer_mut().include_time();
         let spectrum_time = if include_time {
-            Some(spectrum.start_time() as f32)
+            Some(spectrum.start_time())
         } else {
             None
         };
@@ -906,7 +908,7 @@ pub trait AbstractMzPeakWriter {
     fn write_peaks<C: ToMzPeakDataSeries>(
         &mut self,
         spectrum_count: u64,
-        mut spectrum_time: Option<f32>,
+        mut spectrum_time: Option<f64>,
         peaks: &[C],
     ) -> Result<EntryMetadataDerivedFromData, ArrayRetrievalError> {
         let include_time = self.spectrum_data_buffer_mut().include_time();
@@ -954,8 +956,6 @@ pub trait AbstractMzPeakWriter {
         }
     }
 
-    fn write_batch_config(&self) -> WriteBatchConfig;
-
     fn compression(&self) -> Compression;
 
     fn shuffle_mz(&self) -> bool;
@@ -971,7 +971,7 @@ pub trait AbstractMzPeakWriter {
             log::warn!("Initializing default spectrum peak writer");
             let peak_buffer_file = tempfile::tempfile()?;
             let builder = ArrayBuffersBuilder::default()
-                .extend_overrides(
+                .extend_mappings(
                     self.spectrum_data_buffer_mut()
                         .overrides()
                         .iter()
@@ -1096,7 +1096,7 @@ pub trait AbstractMzPeakWriter {
         let peaks = spectrum.peaks();
 
         let spectrum_time = if self.spectrum_data_buffer_mut().include_time() {
-            Some(spectrum.start_time() as f32)
+            Some(spectrum.start_time())
         } else {
             None
         };
@@ -1402,7 +1402,18 @@ pub trait AbstractMzPeakWriter {
             {
                 log::debug!("{}: shuffling", c.path());
                 data_props =
+                    data_props.set_column_encoding(c.path().clone(), Encoding::BYTE_STREAM_SPLIT)
+                              .set_column_dictionary_enabled(c.path().clone(), false);
+            }
+            if colpath.contains("intensity") && matches!(c.physical_type(), parquet::basic::Type::INT32) {
+                data_props =
+                    data_props.set_column_encoding(c.path().clone(), Encoding::BYTE_STREAM_SPLIT)
+                              .set_column_dictionary_enabled(c.path().clone(), false);
+            }
+            if colpath.contains("_grid") && colpath.contains("indices") {
+                data_props =
                     data_props.set_column_encoding(c.path().clone(), Encoding::BYTE_STREAM_SPLIT);
+                data_props = data_props.set_column_dictionary_enabled(c.path().clone(), false)
             }
             if colpath.contains("ion_mobility") {
                 log::debug!(
@@ -1562,6 +1573,7 @@ pub trait AbstractMzPeakWriter {
             .columns()
             .iter()
             .any(|c| c.path().parts().iter().any(|part| part == "mz_grid"));
+        let mut dict_page_mult = 1;
 
         for c in parquet_schema.columns().iter() {
             let colpath = c.path().to_string();
@@ -1591,8 +1603,7 @@ pub trait AbstractMzPeakWriter {
                     "{}: ion mobility detected, increasing dictionary size",
                     c.path()
                 );
-                data_props = data_props
-                    .set_dictionary_page_size_limit(DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT * 2);
+                dict_page_mult = dict_page_mult.max(2)
             }
             let colpath = c.path().string();
             if (c.name() == "intensity"
@@ -1686,6 +1697,19 @@ pub trait AbstractMzPeakWriter {
                     .set_column_dictionary_enabled(c.path().clone(), false)
                     .set_column_encoding(c.path().clone(), Encoding::DELTA_BINARY_PACKED);
             }
+            if colpath.contains("intensity") && matches!(c.physical_type(), parquet::basic::Type::INT32) {
+                data_props =
+                    data_props.set_column_encoding(c.path().clone(), Encoding::BYTE_STREAM_SPLIT)
+                              .set_column_dictionary_enabled(c.path().clone(), false);
+            }
+            if colpath.contains("_grid") && colpath.contains("indices") {
+                if colpath.contains("_mz_") || colpath.contains(".mz") && !shuffle_mz {}
+                else {
+                    data_props =
+                        data_props.set_column_encoding(c.path().clone(), Encoding::BYTE_STREAM_SPLIT);
+                    data_props = data_props.set_column_dictionary_enabled(c.path().clone(), false)
+                }
+            }
             // The caller's per-role overrides win over every rule above.
             let overrides = write_batch_config.data_encodings;
             let role = if c.name() == "intensity" || colpath.ends_with("intensity.list.item") {
@@ -1707,6 +1731,9 @@ pub trait AbstractMzPeakWriter {
                 .set_column_dictionary_enabled(c.path().clone(), dictionary)
                 .set_column_encoding(c.path().clone(), encoding);
         }
+
+        data_props = data_props
+                    .set_dictionary_page_size_limit(DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT * dict_page_mult);
 
         if let Some(encryption_props) = encryption_properties {
             data_props = data_props.with_file_encryption_properties(encryption_props)

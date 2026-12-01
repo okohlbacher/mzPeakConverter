@@ -2314,13 +2314,14 @@ dependencies = [
 
 [[package]]
 name = "mzdata-bindata"
-version = "0.67.1"
+version = "0.67.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6bb729051b239bc5e1640041d36cd092042cf439477a71fbe37c268932532909"
+checksum = "8a3d97e0bb0a6b9769627856bcc3408d41da2f6a0957e6f024842dc838804b56"
 dependencies = [
  "base64-simd",
  "bytemuck",
  "flate2",
+ "identity-hash",
  "log",
  "mzdata-param",
  "mzpeaks",
@@ -2336,9 +2337,9 @@ dependencies = [
 
 [[package]]
 name = "mzdata-meta"
-version = "0.67.1"
+version = "0.67.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "514512ed7160392fbd66672751e45aefeee911216536f304ebf0824fef1fbcb4"
+checksum = "f2188a19b9ed17ed3e088f8d3cf19f980f2e7ee1e31d194657728c8e53f3bdaa"
 dependencies = [
  "bitflags 2.13.2",
  "chrono",
@@ -2355,9 +2356,9 @@ dependencies = [
 
 [[package]]
 name = "mzdata-param"
-version = "0.67.1"
+version = "0.67.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "26ee75363a5ba8349e635aca93d1a9250dfb2aa2eb45779f986cfb1bfb9cda5f"
+checksum = "7bef4e24fd09ecf3b802e0fd09f2db98d584b010b7c931bef3f5505c5bbf9980"
 dependencies = [
  "bincode",
  "context_error",
@@ -2373,9 +2374,9 @@ dependencies = [
 
 [[package]]
 name = "mzdata-spectrum"
-version = "0.67.1"
+version = "0.67.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b78be08d4553371209b1f1aabce18a913c693c770ec7d2e5f221d2d628357945"
+checksum = "595958b3717b58f5b0ff6f3c47e108c89e220dd1a2df8236dfef77c644a550e7"
 dependencies = [
  "identity-hash",
  "log",
@@ -2393,7 +2394,7 @@ dependencies = [
 
 [[package]]
 name = "mzpeak-convert"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "anyhow",
  "arrow",
@@ -2434,6 +2435,7 @@ dependencies = [
  "base64-simd",
  "bytemuck",
  "bytes",
+ "chrono",
  "clap",
  "csv",
  "env_logger",
@@ -2455,6 +2457,7 @@ dependencies = [
  "serde_with",
  "sha2 0.11.0",
  "tempfile",
+ "thiserror 2.0.21",
  "timsrust",
  "tokio-stream",
  "walkdir",

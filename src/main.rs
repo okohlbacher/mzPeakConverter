@@ -66,6 +66,7 @@ mod thermo_status;
 mod thermo_trailers;
 mod thermo_isolation;
 mod thermo_centroids;
+mod intensity_precision;
 mod run_metadata;
 mod agilent_meta;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -212,6 +213,59 @@ static REPRESENTATION: std::sync::OnceLock<RepresentationArg> = std::sync::OnceL
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 fn representation() -> RepresentationArg {
     *REPRESENTATION.get().unwrap_or(&RepresentationArg::Both)
+}
+
+/// `--mz-ppm` and `--intensity-rel-error`, published like [`REPRESENTATION`].
+static MZ_PPM: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+static INTENSITY_REL: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+
+fn mz_ppm() -> Option<f64> {
+    *MZ_PPM.get().unwrap_or(&None)
+}
+
+/// `--intensity-rel-error`: the bound and the mantissa bits that keep it.
+fn intensity_rel() -> Option<(f64, u32)> {
+    INTENSITY_REL.get().copied().flatten().and_then(|rel| Some((rel, intensity_precision::mantissa_bits(rel)?)))
+}
+
+/// Apply `--intensity-rel-error` to a spectrum about to be written (after the source side counted it).
+fn round_intensities(spec: &mut MultiLayerSpectrum) {
+    if let Some((_, bits)) = intensity_rel() {
+        intensity_precision::apply(spec, bits);
+    }
+}
+
+/// The `--mz-ppm` policy: a linear grid fitted per chunk within the relative budget
+/// (`LinearGrid::fit_relative` in the vendored writer).
+fn ppm_grid_policy(ppm: f64) -> mzpeak_prototyping::grid::GridPolicyTable {
+    use mzpeak_prototyping::grid::GridPolicy;
+    std::iter::once((ArrayType::MZArray, GridPolicy::linear(ArrayType::MZArray, Some(mzpeaks::Tolerance::PPM(ppm))))).collect()
+}
+
+
+/// `--mz-ppm` for a run whose m/z `probes` sample: `None` when the sampled m/z are all 32-bit
+/// values. Those are no finer than about 0.06 ppm at m/z 500, so a budget below that stores more
+/// grid steps than the data has values, and delta already stores them exactly in less (measured on
+/// the example corpus: Waters, Bruker and imzML 32-bit m/z grew by up to a third under the grid).
+fn effective_mz_ppm(probes: &[MultiLayerSpectrum]) -> Option<f64> {
+    let ppm = mz_ppm()?;
+    if encoding_prescan::all_32bit(sample_mz_values(probes.iter())) {
+        log::info!("--mz-ppm {ppm} not applied: the m/z are 32-bit values, which delta stores exactly");
+        return None;
+    }
+    Some(ppm)
+}
+
+/// The `transformations` entries `--mz-ppm` (where applied: `mz_ppm`) and `--intensity-rel-error` add.
+fn lossy_option_transformations(mz_ppm: Option<f64>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(ppm) = mz_ppm {
+        out.push(format!("grid-fit:{ppm}ppm"));
+    }
+    if let Some((rel, _)) = intensity_rel() {
+        out.push(format!("{}{rel}", intensity_precision::PREFIX));
+    }
+    out
 }
 
 /// `--representation-levels`, published with [`REPRESENTATION`]: empty = every level.
@@ -489,6 +543,26 @@ struct Cli {
     /// that would exceed it or `--row-group-rows`, whichever comes first. [default: 48]
     #[arg(long, value_name = "MIB")]
     row_group_mb: Option<f64>,
+
+    /// LOSSY, opt-in: store every spectrum m/z within PPM parts per million of its source value.
+    /// A spectrum's m/z go on the coarsest linear grid (PSI-MS `MS:1003824`, the spec's chunk grid)
+    /// that keeps the budget: the spectrum's smallest m/z plus a whole number of steps of
+    /// `2 · min · PPM · 1e-6`, so a value moves by at most PPM of itself. Not applied where the
+    /// sampled m/z are 32-bit values (delta stores those exactly in less), nor to a facet the lane
+    /// stores on an exact vendor grid (timsTOF, the sqrt grids, the Shimadzu lattice). Declared as
+    /// `grid-fit:<PPM>ppm`, with the bound in the `fidelity` block. Chunked layout only; refused
+    /// with `--lossless`
+    #[arg(long, value_name = "PPM")]
+    mz_ppm: Option<f64>,
+
+    /// LOSSY, opt-in: round every floating-point intensity to the fewest mantissa bits that keep it
+    /// within REL of itself (e.g. 0.001 = 0.1 %: 9 bits, at most 0.098 %). The stored type is
+    /// unchanged, so any mzPeak reader decodes it; the zeroed low bits are what the byte-stream-split
+    /// + zstd encoding then removes. Zero, integer intensities below 2^(bits+1) and integer arrays are
+    /// unchanged. Declared as `intensity-rel:<REL>`, with the bound in the `fidelity` block. Refused
+    /// with `--lossless`
+    #[arg(long, value_name = "REL")]
+    intensity_rel_error: Option<f64>,
 
     /// Bruker timsTOF (TDF) ims-compact only — 50-Th chunks, **ON BY DEFAULT**. Each frame's peaks
     /// are split into true m/z bins (override the width with `--chunk-size`, in Th) on the reference
@@ -1661,6 +1735,23 @@ fn run(cli: &Cli, cfg: &Settings) -> Result<i32> {
         }
         Layout::Chunked => Some(ChunkingStrategy::NumpressLinear { chunk_size: cfg.chunk_size }),
     };
+
+    if cli.mz_ppm.is_some() || cli.intensity_rel_error.is_some() {
+        if let Some(ppm) = cli.mz_ppm.filter(|p| !(p.is_finite() && *p > 0.0)) {
+            bail!("--mz-ppm {ppm}: the budget is a positive number of parts per million");
+        }
+        if let Some(rel) = cli.intensity_rel_error.filter(|r| intensity_precision::mantissa_bits(*r).is_none()) {
+            bail!("--intensity-rel-error {rel}: the bound is a relative error between 0 and 0.5");
+        }
+        if cfg.lossless {
+            bail!("--mz-ppm and --intensity-rel-error store values within a bound, not exactly: they conflict with --lossless");
+        }
+        if cli.mz_ppm.is_some() && chunk.is_none() {
+            bail!("--mz-ppm needs the chunked layout (it encodes chunk rows); drop --layout point");
+        }
+    }
+    let _ = MZ_PPM.set(cli.mz_ppm);
+    let _ = INTENSITY_REL.set(cli.intensity_rel_error);
 
     if output.exists() && !cfg.force {
         bail!("output {} exists (use --force to overwrite)", output.display());
@@ -5700,7 +5791,7 @@ fn convert_file(
         .peaks_chunked_encoding(if lattice {
             Some(ChunkingStrategy::Grid { chunk_size: GRID_PEAK_CHUNK_TH, grid: None })
         } else {
-            chunk
+            chunk.clone()
         })
         // ponytail: chromatograms are POINT layout, never chunked. Passing the spectrum strategy
         // here produced a `chunk` struct with no chunk_start/chunk_end columns, so the chunk builder
@@ -5720,6 +5811,17 @@ fn convert_file(
     if lattice {
         builder = builder.add_peak_grid_policies(lattice_fit_grid_policy());
     }
+    // `--mz-ppm`: both spectrum facets on the chunk grid within the budget (the vendor lattice above,
+    // exact, stays where it applies).
+    let ppm_applied = effective_mz_ppm(&probes).filter(|_| chunk.is_some());
+    if let (Some(ppm), Some(width)) = (ppm_applied, chunk.as_ref().map(ChunkingStrategy::chunk_size)) {
+        let grid = Some(ChunkingStrategy::Grid { chunk_size: width, grid: None });
+        builder = builder.chunked_encoding(grid.clone()).add_grid_policies(ppm_grid_policy(ppm));
+        if !lattice {
+            builder = builder.peaks_chunked_encoding(grid).add_peak_grid_policies(ppm_grid_policy(ppm));
+        }
+    }
+
     builder = builder.sample_array_types_from_spectrum_source(&mut reader);
     builder = if lossless() {
         // `--lossless` writes a centroid spectrum's own arrays (see the write loop), so the peak
@@ -6038,6 +6140,7 @@ fn convert_file(
         if let Some(a) = tdf_points.as_mut() {
             source_tally.add_not_handed_over(a.observe(entry.id(), counted));
         }
+        round_intensities(&mut entry);
         writer.write_spectrum(&entry)?;
         n += 1;
     }
@@ -6284,6 +6387,7 @@ fn convert_file(
             }
             applied.extend(thermo_window_transformation(thermo_windows.as_ref()));
             applied.extend(thermo_centroids.as_ref().map(thermo_centroids::VendorCentroids::transformations).unwrap_or_default());
+            applied.extend(lossy_option_transformations(ppm_applied));
             applied.extend(source_refs.as_ref().and_then(mzml_refs::DanglingRefs::transformation).map(str::to_string));
             applied.extend(chromatogram_transforms);
             applied
@@ -7452,8 +7556,8 @@ where
             .create_type_overrides(grid);
         for (from, to) in overrides.iter() {
             builder = builder
-                .add_spectrum_array_override(from.clone(), to.clone())
-                .add_spectrum_peak_array_override(from.clone(), to.clone());
+                .add_spectrum_array_mapping(from.clone(), to.clone())
+                .add_spectrum_peak_array_mapping(from.clone(), to.clone());
         }
     }
     builder = builder
@@ -9278,8 +9382,29 @@ fn convert_vendor_reader_tallied<S: Into<VendorSpectrum>>(
     // A facet under a grid policy takes the reference implementation's chunk grid: one chunk per
     // spectrum for the profile facet (the model is per spectrum), its 50-Th default for the peaks.
     let grid_chunk = |width| Some(ChunkingStrategy::Grid { chunk_size: width, grid: None });
-    let data_chunk = if data_grid.is_some() { grid_chunk(GRID_CHUNK_TH) } else { chunk.clone() };
-    let peaks_chunk = if peak_grid.is_some() { grid_chunk(GRID_PEAK_CHUNK_TH) } else { chunk };
+    // `--mz-ppm` on a facet the lane stores on no exact grid: the budget grid, on the layout's chunks.
+    let ppm_chunk = effective_mz_ppm(&probes).zip(chunk.as_ref().map(ChunkingStrategy::chunk_size));
+    let (ppm_data, ppm_peaks) = (ppm_chunk.filter(|_| data_grid.is_none()), ppm_chunk.filter(|_| peak_grid.is_none()));
+    let data_chunk = if data_grid.is_some() {
+        grid_chunk(GRID_CHUNK_TH)
+    } else if let Some((_, width)) = ppm_data {
+        grid_chunk(width)
+    } else {
+        chunk.clone()
+    };
+    let peaks_chunk = if peak_grid.is_some() {
+        grid_chunk(GRID_PEAK_CHUNK_TH)
+    } else if let Some((_, width)) = ppm_peaks {
+        grid_chunk(width)
+    } else {
+        chunk
+    };
+    if let Some((ppm, _)) = ppm_data {
+        data_grid = Some(ppm_grid_policy(ppm));
+    }
+    if let Some((ppm, _)) = ppm_peaks {
+        peak_grid = Some(ppm_grid_policy(ppm));
+    }
     // Written once — or twice, when the pre-scan chose int32 intensities and a spectrum then carries
     // one int32 cannot hold exactly: that run is discarded and rewritten with the best float arm.
     let mut int32_fallback: Option<usize> = None;
@@ -9344,6 +9469,7 @@ fn convert_vendor_reader_tallied<S: Into<VendorSpectrum>>(
                 ms1.observe(&spec);
             }
             source_tally.observe(&spec);
+            round_intensities(&mut spec);
             writer.write_spectrum(&spec)?;
         }
         break (writer, ms1, tally, counted_before, source_tally);
@@ -9415,6 +9541,9 @@ fn convert_vendor_reader_tallied<S: Into<VendorSpectrum>>(
         index_blocks.extend(h.blocks);
     }
     for entry in transformations {
+        declare(&mut applied, entry);
+    }
+    for entry in lossy_option_transformations(ppm_chunk.filter(|_| ppm_data.is_some() || ppm_peaks.is_some()).map(|(p, _)| p)) {
         declare(&mut applied, entry);
     }
     // The reader's own counts, grown over the written spectra only.

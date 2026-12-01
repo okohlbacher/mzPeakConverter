@@ -962,11 +962,9 @@ impl<'a> ChunkDecoder<'a> {
                             self.delta_model,
                         );
                     }
-                    NUMPRESS_LINEAR => {
+                    NUMPRESS_LINEAR | GRID_ENCODING => {
                         // This chunk is never empty if it is valid
                     }
-                    // A grid row always holds its first index, so it is never empty either.
-                    GRID_ENCODING => {}
                     _ => {
                         unimplemented!("{encoding}")
                     }
@@ -1632,7 +1630,7 @@ mod async_impl {
         pub(crate) async fn load_cache_block(
             self,
             index_range: SimpleInterval<u64>,
-            metadata: &ReaderMetadata,
+            array_indices: Arc<ArrayIndex>,
             query_indices: &impl BasicChunkQueryIndex,
         ) -> io::Result<ChunkDataCacheBlock> {
             let (rows, predicate) = self.prepare_cache_block_query(index_range, query_indices);
@@ -1656,7 +1654,7 @@ mod async_impl {
             Ok(ChunkDataCacheBlock::new(
                 batch,
                 index_range,
-                metadata.spectra.array_indices.clone(),
+                array_indices,
                 None,
                 None,
                 context,

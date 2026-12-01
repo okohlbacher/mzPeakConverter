@@ -136,7 +136,9 @@ fn facet_rows(archive: &Path, name: &str, dir: &Path) -> std::collections::BTree
             e.0 += 1;
             match enc.value(i) {
                 "MS:1003826" => e.1 += indices.value(i).len(),
-                "MS:1000576" => e.2 += values.value(i).len(),
+                // An off-grid spectrum's row: raw through 0.18, delta since the upstream chunk
+                // builder falls back to delta when a spectrum has no grid (upstream 15c6d05).
+                "MS:1000576" | "MS:1003089" => e.2 += values.value(i).len(),
                 other => panic!("spectrum {}: unexpected chunk encoding {other}", idx.value(i)),
             }
         }

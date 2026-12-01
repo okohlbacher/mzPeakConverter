@@ -141,7 +141,7 @@ pub const INTENSITY_F32_ROUNDING: &str = "intensity-f32-rounding";
 pub const INTENSITY_TYPE_NARROWING: &str = "intensity-type-narrowing";
 
 /// Signal entries that carry their bound: `grid-fit:1e-6Da`, `tof-grid:5ppm`.
-pub const SIGNAL_TRANSFORMATION_PREFIXES: [&str; 2] = ["grid-fit:", "tof-grid:"];
+pub const SIGNAL_TRANSFORMATION_PREFIXES: [&str; 3] = ["grid-fit:", "tof-grid:", crate::intensity_precision::PREFIX];
 
 /// Is this `transformations` entry one of the signal set?
 pub fn is_signal_transformation(entry: &str) -> bool {
@@ -1041,6 +1041,11 @@ fn declared_mz_errors(transformations: &[&str], lane: Option<&Value>, calibrant_
         if let Some(tol) = entry_bound(t, "grid-fit:", "Da") {
             let rel = grid.filter(|(min, _)| *min > tol).map(|(min, _)| round_up(tol / (min - tol) * 1e6));
             mz_error.push(json!({"encoding": t, "max_abs_error": tol, "max_rel_error_ppm": rel, "basis": "tolerance"}));
+        } else if let Some(ppm) = entry_bound(t, "grid-fit:", "ppm") {
+            // `--mz-ppm`: every value within `ppm` of itself, by construction of the grid
+            // (`LinearGrid::fit_relative`) and checked per chunk as it is written.
+            let abs = grid.map(|(_, max)| round_up(ppm * 1e-6 * max));
+            mz_error.push(json!({"encoding": t, "max_abs_error": abs, "max_rel_error_ppm": ppm, "basis": "tolerance"}));
         } else if let Some(ppm) = entry_bound(t, "tof-grid:", "ppm") {
             let abs = grid.filter(|_| ppm < 1e6).map(|(_, max)| round_up(ppm * 1e-6 * max / (1.0 - ppm * 1e-6)));
             let mut entry = json!({"encoding": t, "max_abs_error": abs, "max_rel_error_ppm": ppm, "basis": "tolerance"});
@@ -1148,6 +1153,19 @@ pub fn complete(lane: Option<&Value>, tmp: &Path, transformations: &[&str], cali
     }
     mz_error.extend(declared_mz_errors(transformations, lane, calibrant_ppm, (grid_min <= grid_max).then_some((grid_min, grid_max))));
     block.insert("mz_error".to_string(), mz_error.into());
+    // `--intensity-rel-error`: every floating-point intensity within the stated relative bound of
+    // its source value (`intensity_precision`); the bound the kept mantissa bits guarantee.
+    let intensity_error: Vec<Value> = transformations
+        .iter()
+        .filter_map(|t| {
+            let rel = entry_bound(t, crate::intensity_precision::PREFIX, "")?;
+            let bits = crate::intensity_precision::mantissa_bits(rel)?;
+            Some(json!({"encoding": t, "mantissa_bits": bits, "max_rel_error": 0.5f64.powi(bits as i32 + 1), "basis": "bound"}))
+        })
+        .collect();
+    if !intensity_error.is_empty() {
+        block.insert("intensity_error".to_string(), intensity_error.into());
+    }
     Ok(block.into())
 }
 

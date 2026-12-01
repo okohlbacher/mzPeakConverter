@@ -821,7 +821,8 @@ impl StructVisitor<mzdata::params::Value> for ParamValueBuilder {
                 true
             }
             mzdata::params::Value::List(_values) => {
-                self.string.append_null();
+                let val = serde_json::to_string(_values);
+                self.string.append_option(val.ok());
                 self.integer.append_null();
                 self.float.append_null();
                 self.boolean.append_null();
@@ -1802,6 +1803,7 @@ impl VisitorBase for PrecursorBuilder {
 pub struct SelectedIonBuilder {
     source_index: UInt64Builder,
     precursor_index: UInt64Builder,
+    selected_ion_index: UInt64Builder,
     selected_ion_mz: Float64Builder,
     charge_state: Int32Builder,
     intensity: Float32Builder,
@@ -1832,6 +1834,7 @@ impl ArrayBuilder for SelectedIonBuilder {
         let mut arrays = vec![
             finish_it!(self.source_index),
             finish_it!(self.precursor_index),
+            finish_it!(self.selected_ion_index),
             finish_it!(self.selected_ion_mz),
             finish_it!(self.charge_state),
             finish_it!(self.intensity),
@@ -1851,6 +1854,7 @@ impl ArrayBuilder for SelectedIonBuilder {
         let mut arrays = vec![
             finish_cloned!(self.source_index),
             finish_cloned!(self.precursor_index),
+            finish_cloned!(self.selected_ion_index),
             finish_cloned!(self.selected_ion_mz),
             finish_cloned!(self.charge_state),
             finish_cloned!(self.intensity),
@@ -1867,11 +1871,12 @@ impl ArrayBuilder for SelectedIonBuilder {
     anyways!();
 }
 
-impl StructVisitor<(u64, Option<u64>, &mzdata::spectrum::SelectedIon)> for SelectedIonBuilder {
-    fn append_value(&mut self, item: &(u64, Option<u64>, &mzdata::spectrum::SelectedIon)) -> bool {
-        let (i, j, item) = item;
+impl StructVisitor<(u64, Option<u64>, Option<u64>, &mzdata::spectrum::SelectedIon)> for SelectedIonBuilder {
+    fn append_value(&mut self, item: &(u64, Option<u64>, Option<u64>, &mzdata::spectrum::SelectedIon)) -> bool {
+        let (i, j, k, item) = item;
         self.source_index.append_value(*i);
         self.precursor_index.append_option(*j);
+        self.selected_ion_index.append_option(*k);
         // `null` means "absent"; 0.0 would assert an ion measured at m/z 0, which is not a
         // possible measurement. mzdata's SelectedIon.mz is a plain f64, so a source that omits
         // MS:1000744 -- Bruker diaTracer mzML routinely does, carrying only charge and intensity
@@ -1923,6 +1928,7 @@ impl VisitorBase for SelectedIonBuilder {
         let mut fields = vec![
             field!("source_index", DataType::UInt64),
             field!("precursor_index", DataType::UInt64),
+            field!("selected_ion_index", DataType::UInt64),
             field!("selected_ion_mz", DataType::Float64),
             field!("charge_state", DataType::Int32),
             field!("peak_intensity", DataType::Float32),
@@ -1939,6 +1945,7 @@ impl VisitorBase for SelectedIonBuilder {
     fn append_null(&mut self) {
         self.source_index.append_null();
         self.precursor_index.append_null();
+        self.selected_ion_index.append_null();
         self.selected_ion_mz.append_null();
         self.charge_state.append_null();
         self.intensity.append_null();
@@ -1956,14 +1963,14 @@ impl VisitorBase for SelectedIonBuilder {
         cols.extend([
             metacol!(
                 "selected ion m/z",
-                [fields[2].name()],
+                [fields[3].name()],
                 curie!(MS:1000744),
                 Unit::MZ
             ),
-            metacol!("charge state", [fields[3].name()], curie!(MS:1000041)),
+            metacol!("charge state", [fields[4].name()], curie!(MS:1000041)),
             metacol!(
                 "intensity",
-                [fields[4].name()],
+                [fields[5].name()],
                 curie!(MS:1000042),
                 Unit::DetectorCounts
             ),
@@ -1983,7 +1990,7 @@ pub struct AuxiliaryArrayBuilder {
     compression: CURIEBuilder,
     unit: CURIEBuilder,
     parameters: ParamListBuilder,
-    data_processing_ref: LargeStringBuilder,
+    data_processing_id: LargeStringBuilder,
 }
 
 impl Default for AuxiliaryArrayBuilder {
@@ -1999,7 +2006,7 @@ impl Default for AuxiliaryArrayBuilder {
             compression: Default::default(),
             unit: Default::default(),
             parameters: Default::default(),
-            data_processing_ref: Default::default(),
+            data_processing_id: Default::default(),
         }
     }
 }
@@ -2033,7 +2040,7 @@ impl VisitorBase for AuxiliaryArrayBuilder {
         self.compression.append_null();
         self.unit.append_null();
         self.parameters.append_null();
-        self.data_processing_ref.append_null();
+        self.data_processing_id.append_null();
     }
 
     fn map_metadata_columns(&self) -> Vec<MetadataColumn> {
@@ -2050,8 +2057,8 @@ impl StructVisitor<AuxiliaryArray> for AuxiliaryArrayBuilder {
         self.compression.append_value(&item.compression);
         self.unit.append_option(item.unit.as_ref());
         self.parameters.append_value(&item.parameters.as_slice());
-        self.data_processing_ref
-            .append_option(item.data_processing_ref.as_ref());
+        self.data_processing_id
+            .append_option(item.data_processing_id.as_ref());
         true
     }
 }
@@ -2073,7 +2080,7 @@ impl ArrayBuilder for AuxiliaryArrayBuilder {
             self.compression.finish(),
             self.unit.finish(),
             finish_it!(self.parameters),
-            finish_it!(self.data_processing_ref),
+            finish_it!(self.data_processing_id),
         ];
 
         Arc::new(StructArray::new(fields.into(), arrays, None))
@@ -2089,7 +2096,7 @@ impl ArrayBuilder for AuxiliaryArrayBuilder {
             self.compression.finish_cloned(),
             self.unit.finish_cloned(),
             finish_cloned!(self.parameters),
-            finish_cloned!(self.data_processing_ref),
+            finish_cloned!(self.data_processing_id),
         ];
 
         Arc::new(StructArray::new(fields.into(), arrays, None))
@@ -2230,7 +2237,7 @@ impl VisitorBase for SpectrumDetailsBuilder {
             ),
             field!("number_of_auxiliary_arrays", DataType::UInt32),
             field!(
-                "mz_delta_model",
+                "polynomial_delta_coordinate_interpolation",
                 DataType::LargeList(field!("item", DataType::Float64))
             ),
         ];
@@ -2319,6 +2326,11 @@ impl VisitorBase for SpectrumDetailsBuilder {
                 curie!(MS:1000285),
                 Unit::DetectorCounts
             ),
+            metacol!(
+                "polynomial delta coordinate interpolation",
+                [fields[18].name()],
+                curie!(MS:1003821)
+            )
         ]);
         for e in self.extra.iter() {
             cols.extend(e.map_metadata_columns());
@@ -2681,6 +2693,7 @@ pub struct SpectrumBuilder {
     spectrum_index_counter: u64,
     precursor_index_counter: u64,
     scan_index_counter: u64,
+    selected_ion_index_counter: u64,
     pub(crate) spectrum: SpectrumDetailsBuilder,
     pub(crate) scan: ScanBuilder,
     pub(crate) precursor: PrecursorBuilder,
@@ -2786,16 +2799,19 @@ impl SpectrumBuilder {
                 .as_ref()
                 .and_then(|s| self.id_to_index.get(s))
                 .copied();
+
             self.precursor
                 .append_value(&(self.spectrum_index_counter, precursor_index, precursor));
             for ion in precursor.iter() {
                 self.selected_ion.append_value(&(
                     self.spectrum_index_counter,
                     precursor_index,
+                    Some(self.selected_ion_index_counter),
                     ion,
                 ));
             }
             self.precursor_index_counter += 1;
+            self.selected_ion_index_counter += 1;
         }
         self.spectrum_index_counter += 1;
         out
@@ -3189,6 +3205,7 @@ impl ArrayBuilder for ChromatogramDetailsBuilder {
 pub struct ChromatogramBuilder {
     chromatogram_index_counter: u64,
     precursor_index_counter: u64,
+    selected_ion_index_counter: u64,
     chromatogram: ChromatogramDetailsBuilder,
     precursor: PrecursorBuilder,
     selected_ion: SelectedIonBuilder,
@@ -3276,10 +3293,12 @@ impl ChromatogramBuilder {
                 self.selected_ion.append_value(&(
                     self.chromatogram_index_counter,
                     precursor_index,
+                    Some(self.selected_ion_index_counter),
                     ion,
                 ));
             }
             self.precursor_index_counter += 1;
+            self.selected_ion_index_counter += 1;
         }
         self.chromatogram_index_counter += 1;
         out

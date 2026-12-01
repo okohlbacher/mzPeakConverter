@@ -4,6 +4,42 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.19.0] — 2026-10-23
+
+**Output change (every archive).** The vendored reference implementation is re-based on upstream
+`mobiusklein/mzpeak_prototyping@40c6552` (24 commits after `eb08ba0`), which follows the current
+spec text: the spectrum metadata column `mz_delta_model` is now
+`polynomial_delta_coordinate_interpolation` (PSI-MS `MS:1003821`, the spec's name), the selected-ion
+table gains `selected_ion_index`, grid indices and int32 intensities take byte-stream-split by
+default, and a spectrum the grid policy finds no model for is stored as delta chunks (was raw). A
+reader that looks the old column up by name must accept the new one; the vendored reader reads both.
+
+### Added
+
+- `--mz-ppm PPM` (lossy, opt-in): spectrum m/z on the spec's linear chunk grid (`MS:1003824`) within
+  PPM of the source value, the coarsest grid that keeps the bound. Not applied to 32-bit m/z or to
+  facets already on an exact vendor grid. Declared `grid-fit:<PPM>ppm`, bound in `fidelity.mz_error`.
+- `--intensity-rel-error REL` (lossy, opt-in): floating-point intensities rounded to the fewest
+  mantissa bits that keep each within REL of itself; the stored type is unchanged, so every reader
+  decodes it. Declared `intensity-rel:<REL>`, bound in the new `fidelity.intensity_error`.
+- Both refused with `--lossless`; `--mz-ppm` needs the chunked layout.
+
+### Changed
+
+- Vendored writer: `LinearGrid::fit_relative`, the coarsest grid within a relative (ppm) budget, used
+  by a linear grid policy with a ppm tolerance (an upstream proposal); the policy's error check is
+  taken on |error| (upstream's is signed).
+- Vendored reader: the run block's `parameters` is optional on read, and `default_instrument_id` is
+  written under the spec's name (upstream 6341add read neither from existing archives, and lost
+  every file-level metadata of an archive written without `parameters`).
+
+### Not taken
+
+- mzdata stays at 0.67.1. 0.67.2-0.67.4 drop `product` and `productList` from the mzML reader's tag
+  table, so a product isolation window overwrites its precursor's (SRM chromatograms read with the
+  product target as the precursor's), and 0.67.3 refuses every imzML whose header states no `.ibd`
+  checksum (the imzML reference examples among them). To be reported upstream.
+
 ## [0.18.0] — 2026-10-10
 
 **Output change (Thermo `.raw`).** A Thermo profile scan that stores the instrument's centroid list

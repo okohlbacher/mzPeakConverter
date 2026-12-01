@@ -154,7 +154,7 @@ pub trait ArrayBufferWriter {
     fn add<T: ToMzPeakDataSeries>(
         &mut self,
         series_index: u64,
-        series_time: Option<f32>,
+        series_time: Option<f64>,
         peaks: &[T],
     ) -> (Vec<AuxiliaryArray>, usize);
 
@@ -507,7 +507,7 @@ impl PointBuffers {
     pub fn add<T: ToMzPeakDataSeries>(
         &mut self,
         series_index: u64,
-        series_time: Option<f32>,
+        series_time: Option<f64>,
         peaks: &[T],
     ) -> (Vec<AuxiliaryArray>, usize) {
         let n_pts = peaks.len();
@@ -703,7 +703,7 @@ impl ArrayBufferWriter for PointBuffers {
     fn add<T: ToMzPeakDataSeries>(
         &mut self,
         series_index: u64,
-        series_time: Option<f32>,
+        series_time: Option<f64>,
         peaks: &[T],
     ) -> (Vec<AuxiliaryArray>, usize) {
         self.add(series_index, series_time, peaks)
@@ -819,7 +819,7 @@ impl ChunkBuffers {
     pub fn add_raw_mz_boundary(
         &mut self,
         series_index: u64,
-        series_time: Option<f32>,
+        series_time: Option<f64>,
         arrays: &mzdata::spectrum::BinaryArrayMap,
     ) -> Option<Result<(Vec<AuxiliaryArray>, usize), mzdata::spectrum::bindata::ArrayRetrievalError>> {
         let boundary = self.mz_boundary?;
@@ -913,7 +913,7 @@ impl ArrayBufferWriter for ChunkBuffers {
     fn add<T: ToMzPeakDataSeries>(
         &mut self,
         series_index: u64,
-        series_time: Option<f32>,
+        series_time: Option<f64>,
         peaks: &[T],
     ) -> (Vec<AuxiliaryArray>, usize) {
         self.is_profile_buffer.push(false);
@@ -1051,7 +1051,7 @@ impl ArrayBufferWriterVariants {
     pub fn add_raw_mz_boundary(
         &mut self,
         series_index: u64,
-        series_time: Option<f32>,
+        series_time: Option<f64>,
         arrays: &mzdata::spectrum::BinaryArrayMap,
     ) -> Option<Result<(Vec<AuxiliaryArray>, usize), mzdata::spectrum::bindata::ArrayRetrievalError>> {
         match self {
@@ -1112,7 +1112,7 @@ impl ArrayBufferWriter for ArrayBufferWriterVariants {
     fn add<T: ToMzPeakDataSeries>(
         &mut self,
         series_index: u64,
-        series_time: Option<f32>,
+        series_time: Option<f64>,
         peaks: &[T],
     ) -> (Vec<AuxiliaryArray>, usize) {
         match self {
@@ -1151,12 +1151,8 @@ impl ArrayBufferWriter for ArrayBufferWriterVariants {
 
     fn drain(&mut self) -> impl Iterator<Item = RecordBatch> {
         let chunks: Vec<_> = match self {
-            ArrayBufferWriterVariants::ChunkBuffers(chunk_buffers) => {
-                chunk_buffers.drain().collect()
-            }
-            ArrayBufferWriterVariants::PointBuffers(array_buffers) => {
-                array_buffers.drain().collect()
-            }
+            ArrayBufferWriterVariants::ChunkBuffers(chunk_buffers) => chunk_buffers.drain().collect(),
+            ArrayBufferWriterVariants::PointBuffers(array_buffers) => array_buffers.drain().collect(),
         };
         log::trace!("Draining {} chunks", chunks.len());
         chunks.into_iter()
@@ -1372,7 +1368,7 @@ impl ArrayBuffersBuilder {
 
     /// Register an new rule mapping from one [`BufferName`]-like to another [`BufferName`]-like
     /// when later writing arrays
-    pub fn add_override(mut self, from: impl Into<BufferName>, to: impl Into<BufferName>) -> Self {
+    pub fn add_mapping(mut self, from: impl Into<BufferName>, to: impl Into<BufferName>) -> Self {
         let from = from.into();
         let to = to.into();
         if from.context != self.buffer_context || to.context != self.buffer_context {
@@ -1383,18 +1379,19 @@ impl ArrayBuffersBuilder {
         self
     }
 
-    pub fn extend_overrides(
+    /// A convenience wrapper around [`Self::add_mapping`] to add an iterator of mappings
+    pub fn extend_mappings(
         mut self,
         iter: impl Iterator<Item = (BufferName, BufferName)>,
     ) -> Self {
         for (k, v) in iter {
-            self = self.add_override(k, v);
+            self = self.add_mapping(k, v);
         }
         self
     }
 
-    /// Get a copy of the set of registered override rules
-    pub fn overrides(&self) -> BufferOverrideTable {
+    /// Get a copy of the set of registered array mapping rules
+    pub fn array_mappings(&self) -> BufferOverrideTable {
         self.overrides.clone()
     }
 
@@ -1441,12 +1438,14 @@ impl ArrayBuffersBuilder {
         self.array_fields.is_empty()
     }
 
+    /// Set the grid policies for this array writer
     pub fn grid_policies(mut self, policies: GridPolicyTable) -> Self {
         let _ = self.grid_policies.insert(policies);
         self
     }
 
-    pub fn grid_policies_ref(&self) -> Option<&HashMap<ArrayType, GridPolicy>> {
+    /// Borrow the grid policy table to make configuration decisions with
+    pub fn grid_policies_ref(&self) -> Option<&GridPolicyTable> {
         self.grid_policies.as_ref()
     }
 
@@ -1892,7 +1891,7 @@ mod test {
         let mut reader = mzdata::MZReader::open_path("small.mzML")?;
         let fields = crate::writer::sample_array_types_from_spectrum_source(
             &mut reader,
-            &builder.overrides(),
+            &builder.array_mappings(),
             builder.chunking_strategy.as_ref(),
             false,
             None,

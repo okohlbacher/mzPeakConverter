@@ -11,7 +11,7 @@ use arrow::array::{
 };
 use arrow::compute::kernels::nullif;
 use arrow::datatypes::{
-    DataType, Field, Fields, Float32Type, Float64Type, Int32Type, Int64Type, Schema, UInt8Type,
+    DataType, Field, Fields, Float32Type, Float64Type, Int32Type, Schema, UInt8Type,
     UInt16Type, UInt32Type,
 };
 use itertools::Itertools;
@@ -26,13 +26,13 @@ use bytemuck::Pod;
 use num_traits::{Float, NumCast, ToPrimitive};
 
 use crate::buffer_descriptors::{BufferOverrideTable, BufferPriority};
-use crate::filter::{delta_decode_integer, delta_encode_integer};
-use crate::grid::{GridEncoding, GridModelLike, GridPolicy, GridPolicyTable};
+use crate::filter::{delta_decode_integer, delta_encode_integer, skip_zero_runs};
+use crate::grid::{GridEncoding, GridModelLike, GridPolicy, GridPolicyTable, GridPolicyTableMethods};
 use crate::writer::StructVisitor;
 use crate::{
     buffer_descriptors::BufferTransform,
     filter::{
-        _skip_zero_runs_gen, RegressionDeltaModel, fill_nulls_for, is_zero_pair_mask,
+        RegressionDeltaModel, fill_nulls_for, is_zero_pair_mask,
         null_chunk_every_k, null_delta_decode, null_delta_encode,
     },
     peak_series::{
@@ -254,49 +254,11 @@ impl ChunkingStrategy {
                 }
                 visited.insert(idx);
                 let b: &mut StructBuilder = chunk_builder.field_builder(idx).unwrap();
+                let mut b = GridArrayBuilder::new(b);
                 if chunk.chunk_encoding.is_grid() {
                     let encoded = chunk.chunk_values.as_struct();
-                    let indices_builder: &mut LargeListBuilder<Box<dyn ArrayBuilder>> =
-                        b.field_builder(2).unwrap();
-                    let indices_values_builder: &mut UInt32Builder = indices_builder
-                        .values()
-                        .as_any_mut()
-                        .downcast_mut()
-                        .unwrap();
-                    let indices = encoded.column(2).as_list::<i64>();
-                    indices_values_builder
-                        .append_array(indices.value(0).as_primitive::<UInt32Type>());
-                    indices_builder.append(true);
-
-                    let parameters_builder: &mut LargeListBuilder<Box<dyn ArrayBuilder>> =
-                        b.field_builder(1).unwrap();
-                    let parameters_values_builder: &mut Float64Builder = parameters_builder
-                        .values()
-                        .as_any_mut()
-                        .downcast_mut()
-                        .unwrap();
-                    let parameters = encoded.column(1).as_list::<i64>();
-                    parameters_values_builder
-                        .append_array(parameters.value(0).as_primitive::<Float64Type>());
-                    parameters_builder.append(true);
-
-                    let grid_type_builder: &mut LargeStringBuilder = b.field_builder(0).unwrap();
-                    let grid_type = encoded.column(0).as_string::<i64>();
-                    grid_type_builder.append_value(grid_type.value(0));
-
-                    b.append(true);
+                    b.append(encoded);
                 } else {
-                    let grid_type_builder: &mut LargeStringBuilder = b.field_builder(0).unwrap();
-                    grid_type_builder.append_null();
-
-                    let parameters_builder: &mut LargeListBuilder<Box<dyn ArrayBuilder>> =
-                        b.field_builder(1).unwrap();
-                    parameters_builder.append_null();
-
-                    let indices_builder: &mut LargeListBuilder<Box<dyn ArrayBuilder>> =
-                        b.field_builder(2).unwrap();
-                    indices_builder.append_null();
-
                     b.append_null();
                 }
             }
@@ -573,6 +535,89 @@ impl ChunkingStrategy {
     }
 }
 
+
+struct GridArrayBuilder<'a> {
+    builder: &'a mut StructBuilder,
+}
+
+impl<'a> GridArrayBuilder<'a> {
+    const fn new(builder: &'a mut StructBuilder) -> Self {
+        Self { builder }
+    }
+
+    fn append_indices(&mut self, indices: &ArrayRef) {
+        let indices_builder: &mut LargeListBuilder<Box<dyn ArrayBuilder>> =
+            self.builder.field_builder(2).unwrap();
+        match indices.data_type() {
+            DataType::UInt32 => {
+                let indices_values_builder: &mut UInt32Builder = indices_builder
+                    .values()
+                    .as_any_mut()
+                    .downcast_mut()
+                    .unwrap();
+                indices_values_builder.append_array(indices.as_primitive::<UInt32Type>());
+                indices_builder.append(true);
+            }
+            DataType::UInt16 => {
+                let indices_values_builder: &mut UInt16Builder = indices_builder
+                    .values()
+                    .as_any_mut()
+                    .downcast_mut()
+                    .unwrap();
+                indices_values_builder.append_array(indices.as_primitive::<UInt16Type>());
+                indices_builder.append(true);
+            }
+            DataType::UInt8 => {
+                let indices_values_builder: &mut UInt8Builder = indices_builder
+                    .values()
+                    .as_any_mut()
+                    .downcast_mut()
+                    .unwrap();
+                indices_values_builder.append_array(indices.as_primitive::<UInt8Type>());
+                indices_builder.append(true);
+            }
+            x => unimplemented!("{x:?}"),
+        }
+    }
+
+    fn append(&mut self, encoded: &StructArray) {
+        let indices = encoded.column(2).as_list::<i64>();
+        self.append_indices(&indices.value(0));
+
+        let parameters_builder: &mut LargeListBuilder<Box<dyn ArrayBuilder>> =
+            self.builder.field_builder(1).unwrap();
+        let parameters_values_builder: &mut Float64Builder = parameters_builder
+            .values()
+            .as_any_mut()
+            .downcast_mut()
+            .unwrap();
+        let parameters = encoded.column(1).as_list::<i64>();
+        parameters_values_builder.append_array(parameters.value(0).as_primitive::<Float64Type>());
+        parameters_builder.append(true);
+
+        let grid_type_builder: &mut LargeStringBuilder = self.builder.field_builder(0).unwrap();
+        let grid_type = encoded.column(0).as_string::<i64>();
+        grid_type_builder.append_value(grid_type.value(0));
+
+        self.builder.append(true);
+    }
+
+    fn append_null(&mut self) {
+        let grid_type_builder: &mut LargeStringBuilder = self.builder.field_builder(0).unwrap();
+        grid_type_builder.append_null();
+
+        let parameters_builder: &mut LargeListBuilder<Box<dyn ArrayBuilder>> =
+            self.builder.field_builder(1).unwrap();
+        parameters_builder.append_null();
+
+        let indices_builder: &mut LargeListBuilder<Box<dyn ArrayBuilder>> =
+            self.builder.field_builder(2).unwrap();
+        indices_builder.append_null();
+
+        self.builder.append_null();
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BufferTransformEncoder(BufferTransform, Option<GridEncoding>);
 
@@ -691,49 +736,11 @@ impl BufferTransformEncoder {
             }
             BufferTransform::GridEncoding => {
                 let b: &mut StructBuilder = chunk_builder.field_builder(idx).unwrap();
+                let mut b = GridArrayBuilder::new(b);
                 if let Some(chunk_segment) = chunk.arrays.get(buffer_name)  {
                     let encoded = chunk_segment.as_struct();
-                    let indices_builder: &mut LargeListBuilder<Box<dyn ArrayBuilder>> =
-                        b.field_builder(2).unwrap();
-                    let indices_values_builder: &mut UInt32Builder = indices_builder
-                        .values()
-                        .as_any_mut()
-                        .downcast_mut()
-                        .unwrap();
-                    let indices = encoded.column(2).as_list::<i64>();
-                    indices_values_builder
-                        .append_array(indices.value(0).as_primitive::<UInt32Type>());
-                    indices_builder.append(true);
-
-                    let parameters_builder: &mut LargeListBuilder<Box<dyn ArrayBuilder>> =
-                        b.field_builder(1).unwrap();
-                    let parameters_values_builder: &mut Float64Builder = parameters_builder
-                        .values()
-                        .as_any_mut()
-                        .downcast_mut()
-                        .unwrap();
-                    let parameters = encoded.column(1).as_list::<i64>();
-                    parameters_values_builder
-                        .append_array(parameters.value(0).as_primitive::<Float64Type>());
-                    parameters_builder.append(true);
-
-                    let grid_type_builder: &mut LargeStringBuilder = b.field_builder(0).unwrap();
-                    let grid_type = encoded.column(0).as_string::<i64>();
-                    grid_type_builder.append_value(grid_type.value(0));
-
-                    b.append(true);
+                    b.append(encoded);
                 } else {
-                    let grid_type_builder: &mut LargeStringBuilder = b.field_builder(0).unwrap();
-                    grid_type_builder.append_null();
-
-                    let parameters_builder: &mut LargeListBuilder<Box<dyn ArrayBuilder>> =
-                        b.field_builder(1).unwrap();
-                    parameters_builder.append_null();
-
-                    let indices_builder: &mut LargeListBuilder<Box<dyn ArrayBuilder>> =
-                        b.field_builder(2).unwrap();
-                    indices_builder.append_null();
-
                     b.append_null();
                 }
             }
@@ -852,7 +859,21 @@ impl BufferTransformEncoder {
 
     pub fn encode_arrow(&self, chunk_segment: &ArrayRef) -> ArrayRef {
         match self.0 {
-            BufferTransform::NumpressLinear => todo!(),
+            BufferTransform::NumpressLinear => {
+                let bytes_of = if matches!(chunk_segment.data_type(), DataType::Float64) {
+                    let array: &PrimitiveArray<Float64Type> =
+                        chunk_segment.as_any().downcast_ref().unwrap();
+                    let fp = numpress_rs::optimal_scaling(array.values());
+                    numpress_rs::numpress_compress(array.values(), fp).unwrap()
+                } else {
+                    let array = arrow::compute::cast(chunk_segment, &DataType::Float64).unwrap();
+                    let array = array.as_primitive::<Float64Type>();
+                    let values = array.values();
+                    let fp = numpress_rs::optimal_scaling(&values);
+                    numpress_rs::numpress_compress(&values, fp).unwrap()
+                };
+                Arc::new(UInt8Array::from(bytes_of))
+            },
             BufferTransform::NumpressPIC => {
                 let mut bytes = Vec::new();
                 if let Some(vals) = chunk_segment.as_primitive_opt::<Float32Type>() {
@@ -1050,7 +1071,9 @@ impl BufferTransformDecoder {
             };
         }
         match self.0 {
-            BufferTransform::NumpressLinear => todo!(),
+            BufferTransform::NumpressLinear => {
+                numpress_decoder!(numpress_rs::decode_linear);
+            },
             BufferTransform::NumpressSLOF => {
                 numpress_decoder!(numpress_rs::decode_slof);
             }
@@ -1112,7 +1135,7 @@ impl TryFrom<BufferTransform> for BufferTransformDecoder {
 pub struct ArrowArrayChunk {
     /// The index of source entity
     pub series_index: u64,
-    series_time: Option<f32>,
+    series_time: Option<f64>,
     /// The starting coordinate of the chunk axis
     pub chunk_start: f64,
     /// The ending coordinate of the chunk axis
@@ -1233,7 +1256,7 @@ impl ArrowArrayChunk {
     /// See [`Self::from_arrays`] for parameter descriptions
     pub fn build(
         series_index: u64,
-        series_time: Option<f32>,
+        series_time: Option<f64>,
         buffer_context: BufferContext,
         arrays: &BinaryArrayMap,
         encoding: &ChunkingStrategy,
@@ -1265,7 +1288,7 @@ impl ArrowArrayChunk {
     /// caller, so default behavior is unchanged.
     pub fn build_with_axis(
         series_index: u64,
-        series_time: Option<f32>,
+        series_time: Option<f64>,
         buffer_context: BufferContext,
         arrays: &BinaryArrayMap,
         encoding: ChunkingStrategy,
@@ -1317,7 +1340,7 @@ impl ArrowArrayChunk {
     /// Prefer [`ArrowArrayChunk::from_arrays`] for constructing a block of [`ArrowArrayChunk`]
     pub fn new(
         series_index: u64,
-        series_time: Option<f32>,
+        series_time: Option<f64>,
         chunk_start: f64,
         chunk_end: f64,
         chunk_axis: BufferName,
@@ -1450,7 +1473,7 @@ impl ArrowArrayChunk {
 
             if include_time {
                 let b = this_builder
-                    .field_builder::<Float32Builder>(time_index)
+                    .field_builder::<Float64Builder>(time_index)
                     .unwrap();
                 b.append_option(chunk.series_time);
                 visited.insert(time_index);
@@ -1593,6 +1616,33 @@ impl ArrowArrayChunk {
         Schema::new(fields_of)
     }
 
+    fn main_axis_encode<T: ArrowPrimitiveType>(chunk_encoding: &ChunkingStrategy, main_axis_grid: &Option<GridEncoding>, slice: &ArrayRef) -> ((f64, f64, Arc<dyn Array>), ChunkingStrategy)
+        where T::Native: Float, PrimitiveArray<T>: From<Vec<std::option::Option<<T as ArrowPrimitiveType>::Native>>> {
+        if chunk_encoding.is_grid() {
+            let grid = chunk_encoding.grid().or(main_axis_grid.as_ref()).cloned();
+            if grid.is_some() {
+                let chunk_encoding = chunk_encoding.with_grid(grid);
+                (
+                    chunk_encoding
+                        .encode_arrow(slice.as_primitive::<T>()),
+                    chunk_encoding,
+                )
+            } else {
+                let chunk_encoding = chunk_encoding.as_delta();
+                (
+                    chunk_encoding
+                        .encode_arrow(slice.as_primitive::<T>()),
+                    chunk_encoding,
+                )
+            }
+        } else {
+            (
+                chunk_encoding.encode_arrow(slice.as_primitive::<T>()),
+                chunk_encoding.clone(),
+            )
+        }
+    }
+
     /// Construct a series of [`ArrowArrayChunk`]s from a [`BinaryArrayMap`], using a specific array indicated by
     /// [`BufferName`] as the main axis, split and encoded using `chunk_encoding`. This may include a set of
     /// transforms according to `drop_zero_intensity`, `nullify_zero_intensity`.
@@ -1600,7 +1650,7 @@ impl ArrowArrayChunk {
     /// If `fields` is provided, any array not found in it will be returned as a [`AuxiliaryArray`].
     pub fn from_arrays(
         series_index: u64,
-        series_time: Option<f32>,
+        series_time: Option<f64>,
         main_axis: BufferName,
         arrays: &BinaryArrayMap,
         chunk_encoding: &ChunkingStrategy,
@@ -1699,9 +1749,7 @@ impl ArrowArrayChunk {
         let main_axis_grid = chunk_encoding
             .is_grid()
             .then(|| {
-                grid_policies
-                    .as_ref()
-                    .and_then(|v| v.get(&main_axis.array_type)?.current_grid.clone())
+                grid_policies.get_grid(&main_axis.array_type).cloned()
             })
             .flatten();
 
@@ -1745,33 +1793,18 @@ impl ArrowArrayChunk {
 
         if let Some(intensity_idx) = intensity_idx {
             let (intensity_name, intensity_array) = arrow_arrays.get(intensity_idx).unwrap();
+            // DELIBERATE DEVIATION (not upstream, whose `skip_zero_runs` / `is_zero_pair_mask`
+            // panic with `unimplemented!` here): an intensity array of a type the zero-run mask
+            // does not handle (an imzML typing it with the obsolete `IMS:1000141`) is an input
+            // error, not a writer bug.
+            if (drop_zero_intensity || nullify_zero_intensity)
+                && !matches!(intensity_array.data_type(), DataType::Float32 | DataType::Float64 | DataType::Int32 | DataType::Int64)
+            {
+                log::error!("{intensity_name}: the intensity array has no data type the zero-run mask handles (float32/float64/int32/int64)");
+                return Err(ArrayRetrievalError::DataTypeSizeMismatch);
+            }
             if drop_zero_intensity {
-                let (kept_indices, n) = match array_to_arrow_type(intensity_name.dtype) {
-                    DataType::Float32 => {
-                        let intensity_array = intensity_array.as_primitive::<Float32Type>();
-                        (_skip_zero_runs_gen(&intensity_array), intensity_array.len())
-                    }
-                    DataType::Float64 => {
-                        let intensity_array = intensity_array.as_primitive::<Float64Type>();
-                        (_skip_zero_runs_gen(&intensity_array), intensity_array.len())
-                    }
-                    DataType::Int32 => {
-                        let intensity_array = intensity_array.as_primitive::<Int32Type>();
-                        (_skip_zero_runs_gen(&intensity_array), intensity_array.len())
-                    }
-                    DataType::Int64 => {
-                        let intensity_array = intensity_array.as_primitive::<Int64Type>();
-                        (_skip_zero_runs_gen(&intensity_array), intensity_array.len())
-                    }
-                    _ => {
-                        // DELIBERATE DEVIATION (not upstream, which panics here with
-                        // `unimplemented!`): an intensity array whose data type the source did not
-                        // state in a term the reader knows (an imzML typing it with the obsolete
-                        // `IMS:1000141`) is an input error, not a writer bug.
-                        log::error!("{intensity_name}: the intensity array has no data type the zero-run mask handles (float32/float64/int32/int64)");
-                        return Err(ArrayRetrievalError::DataTypeSizeMismatch);
-                    }
-                };
+                let (kept_indices, n) = skip_zero_runs(intensity_array);
                 let kept_indices: UInt64Array = kept_indices.into();
                 for (_, v) in arrow_arrays.iter_mut() {
                     if v.len() != n {
@@ -1783,37 +1816,18 @@ impl ArrowArrayChunk {
 
             if let Some(mz_idx) = mz_idx {
                 if nullify_zero_intensity {
-                    let (intensity_name, intensity_array) =
+                    let (_intensity_name, intensity_array) =
                         arrow_arrays.get(intensity_idx).unwrap();
-                    let (masked, _) = match array_to_arrow_type(intensity_name.dtype) {
-                        DataType::Float32 => {
-                            let intensity_array = intensity_array.as_primitive::<Float32Type>();
-                            (is_zero_pair_mask(&intensity_array), intensity_array.len())
-                        }
-                        DataType::Float64 => {
-                            let intensity_array = intensity_array.as_primitive::<Float64Type>();
-                            (is_zero_pair_mask(&intensity_array), intensity_array.len())
-                        }
-                        DataType::Int32 => {
-                            let intensity_array = intensity_array.as_primitive::<Int32Type>();
-                            (is_zero_pair_mask(&intensity_array), intensity_array.len())
-                        }
-                        DataType::Int64 => {
-                            let intensity_array = intensity_array.as_primitive::<Int64Type>();
-                            (is_zero_pair_mask(&intensity_array), intensity_array.len())
-                        }
-                        _ => {
-                            // DELIBERATE DEVIATION (not upstream): an error, as above.
-                            log::error!("{intensity_name}: the intensity array has no data type the zero-run mask handles (float32/float64/int32/int64)");
-                            return Err(ArrayRetrievalError::DataTypeSizeMismatch);
-                        }
-                    };
-
+                    let masked = is_zero_pair_mask(intensity_array);
                     let (_, intensities) = arrow_arrays.get_mut(intensity_idx).unwrap();
                     *intensities = nullif::nullif(&intensities.clone(), &masked).unwrap();
+                    log::trace!("Nullifying zeros set {} intensity points for index {series_index}", intensities.null_count());
 
                     let (_, mzs) = arrow_arrays.get_mut(mz_idx).unwrap();
-                    *mzs = nullif::nullif(&mzs.clone(), &masked).unwrap();
+                    if !grid_policies.as_ref().is_some_and(|v| v.has_grid_for(&ArrayType::MZArray)) {
+                        *mzs = nullif::nullif(&*mzs, &masked).unwrap();
+                        log::trace!("Nullifying zeros set {} m/z points for index {series_index}", mzs.null_count());
+                    }
                 }
             }
         }
@@ -1890,7 +1904,7 @@ impl ArrowArrayChunk {
             return Ok((chunks, auxiliary_arrays, n_pts));
         }
 
-        let steps = match array_to_arrow_type(main_axis.dtype) {
+        let steps = match main_axis.arrow_dtyp() {
             DataType::Float32 => null_chunk_every_k(
                 main_axis_array.as_primitive::<Float32Type>(),
                 NumCast::from(chunk_encoding.chunk_size()).unwrap(),
@@ -1907,54 +1921,10 @@ impl ArrowArrayChunk {
             let ((chunk_start, chunk_end, chunk_values), chunk_encoding) =
                 match array_to_arrow_type(main_axis.dtype) {
                     DataType::Float32 => {
-                        if chunk_encoding.is_grid() {
-                            let grid = chunk_encoding.grid().or(main_axis_grid.as_ref()).cloned();
-                            if grid.is_some() {
-                                let chunk_encoding = chunk_encoding.with_grid(grid);
-                                (
-                                    chunk_encoding
-                                        .encode_arrow(slice.as_primitive::<Float32Type>()),
-                                    chunk_encoding,
-                                )
-                            } else {
-                                let chunk_encoding = chunk_encoding.basic();
-                                (
-                                    chunk_encoding
-                                        .encode_arrow(slice.as_primitive::<Float32Type>()),
-                                    chunk_encoding,
-                                )
-                            }
-                        } else {
-                            (
-                                chunk_encoding.encode_arrow(slice.as_primitive::<Float32Type>()),
-                                chunk_encoding.clone(),
-                            )
-                        }
+                        Self::main_axis_encode::<Float32Type>(chunk_encoding, &main_axis_grid, &slice)
                     }
                     DataType::Float64 => {
-                        if chunk_encoding.is_grid() {
-                            let grid = chunk_encoding.grid().or(main_axis_grid.as_ref()).cloned();
-                            if grid.is_some() {
-                                let chunk_encoding = chunk_encoding.with_grid(grid);
-                                (
-                                    chunk_encoding
-                                        .encode_arrow(slice.as_primitive::<Float64Type>()),
-                                    chunk_encoding,
-                                )
-                            } else {
-                                let chunk_encoding = chunk_encoding.basic();
-                                (
-                                    chunk_encoding
-                                        .encode_arrow(slice.as_primitive::<Float64Type>()),
-                                    chunk_encoding,
-                                )
-                            }
-                        } else {
-                            (
-                                chunk_encoding.encode_arrow(slice.as_primitive::<Float64Type>()),
-                                chunk_encoding.clone(),
-                            )
-                        }
+                        Self::main_axis_encode::<Float64Type>(chunk_encoding, &main_axis_grid, &slice)
                     }
                     _ => unimplemented!("{}", main_axis),
                 };
@@ -1968,17 +1938,9 @@ impl ArrowArrayChunk {
                 let v = v.slice(step.start, step.end - step.start);
                 if let Ok(transform) = BufferTransformEncoder::try_from(k.transform) {
                     let vi = if matches!(transform.method(), BufferTransform::GridEncoding) {
-
-                        let grid = grid_policies
-                            .and_then(|v| {
-                                v.get(&k.array_type).and_then(|v| v.current_grid().cloned())
-                            })
-                            .or_else(|| {
-                                arrays
-                                    .get(&k.array_type)
-                                    .and_then(|a| GridPolicy::find_grid_model_param(a))
-                            })
-                            .unwrap();
+                        let grid = grid_policies.get_grid(&k.array_type).cloned()
+                            .or_else(|| { GridPolicy::find_grid_model_param(arrays.get(&k.array_type)?) })
+                            .unwrap_or_else(|| panic!("Column {k} expected to have a grid encoding but none were found"));
                         let transform = BufferTransformEncoder::from(grid);
                         transform.encode_arrow(&v)
                     } else {
