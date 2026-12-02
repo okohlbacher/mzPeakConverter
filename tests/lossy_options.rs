@@ -164,9 +164,14 @@ fn unsupported_options_fail_before_creating_an_archive() {
         assert!(!result.status.success(), "{args:?} accepted");
         assert!(!out.exists());
     }
+    // Thermo RAW is accepted (since 0.19.x) and the rounding is declared like the mzML lane's.
     let raw = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/small.RAW"));
     let result = convert(raw, &out, &["--intensity-rel-error", "0.001"]);
-    assert!(!result.status.success() && !out.exists());
+    assert!(result.status.success() && out.exists(), "{}", String::from_utf8_lossy(&result.stderr));
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
+    let mut index = String::new();
+    std::io::Read::read_to_string(&mut zip.by_name("mzpeak_index.json").unwrap(), &mut index).unwrap();
+    assert!(index.contains("intensity-rel:0.001"), "the rounding is not declared");
     std::fs::remove_dir_all(tmp).unwrap();
 }
 

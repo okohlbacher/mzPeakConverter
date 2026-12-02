@@ -1470,10 +1470,10 @@ fn run(cli: &Cli, cfg: &Settings) -> Result<i32> {
             || cfg.output_format != OutputFormat::Mzpeak
             || cfg.via_msconvert
             || cfg.tof_grid.is_some_and(|mode| mode != TofGridMode::Off)
-            || !(name.ends_with(".mzml") || name.ends_with(".mzml.gz"))
+            || !(name.ends_with(".mzml") || name.ends_with(".mzml.gz") || name.ends_with(".raw"))
             || !cli.input.is_file()
         {
-            bail!("--intensity-rel-error requires a direct mzML-to-mzPeak conversion without --tof-grid auto/on");
+            bail!("--intensity-rel-error requires a direct mzML- or Thermo RAW-to-mzPeak conversion without --tof-grid auto/on");
         }
         Ok(precision)
     }).transpose()?;
@@ -5746,8 +5746,8 @@ fn convert_file(
     let mut reader = MZReaderType::<_, CentroidPeak, DeconvolutedPeak>::open_path(read_path)
         .with_context(|| format!("opening {}", input.display()))
         .map_err(|e| reader_open_error(input, read_path, e))?;
-    if precision.is_some() && !matches!(reader, MZReaderType::MzML(_)) {
-        bail!("--intensity-rel-error requires mzML input");
+    if precision.is_some() && !matches!(reader, MZReaderType::MzML(_) | MZReaderType::ThermoRaw(_)) {
+        bail!("--intensity-rel-error requires mzML or Thermo RAW input");
     }
     // Before the TOF-grid branch below, which is handed this reader.
     recover_chromatogram_index(&mut reader, input, read_path);

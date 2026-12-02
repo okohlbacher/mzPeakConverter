@@ -1146,13 +1146,22 @@ pub trait AbstractMzPeakWriter {
             .cloned();
         let is_encrypted = peak_encrytion_props.is_some();
 
+        // VENDORED PATCH (mzPeakConverter): the peaks facet's delta-encoded m/z column gets
+        // byte-stream split unless the caller chose an encoding for it. Centroid m/z differences are
+        // high-cardinality floats, so the dictionary overflows and falls back to PLAIN; split byte
+        // planes are exact and smaller (LTQ XL centroids: 23.5 → 18.4 MB of m/z). The profile data
+        // facet keeps the writer's default: regularly spaced deltas there can favour the dictionary.
+        let mut peak_batch_config = write_batch_config;
+        if peak_batch_config.data_encodings.mz_values == crate::writer::ColumnEncoding::Writer {
+            peak_batch_config.data_encodings.mz_values = crate::writer::ColumnEncoding::ByteStreamSplit;
+        }
         let peak_data_props = Self::spectrum_data_writer_props(
             &peak_buffer,
             peak_buffer.index_path(),
             shuffle_mz,
             peak_buffer.chunking_strategy(),
             compression,
-            write_batch_config,
+            peak_batch_config,
             peak_encrytion_props,
         );
 

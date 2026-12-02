@@ -305,3 +305,25 @@ fn chunk_bounds_are_byte_stream_split() {
     }
     let _ = std::fs::remove_file(&chunked);
 }
+
+/// The peaks facet's delta-encoded m/z column is byte-stream split, not dictionary-encoded: centroid
+/// m/z differences are high-cardinality floats, so the dictionary overflowed and the column shipped
+/// PLAIN (LTQ XL centroids: 23.5 MB of m/z, 18.4 MB split; values unchanged).
+#[test]
+fn peak_delta_mz_is_byte_stream_split() {
+    let input = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tiny_centroid_only.mzML");
+    let archive = convert(input, "peaks-mz-bss", &["--no-numpress"]);
+    let extracted = extract(&archive, "spectra_peaks.parquet");
+    let reader = SerializedFileReader::new(File::open(&extracted).unwrap()).unwrap();
+    let rg = reader.metadata().row_group(0);
+    let col = rg
+        .columns()
+        .iter()
+        .find(|c| c.column_path().string().ends_with("mz_chunk_values.list.item"))
+        .expect("a delta m/z column in the peaks facet");
+    let encodings: Vec<Encoding> = col.encodings().collect();
+    assert!(encodings.contains(&Encoding::BYTE_STREAM_SPLIT), "peaks m/z encodings: {encodings:?}");
+    assert!(!encodings.contains(&Encoding::RLE_DICTIONARY), "peaks m/z still dictionary-encoded: {encodings:?}");
+    let _ = std::fs::remove_file(&extracted);
+    let _ = std::fs::remove_file(&archive);
+}

@@ -326,11 +326,12 @@ fn a_grid_archive_states_the_error_its_grid_left_and_keeps_off_lattice_mz_out_of
         assert_eq!(arrays.mzs().unwrap().iter().map(|x| x.to_bits()).collect::<Vec<_>>(), truth[ix].0.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "spectrum {ix}");
     }
 
-    // The same file without a grid, delta-encoded: no grid column, and the default is untouched.
+    // The same file without a grid, delta-encoded: no grid column; the peaks facet's delta m/z is
+    // byte-stream split too (since 0.19.x: centroid deltas overflow a dictionary).
     let plain = dir.join("plain.mzpeak");
     run(&[&src, Path::new("-o"), &plain, Path::new("--no-numpress")], &[]);
     let (dictionary, encodings, _) = values_column(&plain, "spectra_peaks.parquet");
-    assert!(dictionary && !encodings.contains(&Encoding::BYTE_STREAM_SPLIT), "a delta facet's values column changed: dictionary {dictionary}, {encodings:?}");
+    assert!(!dictionary && encodings.contains(&Encoding::BYTE_STREAM_SPLIT), "a delta peaks facet's values column: dictionary {dictionary}, {encodings:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

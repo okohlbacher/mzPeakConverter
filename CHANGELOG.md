@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+- Smaller archives, lossless: the peaks facet's delta m/z column is byte-stream split instead of a
+  dictionary that overflowed to PLAIN (LTQ XL centroids: m/z 23.5 → 18.4 MB), and the Thermo
+  `vendor_status_log` stores position delta-packed and rt and values byte-stream split (2.44 → 1.19 MB).
+  Values unchanged. LTQ XL archive 79 % → 71 % of the RAW; all 12 Thermo runs of the corpus 0.500 → 0.498.
+- `--intensity-rel-error` also accepts Thermo `.raw` input (was mzML only); opt-in and declared, as before.
+
 ## [0.19.0] — 2026-12-02
 
 Release of the 0.19.0 candidates below (rc.1 to rc.13, mzPeak 0.9 Draft 6), with the remaining
