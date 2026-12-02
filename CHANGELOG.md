@@ -21,6 +21,10 @@ Draft 6 conformance fixes (#3):
   spectrum, not only MS1/MSn) stays out of `parameters`. A source-stated observed wavelength range is
   written to the wavelength range columns, where it wins over the computed range, and no longer also
   to `parameters`; the mzML export writes it back where it differs from the array's extent.
+- A spectrum precursor whose activation states nothing at all (a Thermo TSQ SRM filter without
+  `@cid`, a null group in an older archive) now gets MS:1000044 `dissociation method`, as one that
+  states something but no method already did: Draft 6 requires a dissociation method on every
+  spectrum precursor. Chromatogram precursors are unchanged.
 - The CI and the independent Draft 6 checker test against the specification at `cf1db41` (was
   `d62f97c`); the unit tests find the built binary under newer cargo's build directory layout.
 

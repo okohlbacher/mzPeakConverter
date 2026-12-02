@@ -1,7 +1,8 @@
 //! Draft 6 `precursor_activation_must`: a spectrum precursor's activation group holds MS:1000044
 //! `dissociation method` or a child. A group that is there but states no method gets the root term,
 //! never a specific method or an energy; a stated method, several, or the root itself are kept as
-//! stated; an empty or null group stays empty; chromatogram precursors are outside the rule. Checked
+//! stated; an empty or null group gets the root as well (a Thermo TSQ SRM filter states no method);
+//! chromatogram precursors are outside the rule. Checked
 //! on `tiny.pwiz.1.1.mzML` with its activations rewritten, through the CLI: mzML → archive, archive →
 //! mzML → archive, and archive → archive for an archive written before the rule was enforced.
 
@@ -149,7 +150,8 @@ fn spectrum_activation(archive: &Path) -> Row {
 
 /// What each stated activation becomes: the number of root terms, the methods, the energy and the
 /// other parameters' names.
-const CASES: [(&str, &str, usize, &[&str], Option<f32>, &[&str]); 6] = [
+const CASES: [(&str, &str, usize, &[&str], Option<f32>, &[&str]); 7] = [
+    ("empty", "", 1, &[ROOT], None, &[]),
     ("unrelated", UNRELATED, 1, &[ROOT], None, &["activation unstated"]),
     ("energy-only", ENERGY, 1, &[ROOT], Some(35.0), &[]),
     ("cid", concat!(r#"<cvParam cvRef="MS" accession="MS:1000133" name="collision-induced dissociation" value=""/>"#, r#"<cvParam cvRef="MS" accession="MS:1000045" name="collision energy" value="35" unitCvRef="UO" unitAccession="UO:0000266" unitName="electronvolt"/>"#), 0, &[CID], Some(35.0), &[]),
@@ -176,7 +178,7 @@ fn check(case: &str, row: &Row, roots: usize, methods: &[&str], energy: Option<f
 #[test]
 fn spectrum_activation_states_a_dissociation_method_from_mzml_and_through_export() {
     // The constants above spell the parameters out; keep them the ones the cases use.
-    assert!(CASES[2].1.starts_with(CID_PARAM) && CASES[4].1.ends_with(ETD_PARAM) && CASES[5].1.starts_with(ROOT_PARAM));
+    assert!(CASES[3].1.starts_with(CID_PARAM) && CASES[5].1.ends_with(ETD_PARAM) && CASES[6].1.starts_with(ROOT_PARAM));
     let dir = scratch("mzml");
     for (case, spectrum, roots, methods, energy, names) in CASES {
         let archive = archive_of(&dir, case, spectrum);
@@ -269,7 +271,7 @@ fn legacy(archive: &Path, target: &Path, f: fn(&StructArray) -> StructArray) {
 }
 
 #[test]
-fn archive_rewrite_classifies_a_legacy_activation_and_leaves_a_null_group_alone() {
+fn archive_rewrite_classifies_a_legacy_activation_and_gives_a_null_group_the_root() {
     let dir = scratch("legacy");
     for (case, spectrum, roots, methods, energy, names) in CASES {
         let modern = archive_of(&dir, case, spectrum);
@@ -282,16 +284,17 @@ fn archive_rewrite_classifies_a_legacy_activation_and_leaves_a_null_group_alone(
         check(case, &spectrum_activation(&rewritten), roots, methods, energy, names);
     }
 
-    // A valid archive whose precursor has a null activation group gains none.
+    // An archive whose precursor has a null activation group gains the root on rewrite: Draft 6
+    // requires a dissociation method on every spectrum precursor, and the root is the honest one.
     let modern = archive_of(&dir, "null", UNRELATED);
     let old = dir.join("null.legacy.mzpeak");
     legacy(&modern, &old, null_group);
     let rewritten = dir.join("null.legacy-rewrite.mzpeak");
     convert(&old, &rewritten, &[]);
     let row = spectrum_activation(&rewritten);
-    assert!(row.roots() == 0 && row.method.is_none() && row.energy.is_none() && row.params.is_empty(), "{row:?}");
+    assert!(row.roots() == 1 && row.method.as_deref().is_none_or(|m| m == ROOT) && row.energy.is_none(), "{row:?}");
     let exported = dir.join("null.export.mzML");
     convert(&rewritten, &exported, &["--to", "mzml"]);
-    assert!(!fs::read_to_string(&exported).unwrap().contains(&format!("accession=\"{ROOT}\"")));
+    assert!(fs::read_to_string(&exported).unwrap().contains(&format!("accession=\"{ROOT}\"")));
     fs::remove_dir_all(dir).unwrap();
 }

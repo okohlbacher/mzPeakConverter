@@ -1741,8 +1741,9 @@ fn repair_legacy_faims_params(batch: &RecordBatch) -> Result<Option<RecordBatch>
 /// states no dissociation method gets MS:1000044 `dissociation method`, the broad root term, appended
 /// to its `parameters` (as the writer now does, [`mzpeak_prototyping::param::is_dissociation_method`]).
 /// A method counts as stated by any parameter or promoted string column (whatever the mapping names
-/// it) whose accession is the root or a PSI-MS child. A null group, or one with nothing in it, stays
-/// as it is: nothing is invented where the source stated no activation. `None`: nothing to change.
+/// it) whose accession is the root or a PSI-MS child. A null group, or one with nothing in it, gets the
+/// root too (since 0.19.0): the rule applies to every spectrum precursor, and the root states no more
+/// than "some dissociation method". `None`: nothing to change.
 fn classify_unstated_activation(batch: &RecordBatch) -> Result<Option<RecordBatch>> {
     use arrow::array::{AsArray, GenericListArray, OffsetSizeTrait, new_null_array};
     use mzpeak_prototyping::param::{CURIE, DISSOCIATION_METHOD, is_dissociation_method};
@@ -1761,14 +1762,6 @@ fn classify_unstated_activation(batch: &RecordBatch) -> Result<Option<RecordBatc
             DataType::LargeUtf8 => Arc::new(arrow::array::LargeStringArray::from(vec![s])),
             DataType::Utf8 => Arc::new(arrow::array::StringArray::from(vec![s])),
             dt => new_null_array(dt, 1),
-        }
-    }
-    // A struct without a null buffer (a unit-carrying column) holds a value only if a member does.
-    fn has_value(a: &ArrayRef, row: usize) -> bool {
-        match a.as_struct_opt() {
-            _ if a.is_null(row) => false,
-            Some(s) => s.columns().iter().any(|c| has_value(c, row)),
-            None => true,
         }
     }
     // The writer's parameter for an empty value: a value struct that is there, with null members.
@@ -1791,13 +1784,10 @@ fn classify_unstated_activation(batch: &RecordBatch) -> Result<Option<RecordBatc
         let offsets = list.value_offsets();
         let mut needs = vec![false; list.len()];
         for (row, need) in needs.iter_mut().enumerate() {
-            if activation.is_null(row) {
-                continue;
-            }
             let (start, end) = (offsets[row].as_usize(), offsets[row + 1].as_usize());
-            let present = end > start || promoted.iter().any(|c| has_value(c, row));
-            let stated = (start..end).any(|j| method(strings(accessions, j))) || promoted.iter().any(|c| method(strings(c, row)));
-            *need = present && !stated;
+            let stated = !activation.is_null(row)
+                && ((start..end).any(|j| method(strings(accessions, j))) || promoted.iter().any(|c| method(strings(c, row))));
+            *need = !stated;
         }
         if !needs.contains(&true) {
             return Ok(None);
@@ -1820,7 +1810,9 @@ fn classify_unstated_activation(batch: &RecordBatch) -> Result<Option<RecordBatc
         let list = GenericListArray::<O>::try_new(field.clone(), OffsetBuffer::new(new_offsets.into()), values, nulls)?;
         let mut columns = activation.columns().to_vec();
         columns[at] = Arc::new(list);
-        Ok(Some(Arc::new(StructArray::try_new(activation.fields().clone(), columns, activation.nulls().cloned())?)))
+        // A null group that gains the term is a group that is there.
+        let groups = activation.nulls().map(|n| arrow::buffer::NullBuffer::from_iter(n.iter().zip(&needs).map(|(v, need)| v || *need)));
+        Ok(Some(Arc::new(StructArray::try_new(activation.fields().clone(), columns, groups)?)))
     }
 
     let Ok(i) = batch.schema().index_of("activation") else { return Ok(None) };

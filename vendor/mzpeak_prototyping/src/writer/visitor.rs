@@ -1663,22 +1663,19 @@ impl ActivationBuilder {
     /// gets the root term, the broad and honest "some dissociation method", never a specific one or
     /// an energy. A method counts as stated by mzdata's enum, or by a parameter whose accession is the
     /// root or any PSI-MS child of it (so a term newer than the enum is not overruled). An empty group
-    /// (an archive's null activation, a source that states none) stays empty. Spectra only: the rule
-    /// does not cover chromatogram precursors.
+    /// (an archive's null activation, a source that states none, such as a Thermo TSQ SRM scan whose
+    /// filter has no `@cid`) gets the root too: the rule applies to every spectrum precursor's group
+    /// (spectra.md, `activation`), and validators judge an all-empty group as missing it. Spectra only:
+    /// the rule does not cover chromatogram precursors.
     pub fn classify_unstated_method(
         activation: &mzdata::spectrum::Activation,
     ) -> Option<mzdata::spectrum::Activation> {
-        let present = (activation.energy.is_finite() && activation.energy != 0.0)
-            || activation
-                .params()
-                .iter()
-                .any(|p| crate::param::restore_precursor_window_param(p).is_none());
         let stated = !activation.methods().is_empty()
             || activation
                 .params()
                 .iter()
                 .any(|p| p.curie().is_some_and(|c| crate::param::is_dissociation_method(&c)));
-        (present && !stated).then(|| {
+        (!stated).then(|| {
             let mut a = activation.clone();
             a.methods_mut().push(DissociationMethodTerm::DissociationMethod);
             a
