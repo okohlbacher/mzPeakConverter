@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.19.1] — 2026-12-02
 
 - Smaller archives, lossless: the peaks facet's delta m/z column is byte-stream split instead of a
   dictionary that overflowed to PLAIN (LTQ XL centroids: m/z 23.5 → 18.4 MB), and the Thermo
