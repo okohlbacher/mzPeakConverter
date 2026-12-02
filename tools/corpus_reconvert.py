@@ -508,7 +508,7 @@ def recorded_conversion(md: dict) -> tuple[str | None, str]:
                    if p.get("name") == "conversion options"]
     method, options = conversions[-1] if conversions else ({}, None)
     softwares = md.get("software_list") or []
-    ref = method.get("software_reference")
+    ref = method.get("software_id") or method.get("software_reference")  # Draft 6 key, then the pre-0.19.0 one
     ours = [s for s in softwares if s.get("id") == ref] if ref else []
     if not ours:
         ours = [s for s in softwares if re.fullmatch(r"mzpeak-convert(_\d+)?", s.get("id") or "")]

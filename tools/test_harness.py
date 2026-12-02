@@ -346,7 +346,7 @@ class StampChecks(Harness):
         # earlier conversion's software entry and method along, and the new ones are numbered
         twice = self.stub("twice.mzpeak", "old.raw -o a.mzpeak")
         conversion = lambda n, ref, options: {"id": f"mzpeak_convert_conversion{n}", "methods": [
-            {"order": 1, "software_reference": ref, "parameters": [{"name": "conversion options", "value": options}]}]}
+            {"order": 1, "software_id": ref, "parameters": [{"name": "conversion options", "value": options}]}]}
 
         def numbered(md):
             md["software_list"] = [{"id": "pwiz", "version": "3"}, {"id": "mzpeak-convert", "version": "0.16.0"},
@@ -364,7 +364,7 @@ class StampChecks(Harness):
             md["software_list"] = [{"id": "mzpeak-convert", "version": "0.16.0"}, {"id": "mzpeak-convert_2", "version": VERSION}]
             for dp in md["data_processing_method_list"]:
                 for m in dp["methods"]:
-                    m.pop("software_reference", None)
+                    m.pop("software_id", None)
         edit_index(twice, unreferenced)
         self.assertIsNone(cr.write_stamp(twice, v, "r", ["--via-msconvert"]))
         # an index recording no conversion at all is refused, as before

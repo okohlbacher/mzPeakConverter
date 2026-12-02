@@ -308,7 +308,8 @@ pub fn legacy_square_root_producer(
             .any(|param| param["accession"] == "MS:1000530"));
     let Some(method) = conversions.next() else { return false };
     if conversions.next().is_some() { return false; }
-    let Some(reference) = method["software_reference"].as_str() else { return false };
+    // Draft 6 writes `software_id`; archives before 0.19.0 wrote `software_reference`.
+    let Some(reference) = method["software_id"].as_str().or_else(|| method["software_reference"].as_str()) else { return false };
     if reference != "mzpeak-convert" && !reference.strip_prefix("mzpeak-convert_")
         .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())) {
         return false;

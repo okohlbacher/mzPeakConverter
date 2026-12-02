@@ -4,6 +4,20 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.19.0] — 2026-12-02
+
+Release of the 0.19.0 candidates below (rc.1 to rc.13, mzPeak 0.9 Draft 6), with the remaining
+Draft 6 conformance fixes (#3):
+
+- Instrument configurations and processing methods write `software_id` (was `software_reference`;
+  archives with the old key still read). The vendored schema copies, the filter lane and the corpus
+  tools follow.
+- The `chromatogram_type` and wavelength `spectrum_type` terms are no longer repeated in `parameters`.
+- Lowest and highest observed ion mobility are written as `MS:1003437` / `MS:1003438` (were the ion
+  mobility frame terms `MS:1003439` / `MS:1003440`), in the spectrum columns and the Waters lane.
+- `wavelength_spectra_metadata_scans` no longer carries the always-null `ion_mobility_value`,
+  `ion_mobility_type` and `spectrum_reference` columns, which Draft 6 does not define for it.
+
 ## [0.19.0-rc.13] — 2026-11-29
 
 - Updated both Thermo RAW readers to wrapper 0.8.2. Its rebuilt native reader keeps the full trailer label when no colon ends it, no longer fails on supplemental activation without an earlier reaction, and reports non-positive resolution as missing. [Upstream fixes](https://github.com/mobiusklein/thermorawfilereader.rs/compare/6c0c7e22bcd1d17c3f787016881c8783861c68be...8f86f27b616d67ee4bac2b0736fe8a9fcb377725)

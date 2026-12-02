@@ -91,7 +91,7 @@ fn dangling_references_are_dropped_declared_and_warned_once() {
     assert_eq!(scan_configurations(&archive), [Some(0), None]);
     let ics = m["instrument_configuration_list"].as_array().unwrap();
     assert_eq!(ics.len(), 1, "{ics:?}");
-    assert_eq!(ics[0]["software_reference"], "acquisition_software_not_stated", "IC1's softwareRef `acquisition` names nothing");
+    assert_eq!(ics[0]["software_id"], "acquisition_software_not_stated", "IC1's softwareRef `acquisition` names nothing");
 
     // The self-closing `exporter` is back in the list, so `export`'s method still names it.
     let software = strings(&m["software_list"], "id");
@@ -100,7 +100,7 @@ fn dangling_references_are_dropped_declared_and_warned_once() {
     let dps = m["data_processing_method_list"].as_array().unwrap();
     let method_software: Vec<(&str, &str)> = dps
         .iter()
-        .map(|dp| (dp["id"].as_str().unwrap(), dp["methods"][0]["software_reference"].as_str().unwrap()))
+        .map(|dp| (dp["id"].as_str().unwrap(), dp["methods"][0]["software_id"].as_str().unwrap()))
         .collect();
     assert_eq!(
         method_software,
@@ -135,9 +135,9 @@ fn a_whole_source_keeps_every_reference() {
     let m = metadata(&archive);
     assert!(scan_configurations(&archive).iter().all(|c| *c == Some(0)), "{:?}", scan_configurations(&archive));
     assert_eq!(m["run"]["default_data_processing_id"], "pwiz_processing");
-    assert_eq!(m["instrument_configuration_list"][0]["software_reference"], "CompassXtract");
+    assert_eq!(m["instrument_configuration_list"][0]["software_id"], "CompassXtract");
     let method_software: Vec<&str> =
-        m["data_processing_method_list"].as_array().unwrap().iter().map(|dp| dp["methods"][0]["software_reference"].as_str().unwrap()).collect();
+        m["data_processing_method_list"].as_array().unwrap().iter().map(|dp| dp["methods"][0]["software_id"].as_str().unwrap()).collect();
     assert_eq!(method_software, ["CompassXtract", "pwiz", "mzpeak-convert"]);
     assert!(!m["transformations"].as_array().unwrap().iter().any(|t| t == DROPPED));
     assert!(!log.contains("dropped references"), "{log}");

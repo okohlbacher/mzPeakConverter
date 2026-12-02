@@ -1088,6 +1088,7 @@ impl From<&mzdata::meta::Software> for Software {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ProcessingMethod {
     pub order: i8,
+    #[serde(rename = "software_id", alias = "software_reference")]
     pub software_reference: String,
     pub parameters: Vec<MetaParam>,
 }
@@ -1205,6 +1206,7 @@ pub struct InstrumentConfiguration {
     /// A set of parameters that describe the instrument such as the model name or serial number
     pub parameters: Vec<MetaParam>,
     /// A reference to the data acquisition software involved in processing this configuration
+    #[serde(rename = "software_id", alias = "software_reference")]
     pub software_reference: String,
     /// Identifier of the instrument configuration's optional scan settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2323,11 +2325,16 @@ pub fn normalize_wire_metadata(metadata: &mut serde_json::Map<String, serde_json
     let processing = placeholder("software_not_stated", "MS:1001457", "data processing software");
     let repair_ref = |item: &mut Value, placeholder: &Value| {
         let Some(item) = item.as_object_mut() else { return false };
-        if item.get("software_reference").and_then(Value::as_str)
+        // Draft 6 key `software_id`; an archive before 0.19.0 holds `software_reference`. Normalize to
+        // the new key so the typed read never sees both (serde rejects the duplicate field).
+        if let Some(legacy) = item.remove("software_reference") {
+            item.entry("software_id").or_insert(legacy);
+        }
+        if item.get("software_id").and_then(Value::as_str)
             .is_some_and(|id| !id.is_empty() && software_ids.contains(id)) {
             return false;
         }
-        item.insert("software_reference".into(), placeholder["id"].clone());
+        item.insert("software_id".into(), placeholder["id"].clone());
         true
     };
     let normalize_order = |items: &mut [Value]| {

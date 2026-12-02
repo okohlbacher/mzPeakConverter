@@ -382,6 +382,20 @@ the handful of items the ledger does not track. Decided by the owner in the 2026
   - Harmonization (2026-09-11): every chromatogram time is stored in minutes, on every lane; a time recorded in seconds or milliseconds (ProteoWizard's mzML chromatograms, HyStar's device traces) is divided into minutes before the schema is sampled and declared as `chromatogram-time-to-minutes`. `--rt` keeps reading a column's declared unit, for the seconds columns of mzML-lane archives built by 0.11.5 and earlier (none published).
   - Harmonization (2026-09-11): a default archive embeds no raw signal file of a BAF, Agilent MassHunter or Waters MassLynx directory (`analysis.baf*`, `*.ami`, `ser`/`fid`; `MSProfile.bin`, `MSPeak.bin`, `IMSFrame.bin`; `_FUNC*.DAT/.IDX`, `_func*.cdt/.ind`), matched by file name in any case; kept by decision: `MSScan.bin`, `MSMassCal.bin`, `*.mcf`, `_FUNC*.STS`, `_CHRO*`, `_mob/`, and the timsTOF `*_bin` on the f64 TDF/TSF lanes.
 
+## Placeholder grid terms `MS:9999001/2` (opened 2026-12-02)
+
+Since the 0.19.0 candidates the timsTOF lanes write the assigned PSI-MS grid models `MS:1004031`
+(m/z) and `MS:1004030` (1/K0) and read the pre-assignment placeholders `MS:9999002` / `MS:9999001`
+(`LEGACY_ACCESSION` in `vendor/mzpeak_prototyping/src/grid.rs`) so archives through 0.18.0 decode.
+Validator v0.10.0 reports the placeholders as a warning (`cv_terms_exist`) plus an info
+(`chunk_contents`), never an error, locked by its fixtures (okohlbacher/mzPeakValidator#24).
+
+Open:
+1. Decide when to stop reading the placeholders (after the corpus and the public examples are
+   rebuilt), and say so in the user manual and CHANGELOG.
+2. Upstream `mzpeak_prototyping` and mzdata's `as_param` still use the placeholders; follow when they
+   switch.
+
 ## Corpus rebuild with the 0.17.0 release candidates (2026-10-01)
 
 The corpus (200 units) was rebuilt in place with `0.17.0-rc.1` (waves 1–3) and `0.17.0-rc.2`

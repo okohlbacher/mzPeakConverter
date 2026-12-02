@@ -875,7 +875,7 @@ wrote (MS1/MSn spectrum, centroid/profile, TIC chromatogram), not a generic `mas
 drift-scan count is read bin by bin and written as one spectrum per MassLynx scan whose points are
 sorted by (m/z, drift time) and carry a per-point `raw ion mobility array` (MS:1003007, ms) — the
 shape of ProteoWizard's `--combineIonMobilitySpectra` output and of the Bruker ims-compact lane —
-with the frame's drift-time bounds (MS:1003439/1003440), `sort-by-mz` in `transformations` when a
+with the frame's drift-time bounds (MS:1003437/1003438), `sort-by-mz` in `transformations` when a
 frame's bins came back out of m/z order (counted frame by frame), and a
 `waters_drift` index block holding the run's bin → ms table, the vendor's `mob_cal.csv` CCS
 calibration verbatim, the lock-mass function and the functions not written as spectra. Every Waters

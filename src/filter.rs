@@ -3061,7 +3061,7 @@ fn filter_processing_entry(opts: &FilterOpts, id: &str, software: &str) -> serde
         "id": id,
         "methods": [{
             "order": 1,
-            "software_reference": software,
+            "software_id": software,
             "parameters": [
                 {"accession": null, "name": "filter options", "unit": null, "value": desc},
                 {"accession": "MS:1001486", "name": "data filtering", "unit": null, "value": null}
@@ -3331,7 +3331,7 @@ mod tests {
             serde_json::json!({"software_list": software, "data_processing_method_list": processing})
         };
         let plan = |index: &serde_json::Value| FilterStep::plan(index.as_object().unwrap(), &opts);
-        let step = |s: &FilterStep| (s.processing["id"].as_str().unwrap().to_string(), s.processing["methods"][0]["software_reference"].as_str().unwrap().to_string());
+        let step = |s: &FilterStep| (s.processing["id"].as_str().unwrap().to_string(), s.processing["methods"][0]["software_id"].as_str().unwrap().to_string());
 
         let older = index(
             serde_json::json!([{"id": "Xcalibur", "version": ""}, {"id": "mzpeak-convert", "version": "0.16.0"}]),
@@ -3776,7 +3776,7 @@ mod tests {
                 "software_list": [{"id": "mzpeak-convert", "version": version, "parameters":[{"accession":"MS:1000799","value":"mzpeak-convert"}]}],
                 "data_processing_method_list": [
                     {"id":"convert", "methods": [
-                        {"software_reference":"mzpeak-convert", "parameters":[{"accession":"MS:1000530"}]}
+                        {"software_id":"mzpeak-convert", "parameters":[{"accession":"MS:1000530"}]}
                     ]}
                 ]
             }
@@ -3789,7 +3789,7 @@ mod tests {
         assert!(!historical_scale_writer(&mislabeled));
         let mut ambiguous = versioned("0.17.2");
         let methods = ambiguous["metadata"]["data_processing_method_list"][0]["methods"].as_array_mut().unwrap();
-        methods.push(serde_json::json!({"software_reference":"third_party", "parameters":[{"accession":"MS:1000530"}]}));
+        methods.push(serde_json::json!({"software_id":"third_party", "parameters":[{"accession":"MS:1000530"}]}));
         assert!(!historical_scale_writer(&ambiguous));
 
         let entry = FileEntry::new("profile".into(), EntityType::Spectrum, DataKind::DataArray);

@@ -29,7 +29,7 @@
           "type": "integer",
           "description": "The order in which the step is applied in the data processing pipeline."
         },
-        "software_reference": {
+        "software_id": {
             "type": "string",
             "description": "The identifier for a software entry that performed this operation."
         },

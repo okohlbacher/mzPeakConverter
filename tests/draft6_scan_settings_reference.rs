@@ -171,7 +171,7 @@ fn generic_categories_preserve_unrelated_terms_on_import_and_rewrite() {
             .find(|dp| dp["id"] == "CompassXtract_x0020_processing")
             .unwrap();
         let method = &dp["methods"][0];
-        assert_eq!(method["software_reference"], "CompassXtract");
+        assert_eq!(method["software_id"], "CompassXtract");
         assert!(has_term(&method["parameters"], "MS:1000543"));
         assert!(!has_term(&method["parameters"], "MS:1000530"));
         assert!(!has_term(&method["parameters"], "MS:1001486"));
