@@ -14636,18 +14636,21 @@ mod tests {
     /// box while passing here. The test executable itself lives in `<target>/<profile>/deps/`, so
     /// the built binary is two directories up, with the platform's executable suffix.
     fn built_binary() -> std::path::PathBuf {
+        // Newer cargo puts test executables under `<target>/<profile>/build/<pkg>/<hash>/` instead of
+        // `<target>/<profile>/deps/`, so take the nearest ancestor that holds the binary rather than a
+        // fixed two levels up. (The test executable is `mzpeak_convert-<hash>`, never this name.)
         let exe = std::env::current_exe().expect("current_exe");
-        let profile_dir = exe
-            .parent()
-            .and_then(|deps| deps.parent())
-            .expect("test binary lives in <target>/<profile>/deps/");
-        let bin = profile_dir.join(format!("mzpeak-convert{}", std::env::consts::EXE_SUFFIX));
-        assert!(
-            bin.is_file(),
-            "built binary not found at {} — run `cargo build --release` first (tests drive the release binary)",
-            bin.display()
-        );
-        bin
+        let name = format!("mzpeak-convert{}", std::env::consts::EXE_SUFFIX);
+        exe.ancestors()
+            .skip(1)
+            .map(|dir| dir.join(&name))
+            .find(|bin| bin.is_file())
+            .unwrap_or_else(|| {
+                panic!(
+                    "built binary {name} not found above {} — run `cargo build --release` first (tests drive the release binary)",
+                    exe.display()
+                )
+            })
     }
 
     const TINY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tiny.pwiz.1.1.mzML");
