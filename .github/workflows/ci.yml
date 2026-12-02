@@ -47,7 +47,7 @@ jobs:
         if: runner.os == 'Linux'
         with:
           repository: HUPO-PSI/mzPeak-specification
-          ref: d62f97c11f49eb1841149f390c56d49324c3e5d4
+          ref: cf1db4162920b1109f8707ad3b804d870779e280
           path: mzpeak-draft6
           persist-credentials: false
       - uses: actions/setup-python@v5

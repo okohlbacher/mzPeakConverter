@@ -1,6 +1,6 @@
 # Draft 6 conformance plan
 
-Baseline: mzPeakConverter 0.18.0 (c4db6fc). Target: [HUPO-PSI mzPeak 0.9 Draft 6 at d62f97c](https://github.com/HUPO-PSI/mzPeak-specification/tree/d62f97c11f49eb1841149f390c56d49324c3e5d4). Treat the current JSON schemas, physical Parquet requirements and semantic requirements as independent checks. The 0.9.25 validator uses an earlier profile.
+Baseline: mzPeakConverter 0.18.0 (c4db6fc). Target: [HUPO-PSI mzPeak 0.9 Draft 6 at cf1db41](https://github.com/HUPO-PSI/mzPeak-specification/tree/cf1db4162920b1109f8707ad3b804d870779e280) (since 0.19.0; the release candidates were checked against `d62f97c`, which predates the `software_id` key). Treat the current JSON schemas, physical Parquet requirements and semantic requirements as independent checks. The 0.9.25 validator uses an earlier profile.
 
 | Work | Acceptance evidence |
 |---|---|
@@ -75,7 +75,7 @@ contents using PyArrow. The gate documents which semantic checks it implements.
 
 ```sh
 git clone https://github.com/HUPO-PSI/mzPeak-specification.git /tmp/mzpeak-draft6
-git -C /tmp/mzpeak-draft6 checkout d62f97c11f49eb1841149f390c56d49324c3e5d4
+git -C /tmp/mzpeak-draft6 checkout cf1db4162920b1109f8707ad3b804d870779e280
 cargo test --release --locked
 python -m pip install pyarrow==26.0.1 numpy jsonschema referencing pynumpress==0.1.5 lxml==6.2.0
 MZPEAK_SPEC=/tmp/mzpeak-draft6 MZPEAK_CONVERT=./target/release/mzpeak-convert \

@@ -106,6 +106,16 @@ def build(path, members, index=None, compress=None, extra=None, packed=True):
         "cv_list": [{"id": "MS", "version": "4.1.249", "uri": "http://purl.obolibrary.org/obo/ms/4.1.249/psi-ms.obo"},
                     {"id": "UO", "version": "2026-01-16", "uri": "http://purl.obolibrary.org/obo/uo/releases/2026-01-16/uo.obo"}],
         "software_list": [{"id": "conv", "version": "1", "parameters": [{"accession": "MS:1000799", "name": "custom unreleased software tool"}]}],
+        # Required by the Draft 6 index schema (cf1db41): the smallest consistent run, configuration,
+        # source file and processing chain.
+        "run": {"id": "run", "default_instrument_configuration_id": 0, "default_data_processing_id": "dp",
+                "default_source_file_id": "source"},
+        "instrument_configuration_list": [{"id": 0, "components": [], "software_id": "conv",
+                                           "parameters": [{"accession": "MS:1000031", "name": "instrument model"}]}],
+        "file_description": {"contents": [{"accession": "MS:1000579", "name": "MS1 spectrum"}], "source_files": [
+            {"id": "source", "name": "input", "location": "file:///input", "parameters": []}]},
+        "data_processing_method_list": [{"id": "dp", "methods": [{"order": 1, "software_id": "conv",
+                                                                  "parameters": [{"accession": "MS:1000544", "name": "Conversion to mzML"}]}]}],
     }}
     blobs = {n: b for n, (_, _, b) in members.items()}
     blobs.update(extra or {})
@@ -302,11 +312,11 @@ class CheckDraft6(unittest.TestCase):
                     idx["metadata"]["run"] = {"id": "run", "default_data_processing_id": "default",
                                               "default_instrument_configuration_id": 0, "default_source_file_id": "source"}
                     idx["metadata"]["instrument_configuration_list"] = [
-                        {"id": 0, "components": [], "parameters": [], "software_reference": "conv"}]
+                        {"id": 0, "components": [], "parameters": [], "software_id": "conv"}]
                     idx["metadata"]["file_description"] = {"contents": [], "source_files": [
                         {"id": "source", "name": "input", "location": "file:///input", "parameters": []}]}
                     idx["metadata"]["data_processing_method_list"] = [
-                        {"id": value, "methods": [{"order": 1, "software_reference": "conv",
+                        {"id": value, "methods": [{"order": 1, "software_id": "conv",
                                                    "parameters": []}]} for value in ("default", "specific")
                     ]
                     build(path, members, index=idx)
@@ -320,7 +330,7 @@ class CheckDraft6(unittest.TestCase):
         sw = idx["metadata"]["software_list"]
         sw.append(dict(sw[0]))
         idx["metadata"]["data_processing_method_list"] = [{"id": "dp", "methods": [
-            {"order": 1, "software_reference": "nope", "parameters": []}]}]
+            {"order": 1, "software_id": "nope", "parameters": []}]}]
         build(p, point_members(), index=idx)
         r = check_draft6.check_archive(p, self.spec)
         self.assertFails(r, "id_duplicate")
@@ -416,6 +426,23 @@ is_a: MS:1000043
 id: MS:1900521
 is_a: MS:1000518
 is_obsolete: true ! obsolete test term
+
+[Term]
+id: MS:1000524
+
+[Term]
+id: MS:1000579
+is_a: MS:1000524 ! data file content
+
+[Term]
+id: MS:1000031
+
+[Term]
+id: MS:1000452
+
+[Term]
+id: MS:1000544
+is_a: MS:1000452 ! data transformation
 
 [Typedef]
 id: MS:1900998

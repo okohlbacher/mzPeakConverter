@@ -17,6 +17,12 @@ Draft 6 conformance fixes (#3):
   mobility frame terms `MS:1003439` / `MS:1003440`), in the spectrum columns and the Waters lane.
 - `wavelength_spectra_metadata_scans` no longer carries the always-null `ion_mobility_value`,
   `ion_mobility_type` and `spectrum_reference` columns, which Draft 6 does not define for it.
+- Every spectrum type in the `spectrum_type` column (SRM, constant neutral loss, the generic mass
+  spectrum, not only MS1/MSn) stays out of `parameters`. A source-stated observed wavelength range is
+  written to the wavelength range columns, where it wins over the computed range, and no longer also
+  to `parameters`; the mzML export writes it back where it differs from the array's extent.
+- The CI and the independent Draft 6 checker test against the specification at `cf1db41` (was
+  `d62f97c`); the unit tests find the built binary under newer cargo's build directory layout.
 
 ## [0.19.0-rc.13] — 2026-11-29
 
