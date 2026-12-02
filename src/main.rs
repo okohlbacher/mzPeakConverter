@@ -74,6 +74,7 @@ mod waters_meta;
 mod shimadzu_meta;
 mod vendor;
 mod embed_aux;
+mod mzqc;
 mod filter;
 mod encoding_prescan;
 mod fidelity;
@@ -569,6 +570,19 @@ struct Cli {
     #[arg(long)]
     sdrf: Option<PathBuf>,
 
+    /// Embed an mzQC 1.x quality-control file (HUPO-PSI, `MS:1003160`) VERBATIM as the archive
+    /// member `run.mzQC`, listed in the index as entity type and data kind `other` with its format
+    /// parameter and SHA-512, the layout FASTag writes. Every lane that writes an `.mzpeak`; on a
+    /// `.mzpeak` input it writes a NEW archive with the member added (the input is never changed,
+    /// and a signed archive is refused). The file must be JSON with an `mzQC.version` of 1.x.
+    #[arg(long, value_name = "FILE")]
+    mzqc: Option<PathBuf>,
+
+    /// mzPeak input only, without `-o`: write the archive's embedded mzQC to FILE after checking it
+    /// against the SHA-512 the index records. An existing FILE needs `--force`.
+    #[arg(long, value_name = "FILE")]
+    extract_mzqc: Option<PathBuf>,
+
     /// mzPeak input only: keep spectra whose time is within MIN-MAX (unit matches stored spectrum.time).
     #[arg(long, value_name = "MIN-MAX")]
     rt: Option<String>,
@@ -903,6 +917,7 @@ struct FileConfig {
     aux: Option<Vec<String>>,
     image: Option<Vec<PathBuf>>,
     sdrf: Option<PathBuf>,
+    mzqc: Option<PathBuf>,
     tof_grid: Option<TofGridMode>,
     agilent_grid: Option<bool>,
     via_msconvert: Option<bool>,
@@ -973,6 +988,10 @@ struct Settings {
     aux: Vec<String>,
     image: Vec<PathBuf>,
     sdrf: Option<PathBuf>,
+    /// `--mzqc`: an mzQC file embedded as `run.mzQC` ([`mzqc`]).
+    mzqc: Option<PathBuf>,
+    /// `--extract-mzqc`: where to write the embedded mzQC of a `.mzpeak` input.
+    extract_mzqc: Option<PathBuf>,
     /// `None` = not given anywhere. Lanes decide their own default: the mzML path maps it to
     /// `Off`, the native SCIEX lane to `Auto` (see `Cli::tof_grid`).
     tof_grid: Option<TofGridMode>,
@@ -1053,6 +1072,7 @@ impl Settings {
         note(!cli.aux.is_empty(), "--aux");
         note(!cli.image.is_empty(), "--image");
         note(cli.sdrf.is_some(), "--sdrf");
+        note(cli.mzqc.is_some(), "--mzqc");
         note(cli.tof_grid.is_some(), "--tof-grid");
         note(cli.sample.is_some(), "--sample");
         note(cli.agilent_grid, "--agilent-grid");
@@ -1127,6 +1147,8 @@ impl Settings {
             aux: if cli.aux.is_empty() { fc.aux.unwrap_or_default() } else { cli.aux.clone() },
             image: if cli.image.is_empty() { fc.image.unwrap_or_default() } else { cli.image.clone() },
             sdrf: cli.sdrf.clone().or(fc.sdrf),
+            mzqc: cli.mzqc.clone().or(fc.mzqc),
+            extract_mzqc: cli.extract_mzqc.clone(),
             tof_grid: if lossless { Some(TofGridMode::Off) } else { tof_grid },
             agilent_grid,
             via_msconvert: cli.via_msconvert || fc.via_msconvert.unwrap_or(false),
@@ -1526,6 +1548,18 @@ fn run(cli: &Cli, cfg: &Settings) -> Result<i32> {
     let _ = SYNTHESIZE_MZML_CHROMATOGRAMS.set(cfg.chromatograms);
     let verbose = cfg.verbose > 0;
 
+    // `--extract-mzqc` reads an archive; `--mzqc` is read and checked before any lane opens the input.
+    if cfg.extract_mzqc.is_some() && (cfg.output.is_some() || !filter::is_mzpeak_input(&cli.input)) {
+        bail!("--extract-mzqc reads the mzQC embedded in a .mzpeak input; give it a .mzpeak and no -o");
+    }
+    if let Some(path) = &cfg.mzqc {
+        if cfg.output.is_some() {
+            mzqc::set(mzqc::load(path)?);
+        } else if cfg.given.contains(&"--mzqc") {
+            bail!("--mzqc embeds into the archive -o writes; there is no -o");
+        }
+    }
+
     // Inspection report: always when there is no output (the whole job is "inspect"), and also as a
     // verbose extra during a real conversion. As an extra it opens no native vendor reader (see
     // `native_inspect_skip`) and cannot fail the run: its error becomes a `note:` line.
@@ -1537,6 +1571,9 @@ fn run(cli: &Cli, cfg: &Settings) -> Result<i32> {
             }
             println!("note:          inspection failed: {e:#}");
         }
+    }
+    if let Some(dest) = &cfg.extract_mzqc {
+        filter::extract_mzqc(&cli.input, dest, cfg.force)?;
     }
     let Some(output) = cfg.output.clone() else {
         return Ok(exit::OK); // no --output: nothing written, just the report above
@@ -1630,6 +1667,7 @@ fn run(cli: &Cli, cfg: &Settings) -> Result<i32> {
             drop_aux,
             images: cfg.image.clone(),
             sdrf: cfg.sdrf.clone(),
+            mzqc: mzqc::get().cloned(),
             pixel_size: cfg.pixel_size,
         };
         // mzML output: read the `.mzpeak` with the sync reader (which decodes every buffer transform,
@@ -1960,10 +1998,10 @@ fn dropped_flags_for(lane: Lane) -> &'static [&'static str] {
         Lane::Filter => &[],
         // mzML cannot carry an embedded image/SDRF/aux member at all; `--pixel-size` writes an
         // archive's grid and its declaration, which an mzML has no transformations list for.
-        Lane::FilterToMzml => &["--image", "--sdrf", "--aux", "--pixel-size"],
+        Lane::FilterToMzml => &["--image", "--sdrf", "--mzqc", "--aux", "--pixel-size"],
         // The mzML dispatch runs before SDK selection, so `--bruker-sdk` picks a backend the export
         // never consults — that is a choice silently overridden, not an inert flag.
-        Lane::MzmlExport => &["--image", "--sdrf", "--aux", "--bruker-sdk", "--pixel-size"],
+        Lane::MzmlExport => &["--image", "--sdrf", "--mzqc", "--aux", "--bruker-sdk", "--pixel-size"],
         // `--keep-zero-runs`: the file-direct reader leaves the zero samples out of its point lists
         // itself (`agilent:drop-zero-samples`), so the archive would come out without them. An
         // Agilent profile `.d` is no imaging run: `--pixel-size` has no grid there.
@@ -8361,8 +8399,8 @@ struct AuxInputs<'a> {
 /// are bit-exact), write the lane's index blocks IN ORDER, stream-embed vendor side-files + vendor
 /// metadata, then a FlexImaging sequence's registered image (every lane; `embed_sequence_image`),
 /// then optical images (`--image` + sibling discovery) and an SDRF (`--sdrf`) — adding
-/// the `metadata.imaging` / `metadata.study` / `metadata.sample_metadata` blocks — close the ZIP,
-/// and only then rename the temporary onto `output`.
+/// the `metadata.imaging` / `metadata.study` / `metadata.sample_metadata` blocks — then an mzQC
+/// (`--mzqc`, [`mzqc::finish`]), close the ZIP, and only then rename the temporary onto `output`.
 ///
 /// Through 0.11.5 there were six copies of this sequence (M17), and they had drifted: one lane dropped
 /// the `acquisition_time` block, another applied a different vendor-embed rule, and `--sdrf` on
@@ -8512,7 +8550,12 @@ fn finish_archive(
         embed_aux::embed_into_archive(&mut zip, input, aux.images, aux.sdrf)
             .context("embedding optical images / SDRF")?;
     }
-    zip.finish().map_err(|e| anyhow::anyhow!("finalizing archive: {e}"))?;
+    // `--mzqc`: the member last, its index entry in FASTag's shape. Without it the archive is
+    // finished exactly as before.
+    match mzqc::get() {
+        Some(qc) => mzqc::finish(zip, qc)?,
+        None => zip.finish().map_err(|e| anyhow::anyhow!("finalizing archive: {e}"))?,
+    }
     tmp_guard.finish(output)?;
     Ok(())
 }

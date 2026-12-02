@@ -64,6 +64,8 @@ pub struct FilterOpts {
     pub images: Vec<PathBuf>,
     /// Inject an SDRF sample-metadata TSV (verbatim).
     pub sdrf: Option<PathBuf>,
+    /// `--mzqc`: inject an mzQC file as `run.mzQC` ([`crate::mzqc`]). A signed input is refused.
+    pub mzqc: Option<crate::mzqc::MzQc>,
     /// `--pixel-size`: an imaging archive whose grid states no pixel size gains the supplied one
     /// ([`apply_user_pixel_size`]).
     pub pixel_size: Option<crate::imaging::UserPixelSize>,
@@ -125,6 +127,13 @@ pub fn report_inspect(input: &Path) -> Result<()> {
     for n in &names {
         println!("  - {n}");
     }
+    let other = crate::mzqc::describe_other_members(&index);
+    if !other.is_empty() {
+        println!("other members: {}", other.len());
+        for line in &other {
+            println!("  - {line}");
+        }
+    }
     if let Some(entry) = find_member(&files, EntityType::Spectrum, DataKind::Metadata) {
         let bytes = archive.read(&entry.name)?;
         println!("spectra:       {}", parquet_row_count(&bytes)?);
@@ -177,6 +186,17 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
     }
     let mut orig_files = index_file_entries(&index)?;
     let dropped_by_request = |name: &str| opts.drop_aux.iter().any(|glob| glob_match(glob, name));
+    // `--mzqc` adds a member: not to a signed archive, and not over an mzQC it already holds unless
+    // that one is dropped on purpose.
+    if opts.mzqc.is_some() {
+        crate::mzqc::refuse_signed(input, orig_files.values())?;
+        if let Some(entry) = crate::mzqc::find_entry(&index).and_then(|e| e["name"].as_str()).filter(|name| !dropped_by_request(name)) {
+            bail!(
+                "{} already holds an mzQC ({entry}); to replace it, drop it in the same run: --drop-aux {entry}",
+                input.display()
+            );
+        }
+    }
 
     let member_names = archive.names(&orig_files);
     let present: HashSet<&String> = member_names.iter().collect();
@@ -427,6 +447,10 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
     if opts.sdrf.is_some() {
         changed_members.insert("sample_metadata/sdrf.tsv".to_owned());
     }
+    if opts.mzqc.is_some() {
+        injected.push(crate::mzqc::MEMBER.to_string());
+        changed_members.insert(crate::mzqc::MEMBER.to_owned());
+    }
     let source_members: HashSet<_> = member_names.iter().map(String::as_str).collect();
     let mut proofs = Vec::new();
     for entry in signature_members {
@@ -481,9 +505,16 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
         crate::embed_aux::embed_into_archive(&mut w, input, &opts.images, opts.sdrf.as_deref())
             .context("injecting aux members")?;
     }
+    if let Some(qc) = &opts.mzqc {
+        crate::mzqc::embed(&mut w, qc)?;
+    }
 
     if let Some(entries) = index["files"].as_array_mut() {
         entries.retain(|entry| !entry["name"].as_str().is_some_and(|name| dropped.iter().any(|d| d == name)));
+        // After the retain: a dropped `run.mzQC` of the source has this name too.
+        if opts.mzqc.is_some() {
+            entries.push(crate::mzqc::index_entry());
+        }
     }
     w.finish_preserving_index(index).with_context(|| format!("finalizing {}", output.display()))?;
     tmp_guard.finish(output)?;
@@ -3066,6 +3097,38 @@ fn filter_processing_entry(opts: &FilterOpts, id: &str, software: &str) -> serde
 fn index_file_entries(index: &serde_json::Value) -> Result<HashMap<String, FileEntry>> {
     let files: Vec<FileEntry> = serde_json::from_value(index["files"].clone()).context("parsing the manifest's files list")?;
     Ok(files.into_iter().map(|entry| (entry.name.clone(), entry)).collect())
+}
+
+/// `--extract-mzqc`: write the mzQC embedded in the archive `input` to `dest`, after checking its
+/// bytes against the SHA-512 the index records. Written beside `dest` and renamed onto it, so a
+/// failure leaves no partial file; an existing `dest` needs `force`.
+pub fn extract_mzqc(input: &Path, dest: &Path, force: bool) -> Result<()> {
+    let (mut archive, index) = RewriteInput::open(input)?;
+    let entry = crate::mzqc::find_entry(&index)
+        .with_context(|| format!("{} holds no mzQC (no index entry with {} or named {})", input.display(), crate::mzqc::FORMAT_ACCESSION, crate::mzqc::MEMBER))?;
+    let name = entry["name"].as_str().context("the mzQC index entry has no name")?;
+    let bytes = archive.read(name)?;
+    match entry["checksum"].as_str() {
+        Some(recorded) if recorded.eq_ignore_ascii_case(&crate::mzqc::sha512_hex(&bytes)) => {}
+        Some(_) => bail!("{name} in {} does not match the SHA-512 its index entry records; not extracted", input.display()),
+        None => log::warn!("{name} has no checksum in the index; extracted unchecked"),
+    }
+    if dest.exists() && !force {
+        bail!("{} exists (use --force to overwrite)", dest.display());
+    }
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let mut tmp = dest.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, &bytes).with_context(|| format!("writing {}", tmp.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, dest) {
+        std::fs::remove_file(&tmp).ok();
+        return Err(e).with_context(|| format!("writing {}", dest.display()));
+    }
+    println!("extracted:     {name} -> {} ({} bytes, SHA-512 checked)", dest.display(), bytes.len());
+    Ok(())
 }
 
 enum RewriteInput {

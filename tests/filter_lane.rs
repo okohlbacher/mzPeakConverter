@@ -257,16 +257,23 @@ fn a_filtered_export_refers_only_to_spectra_it_holds() {
 
 /// The filtered export warns about the archive's index once: its reader's parse is the only one. It
 /// opened the archive a second time to find the survivors, and every warning of that parse came twice:
-/// one per `vendor/` member of a timsTOF archive (21 became 42 on PXD059079's 2485), here the one an
-/// SDRF member's entity type draws. (The per-scan-delta check parsed the index a third time, silently;
-/// it reads the reader's now, [`a_per_scan_delta_archive_is_refused_on_both_lanes`].)
+/// one per `vendor/` member of a timsTOF archive (21 became 42 on PXD059079's 2485), here the one the
+/// SDRF entity type `sample-metadata` of an archive written through 0.19.2 draws (later ones write `other`,
+/// which draws none; the old value is still read). (The per-scan-delta check parsed the index a third
+/// time, silently; it reads the reader's now, [`a_per_scan_delta_archive_is_refused_on_both_lanes`].)
 #[test]
 fn a_filtered_export_warns_about_the_index_once() {
     let dir = scratch("parse-once");
     let sdrf = dir.join("s.tsv");
     std::fs::write(&sdrf, "source name\tassay name\nS1\tA1\n").unwrap();
+    let current = dir.join("current.mzpeak");
+    ok(&mzpc(Path::new(TINY), &current, &["--sdrf", sdrf.to_str().unwrap()]));
     let src = dir.join("src.mzpeak");
-    ok(&mzpc(Path::new(TINY), &src, &["--sdrf", sdrf.to_str().unwrap()]));
+    with_index(&current, &src, |index| {
+        let entry = index["files"].as_array_mut().unwrap().iter_mut().find(|f| f["data_kind"] == "sdrf").unwrap();
+        assert_eq!(entry["entity_type"], "other");
+        entry["entity_type"] = "sample-metadata".into();
+    });
     let r = mzpc(&src, &dir.join("f.mzML"), &["--ms-level", "2"]);
     ok(&r);
     let stderr = String::from_utf8_lossy(&r.stderr);

@@ -19,8 +19,10 @@
 //!     it IS that image (the `<ImageFile>` name, supplied because the image was not beside the
 //!     `.mis`), and any other image NO affine ([`unregistered_reason`], [`place`]): that grid is
 //!     the bounding box of the acquired regions and the photo is of the whole target.
-//!   * SDRF → ZIP member `sample_metadata/sdrf.tsv` (fixed name), entity_type `"sample-metadata"`,
-//!     data_kind `"sdrf"`. Back-refs: `metadata.study` (`{dataset_accession, title,
+//!   * SDRF → ZIP member `sample_metadata/sdrf.tsv` (fixed name), entity_type `"other"`,
+//!     data_kind `"sdrf"`, as the mzPeak 0.9 data-kinds table pairs them (through 0.19.2 the entity
+//!     type was the prototype's `"sample-metadata"`; readers take that as `other`, and archives
+//!     carrying it stay readable and are carried as they are). Back-refs: `metadata.study` (`{dataset_accession, title,
 //!     sample_metadata_ref}`) + `metadata.sample_metadata` (`{member, sha256, size_bytes,
 //!     precedence:"repo_wins", embed_scope:"full", dataset_accession}`).
 //!
@@ -47,8 +49,9 @@ const CHUNK: usize = 64 * 1024;
 /// path-injection surface). Matches the prototype's `MEMBER_NAME` constant.
 const SDRF_MEMBER_NAME: &str = "sample_metadata/sdrf.tsv";
 
-/// Entity-type / data-kind open-enum tokens for the SDRF member (prototype `src/schema/cv.rs`).
-const SAMPLE_METADATA_ENTITY_TYPE: &str = "sample-metadata";
+/// Entity-type / data-kind tokens for the SDRF member: the spec's `sdrf` data kind under entity type
+/// `other` (the prototype's `"sample-metadata"` through 0.19.2).
+const SDRF_ENTITY_TYPE: &str = "other";
 const SDRF_DATA_KIND: &str = "sdrf";
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -493,7 +496,7 @@ fn embed_sdrf(zip: &mut ZipArchiveWriter<File>, input: &Path, sdrf_path: &Path) 
         .with_context(|| format!("opening SDRF {}", sdrf_path.display()))?;
     let fe = FileEntry::new(
         SDRF_MEMBER_NAME.to_string(),
-        EntityType::Other(SAMPLE_METADATA_ENTITY_TYPE.to_string()),
+        EntityType::Other(SDRF_ENTITY_TYPE.to_string()),
         DataKind::Other(SDRF_DATA_KIND.to_string()),
     );
     zip.add_file_from_read(&mut src, None::<&String>, Some(fe))
@@ -1085,6 +1088,9 @@ mod tests {
         // The imaging profile lists an image member as entity_type `image`, data_kind `other`.
         let listed = v["files"].as_array().unwrap().iter().find(|f| f["name"] == "images/image_0000.png").unwrap();
         assert_eq!((&listed["entity_type"], &listed["data_kind"]), (&serde_json::json!("image"), &serde_json::json!("other")), "{listed:#}");
+        // The data-kinds table pairs `sdrf` with entity type `other` (`sample-metadata` through 0.19.2).
+        let sdrf = v["files"].as_array().unwrap().iter().find(|f| f["name"] == SDRF_MEMBER_NAME).unwrap();
+        assert_eq!((&sdrf["entity_type"], &sdrf["data_kind"]), (&serde_json::json!("other"), &serde_json::json!("sdrf")), "{sdrf:#}");
         assert_eq!(meta["imaging"]["images"][0]["role"], "optical");
         assert_eq!(meta["imaging"]["images"][0]["affine"]["maps"], "image_px -> ms_px");
         assert_eq!(meta["study"]["sample_metadata_ref"], SDRF_MEMBER_NAME);

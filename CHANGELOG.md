@@ -4,6 +4,21 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+- `--mzqc FILE` embeds an mzQC 1.x quality-control file as the archive member `run.mzQC`, in the
+  layout FASTag writes: at the root, stored, its index entry `other`/`other` with the format
+  parameter `MS:1003160` (mzQC format) and its SHA-512. Every lane that writes an `.mzpeak`; on a
+  `.mzpeak` input it writes a new archive with the member added (the input is never changed; a
+  signed archive, or one that already holds an mzQC, is refused). The file must be JSON with an
+  `mzQC.version` of 1.x. Archives written without `--mzqc` are unchanged.
+- `--extract-mzqc FILE` writes the mzQC embedded in a `.mzpeak` input after checking its SHA-512;
+  inspecting an archive lists its `other` members with their format parameter.
+- The SDRF member is listed with entity type `other` (data kind `sdrf`), as the mzPeak 0.9
+  data-kinds table pairs them, instead of `sample-metadata` (which drew the validator's
+  `entity_kind_prefix` warning and the reader's "Found entity type" warning). Archives with the old
+  value are still read and carried as they are.
+
 ## [0.19.2] — 2026-12-02
 
 Draft 6 SHOULD gaps left after #3 (#4):

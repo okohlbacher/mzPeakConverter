@@ -19,6 +19,7 @@ It is a **single command**: give it an input and, optionally, an output.
   - [4.1 mzML output](#41-mzml-output---to-mzml--o-xmzml--o-xmzmlgz)
   - [4.2 Filtering an existing archive](#42-filtering-an-existing-archive-mzpeak-input-with---rt---ms-level---drop-aux)
   - [4.3 Embedding sample metadata and images](#43-embedding-sample-metadata-and-images---sdrf---image)
+  - [4.4 Embedding an mzQC quality-control file](#44-embedding-an-mzqc-quality-control-file---mzqc---extract-mzqc)
 - [5. Configuration file](#5-configuration-file)
 - [6. Supported formats & operating systems](#6-supported-formats--operating-systems)
 - [7. The mzPeak output](#7-the-mzpeak-output)
@@ -152,6 +153,8 @@ shortened; `tests/docs_drift.rs` fails when an option has no row here). `--help`
 | `--aux <AUX>` | — | Vendor side-file rule (repeatable): `glob=embed` or `glob=drop`, the glob matched in any letter case against a file's name or its `/`-separated path inside the vendor directory. Highest precedence (§8) |
 | `--image <IMAGE>` | — | **standard-lane inputs (mzML/imzML, Thermo `.raw`, TDF with `--no-ims-compact`, `--via-msconvert`), imaging runs only:** embed an optical image VERBATIM into the archive as `images/image_NNNN.<ext>` with a `metadata.imaging` overlay affine (image extent on grid extent; on a Bruker MALDI run acquired from a FlexImaging sequence, whose own image every timsTOF lane embeds with its teach-point registration, that registration only for the sequence's image itself — the `<ImageFile>` name, supplied later because it was not beside the `.mis` — and no affine for any other, §4.3). Repeatable. A bad/missing path, or a run with no pixel positions, ERRORS the conversion (strict). An `<input-stem>-opticalimage.{tif,tiff,png,jpg}` sibling is additionally auto-discovered (best-effort: warn + skip if unreadable or the run is not imaging) (§4.3) |
 | `--sdrf <SDRF>` | — | **standard-lane inputs (mzML/imzML, Thermo `.raw`, TDF with `--no-ims-compact`, `--via-msconvert`):** embed an SDRF (sample-metadata) TSV VERBATIM as `sample_metadata/sdrf.tsv` with `metadata.study` + `metadata.sample_metadata` back-refs. A missing/unreadable path ERRORS the conversion (§4.3) |
+| `--mzqc <FILE>` | — | Embed an mzQC 1.x file VERBATIM as the member `run.mzQC` (index entry `other`/`other` with `MS:1003160` mzQC format and its SHA-512, as FASTag writes it). Every lane that writes an `.mzpeak`; on a `.mzpeak` input it writes a new archive with the member added. Refused on a signed archive and on mzML output (§4.4) |
+| `--extract-mzqc <FILE>` | — | `.mzpeak` input without `-o`: write the embedded mzQC to FILE after checking its SHA-512 against the index (§4.4) |
 | `--rt <MIN-MAX>` | — | mzPeak input only: keep spectra whose time is within MIN-MAX (unit matches the stored `spectrum.time`) (§4.2) |
 | `--ms-level <MS_LEVEL>` | — | mzPeak input only: keep spectra with these MS levels (repeatable or comma-list) (§4.2) |
 | `--drop-aux <DROP_AUX>` | — | mzPeak input only: drop archive members matching this glob (repeatable) (§4.2) |
@@ -596,10 +599,43 @@ archive already holds (same SHA-256) is not embedded twice. Which lanes embed th
 | default timsTOF ims-compact, both `--bruker-sdk` lanes, `--agilent-grid`, native vendor readers (TSF / BAF / Agilent / `.wiff` / Waters / `.lcd`) | **refused** (exit 1) — convert first, then inject: `mzpeak-convert out.mzpeak -o with.mzpeak --image … --sdrf …` (`--image` only when the archive is imaging: a Bruker MALDI or Waters imaging run, see the row above). A FlexImaging sequence's own image is embedded on the timsTOF lanes regardless (above) |
 | `--to mzml`, `.mzpeak` → mzML | **refused** — mzML has no place for them |
 
+The SDRF member's index entry has entity type `other` (data kind `sdrf`), as the mzPeak 0.9
+data-kinds table pairs them. Archives written through 0.19.2 say `sample-metadata`, which readers
+take as `other` and the `.mzpeak` → `.mzpeak` lane carries as it is.
+
+### 4.4 Embedding an mzQC quality-control file (`--mzqc`, `--extract-mzqc`)
+
+`--mzqc <run.mzQC>` embeds an mzQC 1.x file (HUPO-PSI quality control) byte for byte as the archive
+member `run.mzQC`, at the root and stored like every member. Its index entry is the one FASTag
+writes, so both tools produce and read the same archives:
+
+```json
+{"name": "run.mzQC", "entity_type": "other", "data_kind": "other", "column_mapping": [],
+ "parameters": [{"accession": "MS:1003160", "name": "mzQC format"}], "checksum": "<SHA-512>"}
+```
+
+The file must be JSON with an `mzQC.version` of `1` or `1.x`; anything else fails before the input
+is opened. It works on every lane that writes an `.mzpeak`. A reader that does not know the member
+ignores it and reads the same spectra. The mzQC's `inputFile` should describe the original run; it
+cannot carry a checksum of the archive, which embedding changes.
+
+To add an mzQC to an archive that exists, give the archive as input: `mzpeak-convert run.mzpeak -o
+run.qc.mzpeak --mzqc run.mzQC` writes a NEW archive (§4.2's lane; every other member is copied byte
+for byte) and never changes the input. An archive that already holds an mzQC is refused unless the
+old one is dropped in the same run (`--drop-aux run.mzQC`). A **signed** archive (a
+`provenance`/`signature` member) is refused: the new member would be one no signature covers, and
+this tool does not sign; embed the mzQC before signing.
+
+Inspecting an archive (`mzpeak-convert run.mzpeak`) lists its `other` members with their format
+parameter (`run.mzQC (other; MS:1003160 mzQC format)`). `mzpeak-convert run.mzpeak --extract-mzqc
+out.mzQC` writes the embedded file after checking it against the SHA-512 in the index (a mismatch
+writes nothing; an existing `out.mzQC` needs `--force`).
+
 ## 5. Configuration file
 
 `--config <file.yaml>` loads a configuration file that can set **any** option of §4 except the
-two that make no sense in a file — the positional `<INPUT>` and `--config` itself. Every key is
+three that make no sense in a file — the positional `<INPUT>`, `--config` itself and
+`--extract-mzqc` (an action on one archive). Every key is
 optional; the key is the option's long name with `-` → `_`. Precedence is:
 
 > **explicit command-line flag → config-file value → built-in default**
@@ -636,6 +672,7 @@ aux:                       # vendor side-file rules (see §8)
 image:                     # optical images to embed (§4.3; imzML input)
   - sample-opticalimage.tif
 sdrf: sample.sdrf.tsv      # §4.3
+mzqc: run.mzQC             # §4.4 (written only where -o writes an .mzpeak)
 tof_grid: off              # off | auto | on (mzML lanes default off; native SCIEX defaults auto)
 agilent_grid: false
 via_msconvert: false
