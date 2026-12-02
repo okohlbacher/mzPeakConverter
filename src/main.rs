@@ -3517,9 +3517,24 @@ fn filter_mzpeak_to_mzml(input: &Path, output: &Path, opts: &filter::FilterOpts)
                     // parameters, after the computed copy. So every copy of the first four goes, and of the
                     // range only a stated copy stays: a source that stated none gains none.
                     descr.params.retain(|p| !p.curie().is_some_and(|c| IMPORT_COMPUTED_WAVELENGTH_SUMMARIES.contains(&c)));
-                    for range in [curie!(MS:1000619), curie!(MS:1000618)] {
-                        if let Some(computed) = descr.params.iter().position(|p| p.curie() == Some(range)) {
-                            descr.params.remove(computed);
+                    // Draft 6 stores the range once, in the columns: the source's stated range when it
+                    // had one, else the computed one. Keep it only where it differs from the arrays'
+                    // own extent (a stated range); a stated range equal to the data is not told apart.
+                    let extent = spec.arrays.as_ref().and_then(|a| a.get(&ArrayType::WavelengthArray)).and_then(|a| a.to_f64().ok()).map(|w| {
+                        w.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &v| (lo.min(v), hi.max(v)))
+                    });
+                    let descr = spec.description_mut();
+                    for (range, pick) in [(curie!(MS:1000619), 0usize), (curie!(MS:1000618), 1usize)] {
+                        if let Some(at) = descr.params.iter().position(|p| p.curie() == Some(range)) {
+                            let value = descr.params[at].value.to_f64().ok();
+                            let computed = extent.map(|e| if pick == 0 { e.0 } else { e.1 });
+                            let same = match (value, computed) {
+                                (Some(v), Some(c)) => (v - c).abs() <= 1e-9 * c.abs().max(1.0),
+                                _ => true,
+                            };
+                            if same {
+                                descr.params.remove(at);
+                            }
                         }
                     }
                     // An archive without its wavelength scans facet (`--drop-aux` can take it) gives the

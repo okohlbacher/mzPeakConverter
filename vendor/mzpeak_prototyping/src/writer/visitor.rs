@@ -2830,6 +2830,9 @@ impl SpectrumDetailsBuilder {
 
         self.curies_to_mask
             .extend_from_slice(BUILTIN_SPECTRUM_PARAMS);
+        // VENDORED PATCH (Draft 6, metadata-tables.md): any spectrum type in the column (SRM, CNL,
+        // the generic "mass spectrum", ...), not only MS1/MSn, stays out of `parameters`.
+        self.curies_to_mask.push(spectrum_type);
 
         self.parameters
             .append_iter(item.params().iter().filter(|p| {
@@ -4024,10 +4027,15 @@ impl WavelengthSpectrumDetailsBuilder {
         self.spectrum_representation
             .append_value(&mzdata::curie!(MS:1000128));
 
+        // VENDORED PATCH (Draft 6): a range the source states wins over the computed one, and goes to
+        // the columns only (the terms are masked out of `parameters` below).
+        let stated = |acc: CURIE| {
+            item.params().iter().find(|p| p.curie() == Some(acc)).and_then(|p| p.value.to_f64().ok())
+        };
         self.lowest_observed_wavelength
-            .append_value(summaries.mz_range.0);
+            .append_value(stated(curie!(MS:1000619)).unwrap_or(summaries.mz_range.0));
         self.highest_observed_wavelength
-            .append_value(summaries.mz_range.1);
+            .append_value(stated(curie!(MS:1000618)).unwrap_or(summaries.mz_range.1));
 
         self.base_peak_mz.append_option(base_peak_mz);
         self.base_peak_intensity.append_option(base_peak_intensity);
@@ -4065,6 +4073,8 @@ impl WavelengthSpectrumDetailsBuilder {
         // VENDORED PATCH (Draft 6): BUILTIN_SPECTRUM_PARAMS masks only the MS1/MSn types; mask
         // whatever type this wavelength spectrum carries in its column (e.g. MS:1000804).
         self.curies_to_mask.extend(spectrum_type);
+        // The observed wavelength range has its own columns; keep the terms out of `parameters`.
+        self.curies_to_mask.extend_from_slice(&[curie!(MS:1000619), curie!(MS:1000618)]);
 
         self.parameters
             .append_iter(item.params().iter().filter(|p| {
