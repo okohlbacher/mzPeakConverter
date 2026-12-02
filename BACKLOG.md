@@ -382,6 +382,47 @@ the handful of items the ledger does not track. Decided by the owner in the 2026
   - Harmonization (2026-09-11): every chromatogram time is stored in minutes, on every lane; a time recorded in seconds or milliseconds (ProteoWizard's mzML chromatograms, HyStar's device traces) is divided into minutes before the schema is sampled and declared as `chromatogram-time-to-minutes`. `--rt` keeps reading a column's declared unit, for the seconds columns of mzML-lane archives built by 0.11.5 and earlier (none published).
   - Harmonization (2026-09-11): a default archive embeds no raw signal file of a BAF, Agilent MassHunter or Waters MassLynx directory (`analysis.baf*`, `*.ami`, `ser`/`fid`; `MSProfile.bin`, `MSPeak.bin`, `IMSFrame.bin`; `_FUNC*.DAT/.IDX`, `_func*.cdt/.ind`), matched by file name in any case; kept by decision: `MSScan.bin`, `MSMassCal.bin`, `*.mcf`, `_FUNC*.STS`, `_CHRO*`, `_mob/`, and the timsTOF `*_bin` on the f64 TDF/TSF lanes.
 
+## FAIR items, converter side (opened 2026-12-02)
+
+From the FAIR review of a reviewer critique (doc "FAIRness in mzPeak",
+https://claude.ai/artifact/6y44Cz56j4WumG1FBZRqN3). None needs a spec change; spec-side items (dataset PID
+slot, JSON-LD `@context`, structural CV terms, licence slot, RO-Crate) are proposals for PSI, not here.
+
+1. Versioned OBO PURLs in `cv_list`: PSI-MS is written as a GitHub raw URL
+   (`https://raw.githubusercontent.com/HUPO-PSI/psi-ms-CV/v4.2.18/psi-ms.obo`); write
+   `http://purl.obolibrary.org/obo/ms/4.2.18/psi-ms.obo` (resolves, 302) as the spec example does. Low effort.
+2. A per-archive UUID (URN) in the index, e.g. as a `run.parameters` entry until the spec names a slot. Low.
+3. `--accession <PXD…|DOI|MSV…>`: write `MS:1001919` (ProteomeXchange accession number), `MS:1001922`
+   (DOI) or `MS:1002487` (MassIVE dataset identifier) into `run.parameters`; corpus descriptors could
+   pass the PXD they come from. Low.
+4. Publish a JSON Schema for the writer's own index keys (`fidelity`, `transformations`,
+   `encoding_prescan`, `row_groups`) or move them under a marked extension namespace. Low–medium;
+   check the validator's handling of unknown keys first.
+5. Embed SDRF whenever one is given (already supported; check the corpus descriptors use it). Low.
+6. Optional, later: emit a JSON-LD `@context` (prefix → OBO IRI) beside the index once the spec settles
+   the form, so CURIEs expand to term IRIs.
+
+## ALP float encoding (Parquet encoding 10) — measured 2026-12-02, not adopted
+
+parquet 60.2 (our version) writes ALP. Rewriting every float table of two Thermo archives at the
+same zstd level: LTQ XL 52.0 MB as written / 50.2 MB byte-stream split / 99.7 MB ALP; Q Exactive Plus
+84.1 / 84.3 / 92.3 MB. ALP loses on peaks (m/z, intensity are not decimal-born; LTQ XL peaks 46 → 92 MB)
+and the status log; it wins only on small metadata tables (QE scans 277 → 241 kB, wide trailers
+784 → 362 kB), < 0.5 % of an archive. pyarrow 26.0.1 cannot read it ("Unknown encoding type"), so the
+HUPO Python reader and the validator would fail. Tool: scratchpad `alp/` (session of 2026-12-02).
+
+Parameter study (patched parquet: vector size 2^6..2^15, per-page and exhaustive exponent search,
+larger sampling; 4 archives incl. Waters mzML and an imzML): no setting makes ALP win on peaks or data
+columns (delta m/z needs 49-58 bits/value; Thermo intensities 38-79 % exceptions). ALP alone adds
+0.03-0.2 % (1.3 % on imzML, only at an internal vector size). Revisit per column for retention times
+and trailer floats once pyarrow decodes ALP.
+
+**Non-ALP leads from the same study (worth their own task):** a plain re-write of the same columns
+with BSS at zstd 3 is smaller than what we write (LTQ XL delta m/z 19.09 -> 17.31 MB; mixed policy
+-6.3 % LTQ XL, -6.7 % Waters QC01, -1.1 % QE Plus), probably page/batch sizing, not traced;
+dictionary encoding on imzML intensity (LA-ESI 20.5 -> 14.3 MB) and on the Thermo status-log values;
+zstd 19 adds about 2 % more. Results: scratchpad `alp-params/analysis/` (session of 2026-12-02).
+
 ## Placeholder grid terms `MS:9999001/2` (opened 2026-12-02)
 
 Since the 0.19.0 candidates the timsTOF lanes write the assigned PSI-MS grid models `MS:1004031`
