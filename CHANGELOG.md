@@ -4,12 +4,13 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.19.2] — 2026-12-02
 
 Draft 6 SHOULD gaps left after #3 (#4):
 
 - Parameter names are written as the vocabulary names the accession (`Thermo RAW format`, not the
   input's `Thermo RAW file`; `pixel size (x)`), in the index metadata and every `parameters` column.
+  Instrument models keep the input's name: there a disagreeing name usually means a wrong accession.
 - An mzML or imzML input that lists the files it was made from is listed after them, with its
   SHA-1 and file format; the default source file stays the raw file.
 - A precursor row whose spectrum is not in the archive states `ms_level` (the spectrum's level

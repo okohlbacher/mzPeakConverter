@@ -383,6 +383,22 @@ pub fn current_cv_name(curie: &CURIE, name: &str) -> Option<std::borrow::Cow<'st
             if term.name.eq_ignore_ascii_case(name) {
                 return None;
             }
+            // An instrument model (MS:1000031) keeps the input's name: a disagreeing name there
+            // more often means a wrong accession (MS:1000639 written 'Thermo Exactive Orbitrap'),
+            // and renaming would state the wrong instrument. The warning stays.
+            let vocab = MSVocabulary::init_static();
+            let mut stack: Vec<CURIE> = term.parents().cloned().collect();
+            let mut seen = 0;
+            while let Some(p) = stack.pop() {
+                if p.accession == 1000031 {
+                    return None;
+                }
+                seen += 1;
+                if seen > 64 { break; }
+                if let Some(t) = vocab.get_by_index(&p) {
+                    stack.extend(t.parents().cloned());
+                }
+            }
             term.name.to_string().into()
         }
         // ponytail: mzdata ships no imagingMS vocabulary, so the IMS 1.1.0 renames seen in

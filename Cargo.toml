@@ -1,6 +1,6 @@
 [package]
 name = "mzpeak-convert"
-version = "0.19.1"
+version = "0.19.2"
 edition = "2024"
 # MSRV floor: 1.88 for Arrow/Parquet and the RustCrypto digests.
 rust-version = "1.88"

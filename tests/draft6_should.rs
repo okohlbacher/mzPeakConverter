@@ -100,6 +100,8 @@ fn names_of_an_older_release_are_written_as_the_current_ones() {
     use mzpeak_prototyping::param::current_cv_name;
     assert_eq!(current_cv_name(&mzdata::curie!(IMS:1000046), "pixel size x").as_deref(), Some("pixel size (x)"));
     assert_eq!(current_cv_name(&mzdata::curie!(MS:1000563), "thermo raw FORMAT"), None, "ASCII case is not a rename");
+    assert_eq!(current_cv_name(&mzdata::curie!(MS:1000563), "Thermo RAW file").as_deref(), Some("Thermo RAW format"));
+    assert_eq!(current_cv_name(&mzdata::curie!(MS:1000639), "Thermo Exactive Orbitrap"), None, "an instrument model keeps the input's name");
 }
 
 #[test]
