@@ -4,7 +4,9 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.19.2] — 2026-12-02
+
+mzQC embedding (handoff from FASTag):
 
 - `--mzqc FILE` embeds an mzQC 1.x quality-control file as the archive member `run.mzQC`, in the
   layout FASTag writes: at the root, stored, its index entry `other`/`other` with the format
@@ -18,8 +20,6 @@ All notable changes to this project are documented here. The format follows
   data-kinds table pairs them, instead of `sample-metadata` (which drew the validator's
   `entity_kind_prefix` warning and the reader's "Found entity type" warning). Archives with the old
   value are still read and carried as they are.
-
-## [0.19.2] — 2026-12-02
 
 Draft 6 SHOULD gaps left after #3 (#4):
 
