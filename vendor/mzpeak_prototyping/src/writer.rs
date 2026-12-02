@@ -1408,6 +1408,7 @@ impl<
         if self.archive_writer.is_some() {
             self.flush_data_arrays()?;
             self.spectrum_metadata_buffer.selected_ion_mut().omit_unused_precursor_ordinal();
+            self.state_native_id_format();
             // Before the first metadata table is written, so every footer copy of `cv_list` is the
             // index's.
             self.reconcile_cv_scope().map_err(parquet::errors::ParquetError::General)?;
@@ -1909,6 +1910,34 @@ impl<
     /// prefix the archive's tables, array indices and run metadata use, or refuse
     /// ([`crate::cv_scope::reconcile`]). The tables are read in memory, before they are written:
     /// a non-draining copy of each metadata builder, scanned for its CURIE leaves only.
+    /// DELIBERATE DEVIATION (Draft 6 spectra.md:96-99, mzPeakConverter #4): the default source
+    /// file states the nativeID format of the spectrum ids when the input stated none and every id
+    /// follows one format ([`crate::param::native_id_format`]).
+    fn state_native_id_format(&mut self) {
+        use mzdata::meta::NativeSpectrumIdentifierFormatTerm as IdFormat;
+        let Some(default) = self.mz_metadata.run_description().and_then(|r| r.default_source_file_id.clone()) else {
+            return;
+        };
+        let states = |sf: &mzdata::meta::SourceFile| {
+            sf.id_format.is_some()
+                || sf.params().iter().any(|p| {
+                    p.curie().is_some_and(|c| {
+                        c.controlled_vocabulary == mzdata::params::ControlledVocabulary::MS
+                            && IdFormat::from_accession(c.accession).is_some()
+                    })
+                })
+        };
+        if !self.mz_metadata.file_description().source_files.iter().any(|sf| sf.id == default && !states(sf)) {
+            return;
+        }
+        let Some((accession, name)) = crate::param::native_id_format(self.spectrum_metadata_buffer.spectrum_ids()) else {
+            return;
+        };
+        if let Some(sf) = self.mz_metadata.file_description_mut().source_files.iter_mut().find(|sf| sf.id == default) {
+            sf.id_format = Some(mzdata::Param::builder().name(name).curie(mzdata::params::CURIE::new(mzdata::params::ControlledVocabulary::MS, accession)).build());
+        }
+    }
+
     fn reconcile_cv_scope(&mut self) -> Result<(), String> {
         use crate::cv_scope::term_marker_leaves;
         let mut usage = std::mem::take(&mut self.cv_usage);

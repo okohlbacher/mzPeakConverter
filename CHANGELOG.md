@@ -4,6 +4,21 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+Draft 6 SHOULD gaps left after #3 (#4):
+
+- Parameter names are written as the vocabulary names the accession (`Thermo RAW format`, not the
+  input's `Thermo RAW file`; `pixel size (x)`), in the index metadata and every `parameters` column.
+- An mzML or imzML input that lists the files it was made from is listed after them, with its
+  SHA-1 and file format; the default source file stays the raw file.
+- A precursor row whose spectrum is not in the archive states `ms_level` (the spectrum's level
+  minus 1, at least 1) when that is unambiguous.
+- The default source file states the nativeID format when the input states none and every
+  spectrum id follows one; a source file without a checksum that lies beside the input gets its SHA-1.
+- Spectra centroided in m/z whose peaks carry an ion mobility array state `MS:1003440` (ion
+  mobility profile frame) unless the input states a representation.
+
 ## [0.19.1] — 2026-12-02
 
 - Smaller archives, lossless: the peaks facet's delta m/z column is byte-stream split instead of a

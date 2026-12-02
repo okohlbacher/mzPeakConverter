@@ -915,8 +915,11 @@ impl StructVisitor<mzdata::Param> for ParamBuilder {
             self.name.append_value(literal.name);
             self.unit.0.append_option(literal.unit.as_deref());
         } else {
-            self.curie.append_option(item.curie().as_ref());
-            self.name.append_value(item.name());
+            let curie = item.curie();
+            self.curie.append_option(curie.as_ref());
+            // VENDORED PATCH (Draft 6 param.md:14): the vocabulary's current name for the accession.
+            let current = curie.and_then(|c| crate::param::current_cv_name(&c, item.name()));
+            self.name.append_value(current.as_deref().unwrap_or(item.name()));
             self.unit.append_option(item.unit.to_curie().as_ref());
         }
         self.value.append_value(&item.value)
@@ -926,7 +929,10 @@ impl StructVisitor<mzdata::Param> for ParamBuilder {
 impl StructVisitor<crate::reader::ProductParameter> for ParamBuilder {
     fn append_value(&mut self, item: &crate::reader::ProductParameter) -> bool {
         self.curie.0.append_option(item.accession.as_deref());
-        self.name.append_value(&item.name);
+        let current = item.accession.as_deref()
+            .and_then(|a| crate::param::parse_curie(a).ok())
+            .and_then(|c| crate::param::current_cv_name(&c, &item.name));
+        self.name.append_value(current.as_deref().unwrap_or(&item.name));
         self.unit.0.append_option(item.unit.as_deref());
         let param: mzdata::Param = crate::param::MetaParam {
             value: item.value.clone(),
@@ -1806,9 +1812,29 @@ pub struct PrecursorBuilder {
     precursor_id: LargeStringBuilder,
     isolation_window: IsolationWindowBuilder,
     activation: ActivationBuilder,
+    /// VENDORED PATCH (Draft 6 spectra.md:287-289): the `ms_level` column of the precursor
+    /// spectrum, spectrum precursors only (chromatograms.md defines no such column).
+    ms_level: Option<UInt8Builder>,
 }
 
 impl PrecursorBuilder {
+    /// The builder of `spectra_metadata_precursors`, with its `ms_level` column.
+    pub fn for_spectra() -> Self {
+        Self { ms_level: Some(UInt8Builder::default()), ..Default::default() }
+    }
+
+    /// Append a row whose precursor spectrum is at `ms_level` (written only by a spectrum builder).
+    pub fn append_with_ms_level(
+        &mut self,
+        item: &(u64, Option<u64>, &mzdata::spectrum::Precursor),
+        ms_level: Option<u8>,
+    ) -> bool {
+        if let Some(b) = self.ms_level.as_mut() {
+            b.append_option(ms_level);
+        }
+        self.append_row(item)
+    }
+
     pub fn extend_extra_activation_fields(
         &mut self,
         iter: impl IntoIterator<Item = Box<dyn StructVisitorBuilder<mzdata::spectrum::Activation>>>,
@@ -1832,6 +1858,10 @@ impl ArrayBuilder for PrecursorBuilder {
             self.isolation_window.finish(),
             self.activation.finish(),
         ];
+        let mut arrays = arrays;
+        if let Some(b) = self.ms_level.as_mut() {
+            arrays.push(finish_it!(b));
+        }
 
         Arc::new(StructArray::new(fields.into(), arrays, None))
     }
@@ -1846,6 +1876,10 @@ impl ArrayBuilder for PrecursorBuilder {
             self.isolation_window.finish_cloned(),
             self.activation.finish_cloned(),
         ];
+        let mut arrays = arrays;
+        if let Some(b) = self.ms_level.as_ref() {
+            arrays.push(finish_cloned!(b));
+        }
 
         Arc::new(StructArray::new(fields.into(), arrays, None))
     }
@@ -1914,6 +1948,12 @@ fn mobility_window_parameters(ions: &[mzdata::spectrum::SelectedIon]) -> Option<
 
 impl StructVisitor<(u64, Option<u64>, &mzdata::spectrum::Precursor)> for PrecursorBuilder {
     fn append_value(&mut self, item: &(u64, Option<u64>, &mzdata::spectrum::Precursor)) -> bool {
+        self.append_with_ms_level(item, None)
+    }
+}
+
+impl PrecursorBuilder {
+    fn append_row(&mut self, item: &(u64, Option<u64>, &mzdata::spectrum::Precursor)) -> bool {
         let (i, j, item) = item;
         self.source_index.append_value(*i);
         self.precursor_index.append_option(*j);
@@ -1942,6 +1982,9 @@ impl VisitorBase for PrecursorBuilder {
             field!("isolation_window", self.isolation_window.as_struct_type()),
             field!("activation", self.activation.as_struct_type()),
         ]
+        .into_iter()
+        .chain(self.ms_level.is_some().then(|| field!("ms_level", DataType::UInt8)))
+        .collect()
     }
 
     fn append_null(&mut self) {
@@ -1950,6 +1993,9 @@ impl VisitorBase for PrecursorBuilder {
         self.precursor_id.append_null();
         self.isolation_window.append_null();
         self.activation.append_null();
+        if let Some(b) = self.ms_level.as_mut() {
+            b.append_null();
+        }
     }
 
     fn map_metadata_columns(&self) -> Vec<MetadataColumn> {
@@ -1961,6 +2007,9 @@ impl VisitorBase for PrecursorBuilder {
         for mut col in self.activation.map_metadata_columns() {
             col.path.insert(0, "activation".into());
             cols.push(col);
+        }
+        if self.ms_level.is_some() {
+            cols.push(metacol!("ms level", ["ms_level"], curie!(MS:1000511)));
         }
         cols
     }
@@ -2831,6 +2880,16 @@ impl SpectrumDetailsBuilder {
         // the generic "mass spectrum", ...), not only MS1/MSn, stays out of `parameters`.
         self.curies_to_mask.push(spectrum_type);
 
+        // VENDORED PATCH (Draft 6 spectra.md:16-19): a spectrum centroided in m/z whose peaks carry
+        // a per-peak ion mobility array states its frame representation. Nothing here picks ion
+        // mobility peaks, so the frame is profiled in ion mobility (MS:1003440), unless the input
+        // states a representation itself.
+        let frame = (super::base::peaks_carry_ion_mobility(item)
+            && !item.params().iter().any(|p| {
+                matches!(p.curie(), Some(c) if c == curie!(MS:1003439) || c == curie!(MS:1003440) || c == curie!(MS:1003441))
+            }))
+        .then(|| Param::builder().name("ion mobility profile frame").curie(curie!(MS:1003440)).build());
+
         self.parameters
             .append_iter(item.params().iter().filter(|p| {
                 if let Some(c) = p.curie() {
@@ -2838,7 +2897,7 @@ impl SpectrumDetailsBuilder {
                 } else {
                     p.name != crate::param::ENTITY_PROCESSING_PARAM
                 }
-            }));
+            }).chain(frame.as_ref()));
         self.curies_to_mask.clear();
         true
     }
@@ -2944,7 +3003,7 @@ impl Default for SpectrumBuilder {
             scan_index_counter: 0,
             spectrum: SpectrumDetailsBuilder::default(),
             scan: ScanBuilder::default(),
-            precursor: PrecursorBuilder::default(),
+            precursor: PrecursorBuilder::for_spectra(),
             selected_ion: SelectedIonBuilder::for_spectra(),
             product: ProductBuilder::default(),
             product_index_counter: 0,
@@ -3004,6 +3063,11 @@ impl SpectrumBuilder {
 
     pub fn scan_metadata_columns(&self) -> Vec<MetadataColumn> {
         self.scan.map_metadata_columns()
+    }
+
+    /// The ids of the spectra appended so far, in no particular order.
+    pub fn spectrum_ids(&self) -> impl Iterator<Item = &str> + '_ {
+        self.id_to_index.keys().map(String::as_str)
     }
 
     pub fn precursor_metadata_columns(&self) -> Vec<MetadataColumn> {
@@ -3163,8 +3227,18 @@ impl SpectrumBuilder {
                     p
                 });
             let precursor = classified.as_ref().unwrap_or(precursor);
-            self.precursor
-                .append_value(&(self.spectrum_index_counter, precursor_index, precursor));
+            // VENDORED PATCH (Draft 6 spectra.md:287-289): a precursor spectrum outside the archive
+            // gets its MS level, one below the spectrum's (at least 1), when that is unambiguous: an
+            // MS2, or a spectrum with a single precursor row. Inputs state none.
+            let level = item.ms_level();
+            let unlinked_level = (precursor_index.is_none()
+                && level > 0
+                && (level <= 2 || given.len() + replicated.len() == 1))
+                .then(|| level.saturating_sub(1).max(1));
+            self.precursor.append_with_ms_level(
+                &(self.spectrum_index_counter, precursor_index, precursor),
+                unlinked_level,
+            );
             for ion in precursor.iter() {
                 self.selected_ion.append_value(&(
                     self.spectrum_index_counter,

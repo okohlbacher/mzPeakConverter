@@ -391,6 +391,39 @@ pub(crate) fn centroid_arrays_beyond_peaks<
         .then_some(raw)
 }
 
+/// VENDORED PATCH (Draft 6 spectra.md:16-19): whether a spectrum centroided in m/z reaches the
+/// peak facet with a per-peak ion mobility array (not a deconvoluted one), the timsTOF-style frame
+/// that SHOULD state `ion_mobility_frame_representation` (MS:1003439).
+pub(crate) fn peaks_carry_ion_mobility<
+    C: CentroidLike,
+    D: DeconvolutedCentroidLike,
+    S: SpectrumLike<C, D>,
+>(
+    spectrum: &S,
+) -> bool {
+    if spectrum.signal_continuity() != SignalContinuity::Centroid {
+        return false;
+    }
+    let raw = match spectrum.peaks() {
+        RefPeakDataLevel::RawData(raw) => raw,
+        RefPeakDataLevel::Centroid(_) => match centroid_arrays_beyond_peaks(spectrum) {
+            Some(raw) => raw,
+            None => return false,
+        },
+        _ => return false,
+    };
+    raw.iter().any(|(t, a)| {
+        t.is_ion_mobility()
+            && !matches!(
+                t,
+                ArrayType::DeconvolutedIonMobilityArray
+                    | ArrayType::DeconvolutedDriftTimeArray
+                    | ArrayType::DeconvolutedInverseReducedIonMobilityArray
+            )
+            && a.data_len().is_ok_and(|n| n > 0)
+    })
+}
+
 pub(crate) fn is_data_array_sorted(array: &DataArray) -> Result<bool, ArrayRetrievalError> {
     Ok(match array.dtype() {
         mzdata::spectrum::BinaryDataArrayType::Unknown

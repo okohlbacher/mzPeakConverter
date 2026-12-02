@@ -10752,6 +10752,27 @@ fn input_source_file(input: &Path, id: String) -> SourceFile {
     sf
 }
 
+/// The file format term of an mzML (`.mzML`, `.mzML.gz`) or imzML input; `None` for any other.
+fn input_file_format(input: &Path) -> Option<Param> {
+    let name = input.file_name()?.to_string_lossy().to_ascii_lowercase();
+    let name = name.strip_suffix(".gz").unwrap_or(&name);
+    if name.ends_with(".imzml") {
+        Some(Param::builder().name("imzML format").curie(curie!(MS:1003611)).build())
+    } else if name.ends_with(".mzml") {
+        Some(Param::builder().name("mzML format").curie(curie!(MS:1000584)).build())
+    } else {
+        None
+    }
+}
+
+/// Whether a source file records a checksum: a child of MS:1000561 with a non-empty value.
+fn has_checksum_value(sf: &SourceFile) -> bool {
+    sf.params().iter().any(|p| {
+        p.curie().is_some_and(|c| mzdata::params::MSVocabulary::is_child_of(c, curie!(MS:1000561)))
+            && !p.value.to_string().is_empty()
+    })
+}
+
 /// Normalise the run metadata every lane writes and merge in what a vendor directory states.
 /// Returns the `acquisition_time` index block when that directory states only a wall clock without
 /// a zone (`run_metadata::apply`): an archive lane writes it into the index, and an mzML output
@@ -10786,8 +10807,34 @@ fn fixup_run_metadata(target: &mut impl MSDataFileMetadata, input: &Path) -> Opt
 
     // 1b. Ensure at least one source_file (the input itself) so default_source_file_id can resolve
     //     — only when no member was stated above.
-    if target.file_description().source_files.is_empty() {
-        target.file_description_mut().source_files.push(input_source_file(input, "sourceFile".to_string()));
+    //     An mzML or imzML input that lists the files it was made from is itself a derived file:
+    //     listed after them (file_description.md:17-20), so the default stays the raw file.
+    let input_format = input_file_format(input);
+    let input_name = input.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let sources = &target.file_description().source_files;
+    if sources.is_empty() || (input_format.is_some() && sources.iter().all(|sf| sf.name != input_name)) {
+        let mut taken: std::collections::HashSet<String> = sources.iter().map(|sf| sf.id.clone()).collect();
+        let mut sf = input_source_file(input, free_id("sourceFile", &mut taken));
+        sf.file_format = input_format;
+        target.file_description_mut().source_files.push(sf);
+    }
+
+    // 1c. A source file without a checksum that sits beside the input (the raw file an mzML or
+    //     imzML names, when it travels with it) gets its SHA-1 (file_description.md:15).
+    if let Some(dir) = input.parent() {
+        for sf in target.file_description_mut().source_files.iter_mut() {
+            let local = dir.join(&sf.name);
+            if sf.name.is_empty() || sf.name.contains(['/', '\\']) || !local.is_file() || has_checksum_value(sf) {
+                continue;
+            }
+            match embed_aux::sha1_hex(&local) {
+                Ok(hex) => {
+                    sf.params_mut().retain(|p| p.curie() != Some(curie!(MS:1000569)));
+                    sf.add_param(run_metadata::sha1_param(hex));
+                }
+                Err(e) => log::warn!("could not digest {}: {e}", local.display()),
+            }
+        }
     }
 
     // 2. default_source_file_id / default_data_processing_id ← first list entry, when unset.
@@ -17706,7 +17753,8 @@ mod tests {
         assert_eq!(m["imaging"]["provenance"]["pixel_size"], "as stated");
         let params = m["scan_settings_list"][0]["parameters"].as_array().unwrap();
         let x = params.iter().find(|p| p["accession"] == "IMS:1000046").expect("the stated size stays");
-        assert_eq!((&x["name"], &x["value"]), (&serde_json::json!("pixel size"), &serde_json::json!(2500)), "as stated: {x:#}");
+        // The value as stated; the name the pinned IMS 1.1.0 gives IMS:1000046 (param.md:14).
+        assert_eq!((&x["name"], &x["value"]), (&serde_json::json!("pixel size (x)"), &serde_json::json!(2500)), "as stated: {x:#}");
         assert!(!params.iter().any(|p| p["accession"] == "IMS:1000047") && m.get("imaging_pixel_size").is_none(), "{params:#?}");
 
         let m = convert("both", size("IMS:1000046", "pixel size (x)", "50") + &size("IMS:1000047", "pixel size y", "40"));

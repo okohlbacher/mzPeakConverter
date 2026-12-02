@@ -92,8 +92,9 @@ fn an_archive_export_states_the_lists_the_archive_holds() {
     convert(Path::new(TINY), &direct, &["--to", "mzml"]);
     let (a, d) = (read(&exported, "tiny → mzPeak → mzML"), read(&direct, "tiny → mzML"));
 
-    assert_eq!(d.source_files, ["tiny1.yep", "tiny.wiff", "sf_parameters"]);
-    assert_eq!(a.source_files, ["tiny1.yep", "tiny.wiff", "sf_parameters", "mzpeak_archive"]);
+    // The input mzML is a derived file of the raw files it lists, so it is listed after them.
+    assert_eq!(d.source_files, ["tiny1.yep", "tiny.wiff", "sf_parameters", "sourceFile"]);
+    assert_eq!(a.source_files, ["tiny1.yep", "tiny.wiff", "sf_parameters", "sourceFile", "mzpeak_archive"]);
     assert_eq!(a.samples, d.samples);
     assert_eq!(a.samples, ["_x0032_0090101_x0020_-_x0020_Sample_x0020_1"], "the archive holds it as stated; a name already");
     assert_eq!(a.softwares[..3], d.softwares[..3]);

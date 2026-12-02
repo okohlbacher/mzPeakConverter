@@ -194,7 +194,7 @@ fn references_to_self_closing_entries_are_kept() {
     assert_eq!(ics, [0, 1], "{:#}", m["instrument_configuration_list"]);
     let files = m["file_description"]["source_files"].as_array().unwrap();
     let files: Vec<(&str, &str)> = files.iter().map(|f| (f["id"].as_str().unwrap(), f["name"].as_str().unwrap())).collect();
-    assert_eq!(files, [("sf1", "dangling_refs.raw"), ("sf9", "other.raw")]);
+    assert_eq!(files, [("sf1", "dangling_refs.raw"), ("sf9", "other.raw"), ("sourceFile", "self_closing.mzML")], "the input, a derived file, last");
     assert_eq!(m["run"]["default_source_file_id"], "sf9", "the default names the file the source names");
     assert_eq!(m["run"]["default_instrument_configuration_id"], 0);
     assert!(!m["transformations"].as_array().unwrap().iter().any(|t| t == DROPPED), "{:#}", m["transformations"]);

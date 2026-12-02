@@ -370,6 +370,73 @@ impl LiteralCvParam {
     }
 }
 
+/// DELIBERATE DEVIATION (Draft 6 param.md:14, mzPeakConverter #4): the name the vocabulary gives
+/// `curie`, when `name` is another one. Inputs copy names from older releases ("Thermo RAW file",
+/// "pixel size x"); the accession is what a term means, so the writer states its current name.
+/// PSI-MS names come from the vocabulary mzdata embeds. `None` when the names agree (ASCII case
+/// aside), or the term is not known.
+pub fn current_cv_name(curie: &CURIE, name: &str) -> Option<std::borrow::Cow<'static, str>> {
+    use mzdata::params::{ControlledVocabulary, MSVocabulary};
+    let current: std::borrow::Cow<'static, str> = match curie.controlled_vocabulary {
+        ControlledVocabulary::MS => {
+            let term = MSVocabulary::init_static().get_by_index(curie)?;
+            if term.name.eq_ignore_ascii_case(name) {
+                return None;
+            }
+            term.name.to_string().into()
+        }
+        // ponytail: mzdata ships no imagingMS vocabulary, so the IMS 1.1.0 renames seen in
+        // imzML inputs are listed here; replace with a lookup once an embedded IMS table exists.
+        ControlledVocabulary::IMS => match curie.accession {
+            1000042 => "max count of pixels x",
+            1000043 => "max count of pixels y",
+            1000046 => "pixel size (x)",
+            1000047 => "pixel size y",
+            _ => return None,
+        }
+        .into(),
+        _ => return None,
+    };
+    (!current.eq_ignore_ascii_case(name)).then_some(current)
+}
+
+/// DELIBERATE DEVIATION (Draft 6 spectra.md:96-99, mzPeakConverter #4): the nativeID format
+/// (a child of MS:1000767) every one of `ids` follows, by its `key=value` keys, when there is one
+/// such format. `None` for no id, for any id that does not parse, or for mixed formats.
+pub fn native_id_format<'a>(ids: impl IntoIterator<Item = &'a str>) -> Option<(u32, &'static str)> {
+    const FORMATS: &[(&[&str], u32, &str)] = &[
+        (&["controllerType", "controllerNumber", "scan"], 1000768, "Thermo nativeID format"),
+        (&["function", "process", "scan"], 1000769, "Waters nativeID format"),
+        (&["sample", "period", "cycle", "experiment"], 1000770, "WIFF nativeID format"),
+        (&["index"], 1000774, "multiple peak list nativeID format"),
+        (&["scan"], 1000776, "scan number only nativeID format"),
+        (&["spectrum"], 1000777, "spectrum identifier nativeID format"),
+        (&["scanId"], 1001508, "Agilent MassHunter nativeID format"),
+        (&["frame", "scan"], 1002818, "Bruker TDF nativeID format"),
+        (&["frame"], 1003283, "Bruker TSF nativeID format"),
+    ];
+    let format_of = |id: &str| {
+        let mut keys = Vec::new();
+        for pair in id.split_ascii_whitespace() {
+            let (key, value) = pair.split_once('=')?;
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            keys.push(key);
+        }
+        FORMATS.iter().position(|(k, _, _)| *k == keys.as_slice())
+    };
+    let mut found = None;
+    for id in ids {
+        let f = format_of(id)?;
+        if found.is_some_and(|g| g != f) {
+            return None;
+        }
+        found = Some(f);
+    }
+    found.map(|f| (FORMATS[f].1, FORMATS[f].2))
+}
+
 /// A mzML user parameter on the enclosing activation carries an isolation-window term through
 /// mzdata, whose IsolationWindow type has no parameter list.
 pub const MOBILITY_WINDOW_DERIVATION: &str = "ion mobility isolation window target derivation";
@@ -442,8 +509,13 @@ impl From<MetaParam> for WireMetaParam {
         if let Some(literal) = param.name.as_deref().and_then(LiteralCvParam::decode_name) {
             return Self { name: Some(literal.name), accession: literal.accession, value: param.value, unit: literal.unit };
         }
+        // The current vocabulary name (param.md:14) at this one choke point of every metadata param.
+        let name = match (param.accession.as_ref(), param.name) {
+            (Some(curie), Some(name)) => Some(current_cv_name(curie, &name).map_or(name, |n| n.into_owned())),
+            (_, name) => name,
+        };
         Self {
-            name: param.name,
+            name,
             accession: param.accession.as_ref().map(curie_to_string),
             value: param.value,
             unit: param.unit.as_ref().map(curie_to_string),

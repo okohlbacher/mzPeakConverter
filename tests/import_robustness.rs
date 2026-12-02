@@ -217,8 +217,11 @@ fn a_header_value_that_reads_as_nan_or_infinity_does_not_abort() {
 fn a_source_file_sha1_of_digits_stays_the_text_the_header_states() {
     let dir = scratch("sha1");
     let (archive, _) = convert(Path::new(TINY), &dir, "out.mzpeak");
+    // The input itself, listed last (a derived file, file_description.md:17-20), is digested from its bytes.
+    let mut stated = sha1s(&metadata(&archive));
+    assert_eq!(stated.pop().map(|(id, _)| id).as_deref(), Some("sourceFile"));
     assert_eq!(
-        sha1s(&metadata(&archive)),
+        stated,
         [
             ("tiny1.yep".to_string(), serde_json::json!("1234567890123456789012345678901234567890")),
             ("tiny.wiff".to_string(), serde_json::json!("2345678901234567890123456789012345678901")),
