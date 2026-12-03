@@ -461,7 +461,11 @@ rebuilt once more by the release. Decisions the audit raised are D11–D18 in
   time column lookup through the column mapping; mzdata's mzML writer orders a shared
   `referenceableParamGroup` by hash (four runs, four orders) and sets every array's
   `dataProcessingRef` from the list default; mzdata assigns `scan=1` as the precursor of every Thermo
-  SRM spectrum unconditionally; SRM product (Q3) windows have no facet in the archive
+  SRM spectrum unconditionally; thermorawfilereader's `Lib.cs` (`ExtractPrecursorAndTrailerMetadata`)
+  takes a `Master Scan Number` trailer of 0 as index 0 (it subtracts one only from a positive number
+  and falls back to `FindPreviousPrecursor` only for a missing trailer), so every MS2 of a Thermo DIA
+  run (Astral, PXD076001/PXD079445) names scan 1 — the converter clears those references
+  (`thermo_isolation::unstated_master`); SRM product (Q3) windows have no facet in the archive
   (`chromatograms_metadata_products` is unwritten by every writer and `todo!()` in the reference
   reader); the `one_over_k0` SDK/model 1–4 ulp difference.
 - **Corpus descriptors:** the D17 re-pins and the bladder `--pixel-size 10` sit on the corpus branch

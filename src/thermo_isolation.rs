@@ -22,7 +22,10 @@
 //! scan 1 included — as the spectrum its precursor was selected from. A reference is cleared when
 //! it names the spectrum itself or a spectrum whose MS level is not below the child's
 //! ([`INVALID_PARENT`]); `precursor_index` and `precursor_id` are then null, which the spec asks
-//! for when the parent is not in the archive.
+//! for when the parent is not in the archive. So is a reference to scan 1 from a scan whose
+//! `Master Scan Number` trailer is 0 (the library reads that 0 as index 0; Thermo DIA runs state it
+//! on every MS2, [`unstated_master`]); a missing trailer leaves the library's previous lower-level
+//! scan, the link of every DDA run.
 
 use std::path::Path;
 
@@ -35,6 +38,28 @@ use thermorawfilereader::RawFileReader;
 fn stated_width<'a>(trailers: impl IntoIterator<Item = (&'a str, &'a str)>, ms_level: u8) -> Option<f64> {
     let label = format!("MS{ms_level} Isolation Width");
     trailers.into_iter().find(|(l, _)| *l == label)?.1.trim().parse().ok()
+}
+
+/// One scan's `Master Scan Number` trailer as a number; `None` when the scan has none.
+fn master_scan<'a>(trailers: impl IntoIterator<Item = (&'a str, &'a str)>) -> Option<i64> {
+    trailers.into_iter().find(|(l, _)| *l == "Master Scan Number")?.1.trim().parse().ok()
+}
+
+/// Clear the precursor references to scan 1 of a scan whose `Master Scan Number` trailer states
+/// no master (0): the library takes a stated number as the master's and subtracts one only from a
+/// positive one, so a 0 becomes index 0, scan 1, and searches for the previous lower-level scan only
+/// when the trailer is missing. Every MS2 of the Thermo DIA runs PXD076001 `Astral-3_24_…-1A`
+/// (253,102) and PXD079445 `240617_SAR186_A1_EVs` (88,539) named scan 1 so, up to two hours
+/// before it; the run states no master, and none is guessed. How many were cleared.
+fn unstated_master(descr: &mut SpectrumDescription) -> usize {
+    let mut n = 0;
+    for precursor in descr.precursor.iter_mut() {
+        if precursor.precursor_id.as_deref().and_then(scan_number) == Some(1) {
+            precursor.precursor_id = None;
+            n += 1;
+        }
+    }
+    n
 }
 
 /// Whether the library's window rests on a width the vendor stated.
@@ -117,6 +142,9 @@ impl UnstatedWidthGuard {
         let width = trailers
             .as_ref()
             .and_then(|t| stated_width(t.iter().map(|kv| (kv.label, kv.value)), descr.ms_level));
+        if trailers.as_ref().and_then(|t| master_scan(t.iter().map(|kv| (kv.label, kv.value)))).is_some_and(|m| m <= 0) {
+            self.parents.dropped += unstated_master(descr);
+        }
         for precursor in descr.precursor.iter_mut() {
             let window = &mut precursor.isolation_window;
             if !is_stated(width, window) {
@@ -141,9 +169,9 @@ impl UnstatedWidthGuard {
     pub fn report(&self) {
         if self.parents.dropped > 0 {
             log::warn!(
-                "{} Thermo precursor reference(s) named the spectrum itself or a spectrum whose MS level \
-                 is not below its own (the reader library names scan 1 for a scan without a parent): \
-                 not written",
+                "{} Thermo precursor reference(s) named the spectrum itself, a spectrum whose MS level \
+                 is not below its own, or scan 1 for a scan whose 'Master Scan Number' states none (the \
+                 reader library names scan 1 for a scan without a parent): not written",
                 self.parents.dropped
             );
         }
@@ -212,6 +240,19 @@ mod tests {
     /// PXD057269's SRM run has no MS1: the library reports parent index 0 for every scan, and
     /// mzdata names scan 1 on all of them, scan 1 included. A reference to the spectrum itself or to
     /// one of the same or a higher MS level is cleared; a real parent stays.
+    /// A `Master Scan Number` of 0 states no master: the library's scan 1 is cleared, any other
+    /// reference kept; a positive number or no trailer leaves the library's choice.
+    #[test]
+    fn a_master_scan_number_of_zero_is_no_parent() {
+        assert_eq!(master_scan([("Scan Event", "2"), ("Master Scan Number", "0")]), Some(0));
+        assert_eq!(master_scan([("Master Index", "2")]), None);
+        let mut descr = SpectrumDescription { id: "controllerType=0 controllerNumber=1 scan=5".into(), ms_level: 2, ..Default::default() };
+        descr.precursor.push(Precursor { precursor_id: Some("controllerType=0 controllerNumber=1 scan=1".into()), ..Default::default() });
+        descr.precursor.push(Precursor { precursor_id: Some("controllerType=0 controllerNumber=1 scan=4".into()), ..Default::default() });
+        assert_eq!(unstated_master(&mut descr), 1);
+        assert_eq!(descr.precursor.iter().map(|p| p.precursor_id.clone()).collect::<Vec<_>>(), [None, Some("controllerType=0 controllerNumber=1 scan=4".into())]);
+    }
+
     #[test]
     fn a_precursor_reference_to_itself_or_to_no_lower_level_is_cleared() {
         let id = |n: usize| format!("controllerType=0 controllerNumber=1 scan={n}");

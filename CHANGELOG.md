@@ -39,6 +39,12 @@ All notable changes to this project are documented here. The format follows
     isolation window's `ms level` (any number form, no XML pre-scan) and written back on export.
     USIs follow the source file's native-id format; a reference that cannot become one is kept;
     `sourceFileRef` + `externalSpectrumID` are read and, on export, written.
+- Thermo: a scan whose `Master Scan Number` trailer is 0 no longer names scan 1 as its parent.
+  thermorawfilereader takes a stated 0 as index 0 (it searches for the previous lower-level scan only
+  when the trailer is missing), so every MS2 of the Thermo DIA runs PXD076001 `Astral-3_24_…-1A` and
+  PXD079445 `240617_SAR186_A1_EVs` was linked to spectrum 0 (validator `precursor_parent_fan_in`).
+  The reference is now null, declared as `thermo:invalid-precursor-reference-dropped`; DDA links,
+  which come from a missing trailer or a positive one, are unchanged.
 
 ## [0.19.2] — 2026-12-02
 
