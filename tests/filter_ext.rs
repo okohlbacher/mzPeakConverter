@@ -460,6 +460,11 @@ fn assert_roundtrip(src: &Path, out: &Path, range_of: &dyn Fn(u8) -> Option<(f64
     let mut a = MzPeakReader::new(src).unwrap();
     let mut b = MzPeakReader::new(out).unwrap();
     assert_eq!(a.len(), b.len(), "the spectrum count changed");
+    // A numpress chunk compressed under another fixed point moves its m/z by at most what the
+    // filter block states; every other value comes back bit for bit.
+    let block = &index(out)["metadata"]["filter"]["mz"];
+    let tolerance = ["spectra_data", "spectra_peaks"].iter()
+        .filter_map(|f| block[f]["numpress_max_abs_mz_change"].as_f64()).fold(0.0f64, f64::max);
     let (mut kept, mut removed) = (0, 0);
     for i in 0..a.len() as u64 {
         for peaks in [false, true] {
@@ -484,7 +489,20 @@ fn assert_roundtrip(src: &Path, out: &Path, range_of: &dyn Fn(u8) -> Option<(f64
                 after.iter().map(|(t, _)| t.clone()).collect::<Vec<_>>(),
                 "spectrum {i}: the arrays differ"
             );
+            let n = mz_of(&before).len();
             for ((t, x), (_, y)) in before.iter().zip(&after) {
+                if x.len() != n {
+                    // An array of another length than the m/z pairs with no point: kept whole.
+                    assert_eq!(x.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), y.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "spectrum {i}: {t:?}");
+                    continue;
+                }
+                if *t == ArrayType::MZArray && tolerance > 0.0 {
+                    assert_eq!(y.len(), keep.len(), "spectrum {i}: m/z count");
+                    for (j, v) in keep.iter().zip(y) {
+                        assert!((x[*j] - v).abs() <= tolerance, "spectrum {i}: m/z {} came back as {v}, beyond {tolerance}", x[*j]);
+                    }
+                    continue;
+                }
                 let want: Vec<u64> = keep.iter().map(|&j| x[j].to_bits()).collect();
                 let got: Vec<u64> = y.iter().map(|v| v.to_bits()).collect();
                 assert_eq!(got, want, "spectrum {i} ({}): {t:?} is not the kept points bit for bit", if peaks { "peaks" } else { "data" });
@@ -592,6 +610,65 @@ fn ion_mobility_follows_the_mz_cut() {
     let out = dir.join("out.mzpeak");
     ok(&convert(&src, &out, &["--mz", "500-700"]));
     assert_roundtrip(&src, &out, &|_| Some((500.0, 700.0)));
+}
+
+/// A per-point array the schema has no column for rides in the metadata row's `auxiliary_arrays`:
+/// cut with the points (its `items` count with it). One of another length than the m/z is kept whole.
+#[test]
+fn auxiliary_arrays_follow_the_cut() {
+    use mzdata::spectrum::{BinaryDataArrayType, DataArray, SignalContinuity};
+    use mzpeak_prototyping::chunk_series::ChunkingStrategy;
+    let dir = scratch("mz_aux");
+    let mut source = mzdata::MZReader::open_path(TINY).unwrap();
+    let profile = source.get_spectrum_by_index(1).unwrap();
+    let n = profile.raw_arrays().unwrap().mzs().unwrap().len();
+    for (tag, encoding) in [("point", None), ("chunk", Some(ChunkingStrategy::NumpressLinear { chunk_size: 50.0 })), ("delta", Some(ChunkingStrategy::Delta { chunk_size: 50.0 }))] {
+        // Spectrum 0 has no extra array, so the writer's schema has no column for it, and the
+        // others carry theirs in `auxiliary_arrays`: spectrum 1 one value per point, spectrum 2 two more.
+        let spectra: Vec<_> = [None, Some(n), Some(n + 2)].into_iter().enumerate().map(|(i, extra)| {
+            let mut spectrum = profile.clone();
+            spectrum.description.index = i;
+            spectrum.description.id = format!("scan={}", i + 1);
+            spectrum.description.signal_continuity = SignalContinuity::Profile;
+            if let Some(len) = extra {
+                let mut array = DataArray::from_name_and_type(&ArrayType::SignalToNoiseArray, BinaryDataArrayType::Float64);
+                array.extend_iter((0..len).map(|j| 0.5 + j as f64)).unwrap();
+                spectrum.arrays.as_mut().unwrap().add(array);
+            }
+            spectrum
+        }).collect();
+        let mut container = std::io::Cursor::new(Vec::new());
+        let mut writer = mzpeak_prototyping::MzPeakWriter::<std::io::Cursor<Vec<u8>>>::builder()
+            .chunked_encoding(encoding.clone())
+            .sample_array_types_from_spectra(spectra.iter().take(1).cloned())
+            .build(&mut container, false);
+        writer.copy_metadata_from(&source);
+        writer.write_all_owned(spectra.into_iter()).unwrap();
+        writer.finish().unwrap();
+        drop(writer);
+        let src = dir.join(format!("{tag}.mzpeak"));
+        std::fs::write(&src, container.into_inner()).unwrap();
+        let meta = table(&src, "spectra_metadata.parquet");
+        assert_eq!(u64_col(&meta, "number_of_auxiliary_arrays"), [Some(0), Some(1), Some(1)], "{tag}");
+
+        let out = dir.join(format!("{tag}_cut.mzpeak"));
+        let r = convert(&src, &out, &["--mz", "5-12"]);
+        ok(&r);
+        assert!(stderr(&r).contains("is not one per stored point; --mz keeps it whole"), "{tag}: {}", stderr(&r));
+        let (kept, removed) = assert_roundtrip(&src, &out, &|_| Some((5.0, 12.0)));
+        assert!(kept > 0 && removed > 0, "{tag}");
+        let items: Vec<i64> = {
+            let t = table(&out, "spectra_metadata.parquet");
+            let lists = t.column_by_name("auxiliary_arrays").unwrap().as_list::<i64>().clone();
+            lists.iter().flatten().flat_map(|a| {
+                let a = a.as_struct().clone();
+                let c = arrow::compute::cast(a.column_by_name("items").unwrap(), &DataType::Int64).unwrap();
+                c.as_primitive::<arrow::datatypes::Int64Type>().values().to_vec()
+            }).collect()
+        };
+        let per_point = signal(&mut MzPeakReader::new(&out).unwrap(), 1, false).map_or(0, |s| mz_of(&s).len() as i64);
+        assert_eq!(items, [per_point, n as i64 + 2], "{tag}: the items counts");
+    }
 }
 
 /// `LEVEL:MIN-MAX` overrides the general range for that level; a level with no range is untouched.

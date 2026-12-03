@@ -499,6 +499,14 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
             scale_repaired |= repair.scale_applied.get();
             let cut = cutter.finish();
             log::info!("--mz: {name}: {} spectra cut, {} points removed", cut.spectra.values().filter(|s| s.touched()).count(), cut.points_removed());
+            if cut.numpress_reencoded > 0 {
+                log::warn!(
+                    "--mz: {name}: {} numpress-linear chunks could not keep their fixed point and were compressed under \
+                     the codec's choice for the kept values; their m/z moved by at most {:e} (the filter block's \
+                     `numpress_max_abs_mz_change`)",
+                    cut.numpress_reencoded, cut.numpress_max_error
+                );
+            }
             // Nothing cut and nothing else to change: the member is copied byte for byte.
             let unchanged = !cut.any() && !filtering_spectra && !repair.needed();
             precut.insert(name, if unchanged { (bytes, false) } else { (out, true) });
@@ -3312,10 +3320,18 @@ fn carry_index_metadata(
     }
     if let Some(ranges) = &opts.mz {
         let mut block = ranges.to_json();
-        let count = |cut: Option<&crate::mz_cut::FacetCut>| cut.map(|c| serde_json::json!({
-            "spectra_changed": c.spectra.values().filter(|s| s.touched()).count(),
-            "points_removed": c.points_removed(),
-        }));
+        let count = |cut: Option<&crate::mz_cut::FacetCut>| cut.map(|c| {
+            let mut v = serde_json::json!({
+                "spectra_changed": c.spectra.values().filter(|s| s.touched()).count(),
+                "points_removed": c.points_removed(),
+            });
+            // Only when it happened: a numpress chunk compressed under another fixed point.
+            if c.numpress_reencoded > 0 {
+                v["numpress_chunks_reencoded"] = c.numpress_reencoded.into();
+                v["numpress_max_abs_mz_change"] = c.numpress_max_error.into();
+            }
+            v
+        });
         block["spectra_data"] = count(mz.data).unwrap_or(serde_json::Value::Null);
         block["spectra_peaks"] = count(mz.peaks).unwrap_or(serde_json::Value::Null);
         block["recomputed"] = serde_json::json!([

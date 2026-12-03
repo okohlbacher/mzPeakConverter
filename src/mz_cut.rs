@@ -188,6 +188,10 @@ impl SpectrumCut {
 #[derive(Debug, Default)]
 pub struct FacetCut {
     pub spectra: HashMap<u64, SpectrumCut>,
+    /// Numpress chunks the cut had to compress under another fixed point, and the largest change
+    /// that made to a kept m/z (every other kept m/z decodes bit for bit as before).
+    pub numpress_reencoded: u64,
+    pub numpress_max_error: f64,
 }
 
 impl FacetCut {
@@ -358,7 +362,7 @@ impl<'a> Cutter<'a> {
         let (_, mz) = self.col(s, &Role::Main).unwrap();
         let mz = arrow::compute::cast(&mz, &DataType::Float64)?;
         let mz = mz.as_primitive::<Float64Type>();
-        let intensity = self.intensity_values(s, None)?;
+        let intensity = self.intensity_values(s)?;
         let n = s.len();
         // Point-wise keep, a null m/z (a zero-run marker) following the nearest point with an m/z
         // of the same spectrum in this batch (before it, else after it).
@@ -401,8 +405,8 @@ impl<'a> Cutter<'a> {
         Ok(filter_record_batch(batch, &BooleanArray::from(keep))?)
     }
 
-    /// The intensity array's values as f64, row by row for the chunk layout (`offsets` of the list).
-    fn intensity_values(&self, s: &StructArray, _chunk: Option<()>) -> Result<Option<Vec<Option<f64>>>> {
+    /// The intensity array's values as f64 (a chunk layout's list flattened: indexed by its offsets).
+    fn intensity_values(&self, s: &StructArray) -> Result<Option<Vec<Option<f64>>>> {
         let Some((name, col)) = self.col(s, &Role::Secondary { intensity: true }) else { return Ok(None) };
         let values = match col.data_type() {
             DataType::LargeList(_) => col.as_list::<i64>().values().clone(),
@@ -437,7 +441,7 @@ impl<'a> Cutter<'a> {
         let (_, intensity_col) = self.col(s, &Role::Secondary { intensity: true })
             .ok_or_else(|| anyhow!("the chunk layout has no intensity array to count its points by"))?;
         let int_offsets = list_offsets(&intensity_col).ok_or_else(|| anyhow!("the intensity array is not a list"))?;
-        let intensity = self.intensity_values(s, Some(()))?.unwrap();
+        let intensity = self.intensity_values(s)?.unwrap();
 
         let mut plans: Vec<RowPlan> = Vec::with_capacity(n_rows);
         let mut state = self.state.borrow_mut();
@@ -494,8 +498,12 @@ impl<'a> Cutter<'a> {
                 plans.push(RowPlan::keep(row));
                 continue;
             }
-            let new = reencode_row(&decoded, &main, row, first, last + 1, enc)
+            let new = reencode_row(&decoded, &main, row, first, last + 1)
                 .with_context(|| format!("re-encoding the m/z chunk of spectrum {spectrum} (row {row})"))?;
+            if let Some(error) = new.reencoded_error {
+                state.numpress_reencoded += 1;
+                state.numpress_max_error = state.numpress_max_error.max(error);
+            }
             plans.push(RowPlan { row, kind: PlanKind::Cut { first, end: last + 1, n, new } });
         }
         drop(state);
@@ -535,6 +543,8 @@ struct NewMain {
     take: Option<(usize, usize)>,
     numpress: Option<Vec<u8>>,
     grid_indices: Option<Vec<u32>>,
+    /// A numpress chunk that could not keep its fixed point: the largest change of a kept m/z.
+    reencoded_error: Option<f64>,
 }
 
 struct Decoded {
@@ -702,12 +712,12 @@ fn keep_mask(mz: &[Option<f64>], lo: f64, hi: f64) -> Vec<bool> {
 }
 
 /// Encode points `first..end` of a decoded row again, as the row's own encoding.
-fn reencode_row(d: &Decoded, main: &ArrayRef, row: usize, first: usize, end: usize, enc: mzdata::params::CURIE) -> Result<NewMain> {
+fn reencode_row(d: &Decoded, main: &ArrayRef, row: usize, first: usize, end: usize) -> Result<NewMain> {
     let kept = &d.mz[first..end];
     let (Some(start), Some(last)) = (kept[0], kept[kept.len() - 1]) else {
         bail!("a cut chunk starts or ends on a null-marked point");
     };
-    let blank = NewMain { start, end: last, values: None, take: None, numpress: None, grid_indices: None };
+    let blank = NewMain { start, end: last, values: None, take: None, numpress: None, grid_indices: None, reencoded_error: None };
     match &d.kind {
         // The stored values of points first+1..end are values first..end-1: taken as they are.
         Enc::Basic => Ok(NewMain { take: Some((first, end - 1)), ..blank }),
@@ -737,12 +747,30 @@ fn reencode_row(d: &Decoded, main: &ArrayRef, row: usize, first: usize, end: usi
         }
         Enc::Numpress { fixed_point } => {
             let values: Vec<f64> = kept.iter().map(|v| v.unwrap_or(0.0)).collect();
-            let bytes = numpress_rs::numpress_compress(&values, *fixed_point).map_err(|e| anyhow!("numpress: {e:?}"))?;
-            let again = numpress_rs::numpress_decompress(&bytes).map_err(|e| anyhow!("numpress: {e:?}"))?;
-            if again.len() != values.len() || again.iter().zip(&values).any(|(a, b)| a.to_bits() != b.to_bits()) {
-                bail!("the numpress chunk, compressed again with its fixed point {fixed_point}, does not decode to its kept m/z");
+            let compress = |fp: f64| -> Result<(Vec<u8>, Vec<f64>)> {
+                let bytes = numpress_rs::numpress_compress(&values, fp).map_err(|e| anyhow!("numpress: {e:?}"))?;
+                let again = numpress_rs::numpress_decompress(&bytes).map_err(|e| anyhow!("numpress: {e:?}"))?;
+                Ok((bytes, again))
+            };
+            // The chunk's own fixed point: each kept value is an integer over it, so it encodes to
+            // the same integer and decodes to the same value.
+            let (bytes, again) = compress(*fixed_point)?;
+            if again.len() == values.len() && again.iter().zip(&values).all(|(a, b)| a.to_bits() == b.to_bits()) {
+                return Ok(NewMain { start: again[0], end: again[again.len() - 1], numpress: Some(bytes), ..blank });
             }
-            Ok(NewMain { numpress: Some(bytes), ..blank })
+            // A run that starts later than the chunk's can overflow the codec's integers at that
+            // fixed point (a chunk near m/z 0 with the largest fixed point). The writer's own choice
+            // for the kept values then, its error against the archive's values measured and checked
+            // against the codec's bound.
+            let fp = numpress_rs::optimal_scaling(&values);
+            let fp = if fp.is_finite() && fp > 0.0 { fp } else { 1.0 };
+            let (bytes, again) = compress(fp)?;
+            let largest = values.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            let error = again.iter().zip(&values).fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
+            if again.len() != values.len() || error > crate::fidelity::numpress_bound(fp, largest) {
+                bail!("the numpress chunk could not be compressed again within the codec's bound (fixed points {fixed_point} and {fp})");
+            }
+            Ok(NewMain { start: again[0], end: again[again.len() - 1], numpress: Some(bytes), reencoded_error: Some(error), ..blank })
         }
         Enc::Grid { model, indices } => {
             let kept = &indices[first..end];
@@ -752,10 +780,6 @@ fn reencode_row(d: &Decoded, main: &ArrayRef, row: usize, first: usize, end: usi
             Ok(NewMain { start: model.from_index(kept[0]), end: model.from_index(kept[kept.len() - 1]), grid_indices: Some(deltas), ..blank })
         }
     }
-    .map(|m| {
-        let _ = enc;
-        m
-    })
 }
 
 /// What a list column's output row holds.
@@ -1011,7 +1035,12 @@ pub fn refresh_metadata(batch: &RecordBatch, data: Option<&FacetCut>, peaks: Opt
         }
     })?;
     if let Ok(pos) = schema.index_of("auxiliary_arrays") {
-        cols[pos] = cut_aux(&cols[pos], &index, &touched, data, peaks)?;
+        // Only a touched spectrum with an auxiliary array needs one cut.
+        let lists = list_offsets(&cols[pos]);
+        let needed = lists.is_none_or(|o| (0..batch.num_rows()).any(|r| touched[r] && cols[pos].is_valid(r) && o[r + 1] > o[r]));
+        if needed {
+            cols[pos] = cut_aux(&cols[pos], &index, &touched, data, peaks)?;
+        }
     }
     Ok(RecordBatch::try_new(schema, cols)?)
 }
@@ -1021,9 +1050,24 @@ pub fn refresh_metadata(batch: &RecordBatch, data: Option<&FacetCut>, peaks: Opt
 /// that matches neither, or that is encoded, stops the run: kept whole it would pair its values
 /// with the wrong points.
 fn cut_aux(col: &ArrayRef, index: &UInt64Array, touched: &[bool], data: Option<&FacetCut>, peaks: Option<&FacetCut>) -> Result<ArrayRef> {
+    // 32-bit-offset lists (Draft 6 allows both widths) are cut as large ones and cast back.
+    fn large_list_type(data_type: &DataType) -> DataType {
+        let field = |f: &Arc<arrow::datatypes::Field>| Arc::new(f.as_ref().clone().with_data_type(large_list_type(f.data_type())));
+        match data_type {
+            DataType::List(item) | DataType::LargeList(item) => DataType::LargeList(field(item)),
+            DataType::Struct(fields) => DataType::Struct(fields.iter().map(field).collect()),
+            other => other.clone(),
+        }
+    }
+    let storage = large_list_type(col.data_type());
+    if &storage != col.data_type() {
+        let large = arrow::compute::cast(col, &storage)?;
+        let cut = cut_aux(&large, index, touched, data, peaks)?;
+        return Ok(arrow::compute::cast(&cut, col.data_type())?);
+    }
     let large = match col.data_type() {
         DataType::LargeList(_) => col.clone(),
-        _ => bail!("auxiliary_arrays is {}, not a large list", col.data_type()),
+        _ => bail!("auxiliary_arrays is {}, not a list", col.data_type()),
     };
     let lists = large.as_list::<i64>();
     let offsets = lists.value_offsets();
@@ -1042,6 +1086,10 @@ fn cut_aux(col: &ArrayRef, index: &UInt64Array, touched: &[bool], data: Option<&
     let DataType::LargeList(item) = bytes_list.data_type() else { bail!("auxiliary array data is not a large list") };
     let mut cut = LargeListBuilder::new(UInt8Builder::new()).with_field(item.clone());
     let mut counts: Vec<Option<i64>> = Vec::with_capacity(items.len());
+    let item_counts = match items.column_by_name("items") {
+        Some(c) => Some(arrow::compute::cast(c, &DataType::Int64)?.as_primitive::<arrow::datatypes::Int64Type>().clone()),
+        None => None,
+    };
     let window = bytes_list.value_offsets();
     for row in 0..lists.len() {
         let spectrum = index.value(row);
@@ -1065,14 +1113,28 @@ fn cut_aux(col: &ArrayRef, index: &UInt64Array, touched: &[bool], data: Option<&
                 continue;
             }
             let plain = width > 0 && compression.value(e) == Some(mzdata::curie!(MS:1000576));
-            let facet = facets.iter().find(|c| plain && values.len() as u64 == c.orig * width as u64);
-            let Some(facet) = facet else {
+            // Its value count: the `items` the writer states, else the plain bytes over the width.
+            let count = item_counts.as_ref().and_then(|c| c.is_valid(e).then(|| c.value(e) as u64))
+                .or_else(|| plain.then(|| values.len() as u64 / width as u64));
+            let Some(facet) = facets.iter().find(|c| count == Some(c.orig)) else {
+                // Not one value per stored point (the writer keeps an array of another length than
+                // the m/z here): it pairs with no point, and is kept whole.
+                log::warn!(
+                    "spectrum {spectrum}: an auxiliary array of {} values is not one per stored point; --mz keeps it whole",
+                    count.map_or("an unknown number of".to_string(), |c| c.to_string())
+                );
+                cut.values().append_slice(values);
+                cut.append(true);
+                counts.push(None);
+                continue;
+            };
+            if !plain || values.len() as u64 != facet.orig * width as u64 {
                 bail!(
-                    "spectrum {spectrum}: an auxiliary array ({} bytes, type {:?}, compression {:?}) is not one plain \
-                     value per stored point, so --mz cannot cut it with the m/z",
+                    "spectrum {spectrum}: an auxiliary array of one value per point is stored encoded ({} bytes, type \
+                     {:?}, compression {:?}), so --mz cannot cut it with the m/z",
                     values.len(), data_type.value(e), compression.value(e)
                 );
-            };
+            }
             if !facet.touched() {
                 cut.values().append_slice(values);
                 cut.append(true);

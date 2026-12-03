@@ -621,7 +621,7 @@ fn ulp(x: f64) -> f64 {
 }
 
 /// The error bound of one numpress-linear chunk (see the module docs): absolute, in m/z.
-fn numpress_bound(fixed_point: f64, largest_mz: f64) -> f64 {
+pub(crate) fn numpress_bound(fixed_point: f64, largest_mz: f64) -> f64 {
     0.5 / fixed_point + 4.0 * ulp(largest_mz)
 }
 

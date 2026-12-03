@@ -724,7 +724,10 @@ either layout:
   every kept m/z comes back bit for bit; a delta chunk with null markers goes through the writer's
   own delta encoder and is decoded again to check it); a numpress-linear chunk is compressed again
   **with its own fixed point**, so each kept m/z decodes to exactly the value it decoded to before
-  (checked; a mismatch stops the run); a grid chunk keeps its kept points' grid indices under the
+  (checked). Where that fixed point cannot encode the kept run — one that starts later in a chunk
+  near m/z 0 can overflow the codec's integers — the chunk is compressed under the codec's own choice
+  for the kept values, its largest m/z change measured, checked against the codec's bound and stated
+  in the `filter` block (`numpress_chunks_reencoded`, `numpress_max_abs_mz_change`), with a warning; a grid chunk keeps its kept points' grid indices under the
   row's model. Every per-point array beside the m/z — intensity, ion mobility (a list or a grid such
   as the timsTOF mobility indices), any other — is cut to the same points, so the arrays stay in
   lockstep. A chunk whose m/z axis is an integer TOF index, or an array behind a byte transform
