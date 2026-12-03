@@ -274,10 +274,13 @@ fn chromatogram_type(s: &Source) -> ChromatogramType {
 /// 2026-12-03: every chromatogram row needs a child of MS:1000626, and a trace without one is not
 /// written as a chromatogram, `crate::device_traces`). The unit decides first: a pressure (Pa, psi),
 /// flow rate (µL/min) or temperature (°C, K) unit types the trace, any other stated unit leaves it
-/// untyped whatever the name says. Without a unit, a unit in the name's last brackets decides the
-/// same way (`Fraction A - [%]`, `Pump A:Displacement - [µL]` stay untyped; an empty `[]` states
-/// none); then a name token: `pressure`, `flow`, `temp`. A setpoint without such a token stays
-/// untyped (`Pump A:Setpoint - []`).
+/// untyped whatever the name says. Without a unit, the units the name states in brackets decide
+/// the same way, every one of them (`Fraction A - [%]`, `Pump A:Displacement - [µL]` stay untyped,
+/// and so does a name whose brackets disagree; an empty `[]` states none). Then the name's words:
+/// `pressure`, `flow` or `flowrate`, `temp` or `temperature`, each a whole word (`LoadingPump_Pressure`,
+/// `NC_Pump_Flow`, `ColumnOven_Temp`; not `Template`). A name that also says it is a valve, an
+/// angle, a position, a setpoint or a composition, or holds a `%`, is not typed by its words (`Back
+/// pressure valve angle`, `Flow Setpoint`).
 pub fn type_by_unit_or_name(unit: Unit, name: &str) -> ChromatogramType {
     use ChromatogramType as C;
     match unit {
@@ -288,22 +291,39 @@ pub fn type_by_unit_or_name(unit: Unit, name: &str) -> ChromatogramType {
         _ => return C::Unknown,
     }
     let name = name.to_lowercase();
-    let bracketed = name.rfind('[').and_then(|at| name[at + 1..].split_once(']')).map(|(u, _)| u.trim());
-    match bracketed {
-        Some("bar" | "mbar" | "psi" | "pa" | "hpa" | "kpa" | "mpa") => return C::PressureChromatogram,
-        Some("µl/min" | "μl/min" | "ul/min" | "nl/min" | "ml/min") => return C::FlowRateChromatogram,
-        Some("°c" | "k") => return C::TemperatureChromatogram,
-        Some("") | None => {}
-        Some(_) => return C::Unknown,
+    let mut bracketed = None;
+    let mut rest = name.as_str();
+    while let Some((_, after)) = rest.split_once('[') {
+        let Some((unit, tail)) = after.split_once(']') else { break };
+        rest = tail;
+        let kind = match unit.trim() {
+            "" => continue,
+            "bar" | "mbar" | "psi" | "pa" | "hpa" | "kpa" | "mpa" => C::PressureChromatogram,
+            "µl/min" | "μl/min" | "ul/min" | "nl/min" | "ml/min" => C::FlowRateChromatogram,
+            "°c" | "k" => C::TemperatureChromatogram,
+            _ => return C::Unknown,
+        };
+        match bracketed {
+            Some(seen) if seen != kind => return C::Unknown,
+            _ => bracketed = Some(kind),
+        }
     }
-    if name.contains("pressure") {
-        C::PressureChromatogram
-    } else if name.contains("flow") {
-        C::FlowRateChromatogram
-    } else if name.contains("temp") {
-        C::TemperatureChromatogram
-    } else {
-        C::Unknown
+    if let Some(kind) = bracketed {
+        return kind;
+    }
+    if name.contains('%') {
+        return C::Unknown;
+    }
+    let words: Vec<&str> = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    if words.iter().any(|w| matches!(*w, "valve" | "angle" | "position" | "setpoint" | "composition")) {
+        return C::Unknown;
+    }
+    let has = |options: &[&str]| words.iter().any(|w| options.contains(w));
+    match (has(&["pressure"]), has(&["flow", "flowrate"]), has(&["temp", "temperature"])) {
+        (true, false, false) => C::PressureChromatogram,
+        (false, true, false) => C::FlowRateChromatogram,
+        (false, false, true) => C::TemperatureChromatogram,
+        _ => C::Unknown,
     }
 }
 
@@ -546,6 +566,17 @@ mod tests {
             (9999, 41, "Pump A Volume", C::Unknown),
             (5, 0, "Fraction A - [%]", C::Unknown),
             (9999, 0, "Valve A Angle", C::Unknown),
+            // Review 2026-12-03: whole words only, and no word typing of a valve, setpoint or
+            // composition; every bracketed unit counts.
+            (9999, 7, "Back pressure valve angle", C::Unknown),
+            (9999, 7, "Flow Setpoint", C::Unknown),
+            (9999, 0, "Template", C::Unknown),
+            (9999, 0, "Temporal drift", C::Unknown),
+            (9999, 0, "Column temperature", C::TemperatureChromatogram),
+            (9999, 0, "Pump A [bar] - [%]", C::Unknown),
+            (9999, 0, "Pump A [bar] (note [x])", C::Unknown),
+            (9999, 0, "Pump A - [bar]", C::PressureChromatogram),
+            (9999, 0, "Flow and pressure", C::Unknown),
         ] {
             assert_eq!(chromatogram_type(&src(kind, code, description)), want, "Type {kind}, Unit {code}");
         }

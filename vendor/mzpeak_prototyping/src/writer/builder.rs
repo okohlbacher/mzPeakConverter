@@ -401,6 +401,8 @@ impl MzPeakWriterBuilder {
         writer: W,
         mask_zero_intensity_runs: bool,
     ) -> Result<MzPeakWriterType<W>, parquet::errors::ParquetError> {
+        // A new archive: the obsolete terms another one rewrote on this thread are not its own.
+        let _ = crate::param::take_obsolete_rewrites();
         let spectrum_fields = SpectrumFieldVisitors {
             spectrum_activation_fields: self.spectrum_activation_fields,
             spectrum_fields: self.spectrum_fields,

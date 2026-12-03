@@ -12,16 +12,24 @@
 //! written as a chromatogram but kept here, one row per point, so nothing is dropped. The archive
 //! declares [`ROUTED`] in `transformations`.
 //!
-//! Columns: `trace` (the chromatogram id), `source` (the instrument that recorded it, HyStar's
-//! `Instrument`, when stated), `array` / `array_accession` (the value array, an mzML array name and
-//! its PSI-MS term, null for a non-standard array), `unit` / `unit_accession` (the value unit, null
-//! when unstated), `value_type` (the stored data type, e.g. MS:1000521 32-bit float), `time` (minutes,
-//! as every chromatogram time), `value` (as a 64-bit float, which holds every 32-bit float and
-//! integer exactly) and `parameters` (the chromatogram's other parameters as JSON, for the export).
+//! One row per point and value array, the traces in the order they came (`trace_index`, the key:
+//! two traces may share an id, as two HyStar sources may share a description). Per trace: `trace`
+//! (its id), `source` (the instrument, HyStar's `Instrument`, when stated), `polarity` (1, -1),
+//! `ms_level`, `parameters` (its other parameters, JSON). Per array: `array` / `array_accession`
+//! (an mzML array name and its PSI-MS term, the accession null for a non-standard array; `array`
+//! null for a trace with no value array), `array_parameters` and `array_processing` (its own
+//! parameters, JSON, and its data processing), `unit` / `unit_accession`, `value_type` (its stored
+//! data type, e.g. MS:1000521 32-bit float); the time array's `time_type` (null when the trace has
+//! none), `time_unit_accession`, `time_parameters`, `time_processing`. Per point: `time` (minutes,
+//! as every chromatogram time) and `value` (a float array's value as a 64-bit float, which holds
+//! every 32-bit float) or `value_int` (an integer array's value, exactly). A trace with no point
+//! keeps one row whose `time`, `value` and `value_int` are all null.
 //!
 //! The mzML export of the archive reads the member back as chromatograms ([`read`]), typed
 //! MS:1000625 `chromatogram` as ProteoWizard writes such a trace, so its chromatogram list holds the
-//! same traces as before (after the archive's own).
+//! same traces as before (after the archive's own). `--rt` cuts them as it cuts the chromatograms
+//! ([`cut`]): a trace whose points all fall outside the window is kept with none, one without
+//! times is kept whole.
 
 use std::cell::RefCell;
 use std::io::Read;
@@ -43,6 +51,9 @@ use parquet::file::properties::WriterProperties;
 pub const MEMBER: &str = "vendor_device_traces.parquet";
 /// The `transformations` entry of an archive whose untyped chromatograms were written to [`MEMBER`].
 pub const ROUTED: &str = "chromatogram-untyped-to-proprietary";
+/// The `transformations` entry of an archive with an untyped chromatogram typed by its precursor
+/// and product (selected reaction or ion monitoring).
+pub const TYPED_BY_SELECTIONS: &str = "chromatogram-type-from-selections";
 
 /// Whether a chromatogram states a chromatogram type: its typed field, or a parameter whose term
 /// is a child of MS:1000626 (a type mzdata's enum does not name).
@@ -60,7 +71,15 @@ pub fn type_by_unit_or_name(c: &mut Chromatogram) -> bool {
     if has_type(c) {
         return true;
     }
-    let unit = c.arrays.iter().map(|(_, a)| a).find(|a| a.name != ArrayType::TimeArray).map_or(Unit::Unknown, |a| a.unit);
+    // Every value array's unit, not whichever the map yields first: two that disagree contradict
+    // each other, and the trace stays untyped.
+    let mut units = c.arrays.iter().map(|(_, a)| a).filter(|a| a.name != ArrayType::TimeArray).map(|a| a.unit).filter(|u| *u != Unit::Unknown);
+    let unit = match (units.next(), units.next()) {
+        (Some(u), None) => u,
+        (None, _) => Unit::Unknown,
+        (Some(u), Some(v)) if units.all(|w| w == u) && v == u => u,
+        _ => return false,
+    };
     let title = c.params().iter().find(|p| p.curie() == Some(mzdata::curie!(MS:1000809))).map(|p| p.value.to_string());
     let kind = crate::bruker_traces::type_by_unit_or_name(unit, title.as_deref().unwrap_or(c.id()));
     let Some(param) = crate::chromatogram_type_param(kind) else { return false };
@@ -94,67 +113,226 @@ pub fn build(traces: &[Chromatogram]) -> Result<Option<Vec<u8>>> {
     if traces.is_empty() {
         return Ok(None);
     }
-    let mut cols: [Vec<Option<String>>; 7] = Default::default();
-    let (mut times, mut values, mut parameters) = (Vec::new(), Vec::new(), Vec::new());
-    for c in traces {
+    let mut rows = Rows::default();
+    for (ordinal, c) in traces.iter().enumerate() {
+        let ordinal = u32::try_from(ordinal).context("too many device traces")?;
         let source = c.params().iter().find(|p| p.name == "Instrument" && p.curie().is_none()).map(|p| p.value.to_string());
-        let params: Vec<&Param> = c.params().iter().filter(|p| p.curie() != Some(mzdata::curie!(MS:1000625))).collect();
-        let params = serde_json::to_string(&params).context("encoding a device trace's parameters")?;
-        let time = match c.arrays.get(&ArrayType::TimeArray) {
-            Some(t) => t.to_f64().map_err(|e| anyhow!("device trace {:?}: time array: {e}", c.id()))?.to_vec(),
-            None => Vec::new(),
+        let params: Vec<Param> = c.params().iter().filter(|p| p.curie() != Some(mzdata::curie!(MS:1000625))).cloned().map(demoted).collect();
+        let trace = TraceColumns {
+            ordinal,
+            id: c.id().to_string(),
+            source,
+            polarity: match c.description().polarity {
+                mzdata::spectrum::ScanPolarity::Positive => Some(1),
+                mzdata::spectrum::ScanPolarity::Negative => Some(-1),
+                mzdata::spectrum::ScanPolarity::Unknown => None,
+            },
+            ms_level: c.description().ms_level,
+            parameters: serde_json::to_string(&params).context("encoding a device trace's parameters")?,
         };
-        for (kind, a) in c.arrays.iter().filter(|(k, _)| **k != ArrayType::TimeArray) {
-            let v = a.to_f64().map_err(|e| anyhow!("device trace {:?}: {kind:?}: {e}", c.id()))?;
-            let (array, accession) = match kind {
-                ArrayType::NonStandardDataArray { name } => (name.to_string(), None),
-                k => {
-                    let p = k.as_param(None);
-                    (p.name.to_string(), p.curie().map(|k| k.to_string()))
-                }
-            };
-            let unit = a.unit.to_curie().map(|k| (a.unit.for_param().1.to_string(), k.to_string()));
-            for i in 0..time.len().max(v.len()) {
-                cols[0].push(Some(c.id().to_string()));
-                cols[1].push(source.clone());
-                cols[2].push(Some(array.clone()));
-                cols[3].push(accession.clone());
-                cols[4].push(unit.as_ref().map(|u| u.0.clone()));
-                cols[5].push(unit.as_ref().map(|u| u.1.clone()));
-                cols[6].push(a.dtype.curie().map(|k| k.to_string()));
-                times.push(time.get(i).copied());
-                values.push(v.get(i).copied());
-                parameters.push(params.clone());
+        let time_array = c.arrays.get(&ArrayType::TimeArray);
+        let time = match time_array {
+            Some(t) => Some((ArrayColumns::of(t)?, t.to_f64().map_err(|e| anyhow!("device trace {:?}: time array: {e}", c.id()))?.to_vec())),
+            None => None,
+        };
+        let times: &[f64] = time.as_ref().map_or(&[], |t| &t.1);
+        // Arrays in a fixed order (the map's own is not), so the member's bytes are reproducible.
+        let mut arrays: Vec<(&ArrayType, &DataArray)> = c.arrays.iter().filter(|(k, _)| **k != ArrayType::TimeArray).collect();
+        arrays.sort_by_key(|(k, _)| format!("{k:?}"));
+        if arrays.is_empty() {
+            for i in 0..times.len().max(1) {
+                rows.push(&trace, time.as_ref().map(|t| &t.0), None, times.get(i).copied(), Value::None);
+            }
+        }
+        for (kind, a) in arrays {
+            let columns = ArrayColumns::of(a)?;
+            let values = Values::of(a).with_context(|| format!("device trace {:?}: {kind:?}", c.id()))?;
+            for i in 0..times.len().max(values.len()).max(1) {
+                rows.push(&trace, time.as_ref().map(|t| &t.0), Some((kind, &columns)), times.get(i).copied(), values.get(i));
             }
         }
     }
-    let names = ["trace", "source", "array", "array_accession", "unit", "unit_accession", "value_type"];
-    let mut fields: Vec<Field> = names.iter().map(|n| Field::new(*n, DataType::Utf8, *n != "trace" && *n != "array")).collect();
-    fields.push(Field::new("time", DataType::Float64, true));
-    fields.push(Field::new("value", DataType::Float64, true));
-    fields.push(Field::new("parameters", DataType::Utf8, false));
-    let mut arrays: Vec<ArrayRef> = cols.iter().map(|c| Arc::new(StringArray::from(c.clone())) as ArrayRef).collect();
-    arrays.push(Arc::new(Float64Array::from(times)));
-    arrays.push(Arc::new(Float64Array::from(values)));
-    arrays.push(Arc::new(StringArray::from(parameters)));
-    let schema = Arc::new(Schema::new(fields));
-    let batch = RecordBatch::try_new(schema.clone(), arrays)?;
-    write(schema, &[batch]).map(Some)
+    rows.write().map(Some)
 }
 
-/// The member `bytes` with the rows whose time lies in `window` (minutes, both ends included):
-/// `--rt` on an archive cuts these traces as it cuts the chromatograms.
-pub fn cut(bytes: &[u8], (lo, hi): (f64, f64)) -> Result<Vec<u8>> {
-    let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(bytes))?;
-    let schema = reader.schema().clone();
-    let mut kept = Vec::new();
-    for batch in reader.build()? {
-        let batch = batch?;
-        let time = batch.column_by_name("time").and_then(|c| c.as_any().downcast_ref::<Float64Array>().cloned()).ok_or_else(|| anyhow!("{MEMBER}: no time column"))?;
-        let keep: arrow::array::BooleanArray = (0..time.len()).map(|i| Some(time.is_valid(i) && time.value(i) >= lo && time.value(i) <= hi)).collect();
-        kept.push(arrow::compute::filter_record_batch(&batch, &keep)?);
+/// A trace's own columns.
+struct TraceColumns {
+    ordinal: u32,
+    id: String,
+    source: Option<String>,
+    polarity: Option<i8>,
+    ms_level: Option<u8>,
+    parameters: String,
+}
+
+/// An array's columns: its data type, unit, parameters (JSON) and data processing.
+struct ArrayColumns {
+    dtype: Option<String>,
+    unit: Option<(String, String)>,
+    parameters: Option<String>,
+    processing: Option<String>,
+}
+
+impl ArrayColumns {
+    fn of(a: &DataArray) -> Result<Self> {
+        let params: Vec<Param> = a.params.as_deref().into_iter().flatten().cloned().map(demoted).collect();
+        Ok(Self {
+            dtype: a.dtype.curie().map(|k| k.to_string()),
+            unit: a.unit.to_curie().map(|k| (a.unit.for_param().1.to_string(), k.to_string())),
+            parameters: (!params.is_empty()).then(|| serde_json::to_string(&params)).transpose()?,
+            processing: a.data_processing_reference().map(str::to_string),
+        })
     }
-    write(schema, &kept)
+}
+
+/// An array's values in the column that holds them exactly.
+enum Values {
+    Float(Vec<f64>),
+    Int(Vec<i64>),
+}
+
+#[derive(Clone, Copy)]
+enum Value {
+    None,
+    Float(f64),
+    Int(i64),
+}
+
+impl Values {
+    fn of(a: &DataArray) -> Result<Self> {
+        Ok(match a.dtype {
+            BinaryDataArrayType::Int32 | BinaryDataArrayType::Int64 => Self::Int(a.to_i64().map_err(|e| anyhow!("{e}"))?.to_vec()),
+            _ => Self::Float(a.to_f64().map_err(|e| anyhow!("{e}"))?.to_vec()),
+        })
+    }
+    fn len(&self) -> usize {
+        match self {
+            Self::Float(v) => v.len(),
+            Self::Int(v) => v.len(),
+        }
+    }
+    fn get(&self, i: usize) -> Value {
+        match self {
+            Self::Float(v) => v.get(i).map_or(Value::None, |x| Value::Float(*x)),
+            Self::Int(v) => v.get(i).map_or(Value::None, |x| Value::Int(*x)),
+        }
+    }
+}
+
+/// An obsolete term without replacement as a user parameter (census 2026-12-03, `cv_terms_exist`),
+/// as every other serializer writes it.
+fn demoted(mut p: Param) -> Param {
+    if p.curie().is_some_and(|c| mzpeak_prototyping::param::obsolete_term(&c).is_some()) {
+        let c = p.curie().unwrap();
+        match mzpeak_prototyping::param::obsolete_term(&c).flatten() {
+            Some((term, name)) => {
+                p.controlled_vocabulary = Some(term.controlled_vocabulary);
+                p.accession = Some(term.accession);
+                p.name = name.into();
+            }
+            None => {
+                p.controlled_vocabulary = None;
+                p.accession = None;
+            }
+        }
+    }
+    p
+}
+
+#[derive(Default)]
+struct Rows {
+    ordinal: Vec<u32>,
+    text: [Vec<Option<String>>; 15],
+    polarity: Vec<Option<i8>>,
+    ms_level: Vec<Option<u8>>,
+    time: Vec<Option<f64>>,
+    value: Vec<Option<f64>>,
+    value_int: Vec<Option<i64>>,
+}
+
+/// The text columns, in [`Rows::text`]'s order.
+const TEXT: [&str; 15] = [
+    "trace", "source", "parameters", "array", "array_accession", "array_parameters", "array_processing", "unit",
+    "unit_accession", "value_type", "time_type", "time_unit_accession", "time_parameters", "time_processing", "",
+];
+
+impl Rows {
+    fn push(&mut self, t: &TraceColumns, time: Option<&ArrayColumns>, array: Option<(&ArrayType, &ArrayColumns)>, at: Option<f64>, value: Value) {
+        self.ordinal.push(t.ordinal);
+        self.polarity.push(t.polarity);
+        self.ms_level.push(t.ms_level);
+        let (name, accession) = match array.map(|a| a.0) {
+            Some(ArrayType::NonStandardDataArray { name }) => (Some(name.to_string()), None),
+            Some(k) => {
+                let p = k.as_param(None);
+                (Some(p.name.to_string()), p.curie().map(|k| k.to_string()))
+            }
+            None => (None, None),
+        };
+        let a = array.map(|a| a.1);
+        let row: [Option<String>; 15] = [
+            Some(t.id.clone()),
+            t.source.clone(),
+            Some(t.parameters.clone()),
+            name,
+            accession,
+            a.and_then(|a| a.parameters.clone()),
+            a.and_then(|a| a.processing.clone()),
+            a.and_then(|a| a.unit.as_ref().map(|u| u.0.clone())),
+            a.and_then(|a| a.unit.as_ref().map(|u| u.1.clone())),
+            a.and_then(|a| a.dtype.clone()),
+            time.and_then(|t| t.dtype.clone()).or_else(|| time.map(|_| String::new())),
+            time.and_then(|t| t.unit.as_ref().map(|u| u.1.clone())),
+            time.and_then(|t| t.parameters.clone()),
+            time.and_then(|t| t.processing.clone()),
+            None,
+        ];
+        for (col, v) in self.text.iter_mut().zip(row) {
+            col.push(v);
+        }
+        self.time.push(at);
+        let (f, i) = match value {
+            Value::None => (None, None),
+            Value::Float(x) => (Some(x), None),
+            Value::Int(x) => (None, Some(x)),
+        };
+        self.value.push(f);
+        self.value_int.push(i);
+    }
+
+    fn write(self) -> Result<Vec<u8>> {
+        let mut fields = vec![Field::new("trace_index", DataType::UInt32, false)];
+        let mut arrays: Vec<ArrayRef> = vec![Arc::new(arrow::array::UInt32Array::from(self.ordinal))];
+        for (name, col) in TEXT.iter().zip(self.text).take(14) {
+            fields.push(Field::new(*name, DataType::Utf8, !matches!(*name, "trace" | "parameters")));
+            arrays.push(Arc::new(StringArray::from(col)));
+        }
+        fields.push(Field::new("polarity", DataType::Int8, true));
+        arrays.push(Arc::new(arrow::array::Int8Array::from(self.polarity)));
+        fields.push(Field::new("ms_level", DataType::UInt8, true));
+        arrays.push(Arc::new(arrow::array::UInt8Array::from(self.ms_level)));
+        fields.push(Field::new("time", DataType::Float64, true));
+        arrays.push(Arc::new(Float64Array::from(self.time)));
+        fields.push(Field::new("value", DataType::Float64, true));
+        arrays.push(Arc::new(Float64Array::from(self.value)));
+        fields.push(Field::new("value_int", DataType::Int64, true));
+        arrays.push(Arc::new(arrow::array::Int64Array::from(self.value_int)));
+        let schema = Arc::new(Schema::new(fields));
+        let batch = RecordBatch::try_new(schema.clone(), arrays)?;
+        write(schema, &[batch])
+    }
+}
+
+/// The member `bytes` cut to `window` (minutes, both ends included) as `--rt` cuts a chromatogram
+/// ([`crate::cut_chromatogram_to_window`]): a trace keeps the points inside, none if none is, and
+/// all of them when it has no times.
+pub fn cut(bytes: &[u8], window: (f64, f64)) -> Result<Vec<u8>> {
+    let mut traces = read_bytes(bytes.to_vec())?;
+    for c in traces.iter_mut() {
+        crate::cut_chromatogram_to_window(c, window);
+    }
+    // Read back, a trace carries the generic type term again, which `build` leaves out.
+    Ok(build(&traces)?.expect("a member holds at least one trace"))
 }
 
 fn write(schema: Arc<Schema>, batches: &[RecordBatch]) -> Result<Vec<u8>> {
@@ -177,87 +355,246 @@ fn write(schema: Arc<Schema>, batches: &[RecordBatch]) -> Result<Vec<u8>> {
 /// The traces [`MEMBER`] of the archive at `path` holds, as chromatograms typed MS:1000625; none
 /// when the archive has no such member.
 pub fn read(path: &Path) -> Result<Vec<Chromatogram>> {
-    let mut bytes = Vec::new();
-    if path.is_dir() {
+    let bytes = if path.is_dir() {
         let member = path.join(MEMBER);
         if !member.is_file() {
             return Ok(Vec::new());
         }
-        bytes = std::fs::read(member)?;
+        std::fs::read(member)?
     } else {
         let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
+        let mut bytes = Vec::new();
         match zip.by_name(MEMBER) {
             Ok(mut m) => m.read_to_end(&mut bytes)?,
             Err(zip::result::ZipError::FileNotFound) => return Ok(Vec::new()),
             Err(e) => return Err(e.into()),
         };
-    }
-    let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes))?.build()?;
-    let mut out: Vec<Chromatogram> = Vec::new();
-    // (trace, array) → time, values, while that run of rows lasts.
-    let mut open: Option<(String, String, Option<String>, Option<String>, Option<String>, String, Vec<f64>, Vec<f64>)> = None;
-    let mut traces: Vec<(String, String, Vec<(String, Option<String>, Option<String>, Option<String>, Vec<f64>, Vec<f64>)>)> = Vec::new();
-    let flush = |open: &mut Option<(String, String, Option<String>, Option<String>, Option<String>, String, Vec<f64>, Vec<f64>)>,
-                 traces: &mut Vec<(String, String, Vec<(String, Option<String>, Option<String>, Option<String>, Vec<f64>, Vec<f64>)>)>| {
-        if let Some((trace, array, acc, unit, dtype, params, t, v)) = open.take() {
-            match traces.last_mut() {
-                Some((id, _, arrays)) if *id == trace => arrays.push((array, acc, unit, dtype, t, v)),
-                _ => traces.push((trace, params, vec![(array, acc, unit, dtype, t, v)])),
-            }
-        }
+        bytes
     };
+    read_bytes(bytes)
+}
+
+/// One array of a trace as read: its row's columns and its points.
+struct ReadArray {
+    name: Option<String>,
+    accession: Option<String>,
+    columns: [Option<String>; 6],
+    times: Vec<f64>,
+    floats: Vec<f64>,
+    ints: Vec<i64>,
+}
+
+fn read_bytes(bytes: Vec<u8>) -> Result<Vec<Chromatogram>> {
+    let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes))?.build()?;
+    // Per trace (by `trace_index`): its first row's description and its arrays in row order.
+    let mut traces: Vec<(u32, ChromatogramDescription, [Option<String>; 4], Vec<ReadArray>)> = Vec::new();
     for batch in reader {
         let batch = batch?;
-        let s = |n: &str| batch.column_by_name(n).and_then(|c| c.as_any().downcast_ref::<StringArray>().cloned()).ok_or_else(|| anyhow!("{MEMBER}: no string column {n}"));
-        let f = |n: &str| batch.column_by_name(n).and_then(|c| c.as_any().downcast_ref::<Float64Array>().cloned()).ok_or_else(|| anyhow!("{MEMBER}: no float column {n}"));
-        let (trace, array, acc, unit, dtype, params) = (s("trace")?, s("array")?, s("array_accession")?, s("unit_accession")?, s("value_type")?, s("parameters")?);
-        let (time, value) = (f("time")?, f("value")?);
+        let col = |n: &str| batch.column_by_name(n).ok_or_else(|| anyhow!("{MEMBER}: no column {n}"));
+        let text = |n: &str| -> Result<StringArray> {
+            col(n)?.as_any().downcast_ref::<StringArray>().cloned().ok_or_else(|| anyhow!("{MEMBER}: {n} is not text"))
+        };
+        let ordinal = arrow::compute::cast(col("trace_index")?, &DataType::UInt32)?;
+        let ordinal = ordinal.as_any().downcast_ref::<arrow::array::UInt32Array>().unwrap().clone();
+        let texts: Vec<StringArray> = TEXT[..14].iter().map(|n| text(n)).collect::<Result<_>>()?;
+        let polarity = arrow::compute::cast(col("polarity")?, &DataType::Int8)?;
+        let polarity = polarity.as_any().downcast_ref::<arrow::array::Int8Array>().unwrap().clone();
+        let ms_level = arrow::compute::cast(col("ms_level")?, &DataType::UInt8)?;
+        let ms_level = ms_level.as_any().downcast_ref::<arrow::array::UInt8Array>().unwrap().clone();
+        let float = |n: &str| -> Result<Float64Array> { Ok(col(n)?.as_any().downcast_ref::<Float64Array>().cloned().ok_or_else(|| anyhow!("{MEMBER}: {n}"))?) };
+        let (time, value) = (float("time")?, float("value")?);
+        let value_int = col("value_int")?.as_any().downcast_ref::<arrow::array::Int64Array>().cloned().ok_or_else(|| anyhow!("{MEMBER}: value_int"))?;
         let opt = |a: &StringArray, i: usize| (!a.is_null(i)).then(|| a.value(i).to_string());
         for i in 0..batch.num_rows() {
-            let same = open.as_ref().is_some_and(|o| o.0 == trace.value(i) && o.1 == array.value(i));
-            if !same {
-                flush(&mut open, &mut traces);
-                open = Some((trace.value(i).into(), array.value(i).into(), opt(&acc, i), opt(&unit, i), opt(&dtype, i), params.value(i).into(), Vec::new(), Vec::new()));
+            let t = ordinal.value(i);
+            if traces.last().is_none_or(|(o, ..)| *o != t) {
+                let mut descr = ChromatogramDescription { id: texts[0].value(i).to_string(), ..Default::default() };
+                descr.add_param(Param::builder().name("chromatogram").curie(mzdata::curie!(MS:1000625)).build());
+                let params: Vec<Param> = serde_json::from_str(texts[2].value(i)).with_context(|| format!("{MEMBER}: parameters of {:?}", descr.id))?;
+                descr.params.extend(params);
+                descr.polarity = match (!polarity.is_null(i)).then(|| polarity.value(i)) {
+                    Some(1) => mzdata::spectrum::ScanPolarity::Positive,
+                    Some(-1) => mzdata::spectrum::ScanPolarity::Negative,
+                    _ => mzdata::spectrum::ScanPolarity::Unknown,
+                };
+                descr.ms_level = (!ms_level.is_null(i)).then(|| ms_level.value(i));
+                traces.push((t, descr, [opt(&texts[10], i), opt(&texts[11], i), opt(&texts[12], i), opt(&texts[13], i)], Vec::new()));
             }
-            let o = open.as_mut().unwrap();
+            let arrays = &mut traces.last_mut().unwrap().3;
+            let (name, accession) = (opt(&texts[3], i), opt(&texts[4], i));
+            if arrays.last().is_none_or(|a| a.name != name || a.accession != accession) {
+                arrays.push(ReadArray {
+                    name,
+                    accession,
+                    columns: [opt(&texts[5], i), opt(&texts[6], i), opt(&texts[7], i), opt(&texts[8], i), opt(&texts[9], i), None],
+                    times: Vec::new(),
+                    floats: Vec::new(),
+                    ints: Vec::new(),
+                });
+            }
+            let a = arrays.last_mut().unwrap();
             if !time.is_null(i) {
-                o.6.push(time.value(i));
+                a.times.push(time.value(i));
             }
             if !value.is_null(i) {
-                o.7.push(value.value(i));
+                a.floats.push(value.value(i));
+            }
+            if !value_int.is_null(i) {
+                a.ints.push(value_int.value(i));
             }
         }
     }
-    flush(&mut open, &mut traces);
-    for (id, params, arrays) in traces {
-        let mut descr = ChromatogramDescription { id, ..Default::default() };
-        descr.add_param(Param::builder().name("chromatogram").curie(mzdata::curie!(MS:1000625)).build());
-        let params: Vec<Param> = serde_json::from_str(&params).with_context(|| format!("{MEMBER}: parameters of {:?}", descr.id))?;
-        descr.params.extend(params);
+    let mut out = Vec::with_capacity(traces.len());
+    for (_, descr, [time_type, time_unit, time_params, time_processing], arrays) in traces {
         let mut map = BinaryArrayMap::new();
-        let mut time_set = false;
-        for (name, acc, unit, dtype, t, v) in arrays {
-            if !time_set {
-                let mut time = DataArray::wrap(&ArrayType::TimeArray, BinaryDataArrayType::Float64, Vec::new());
-                time.update_buffer(&t).map_err(|e| anyhow!("{e}"))?;
-                time.unit = Unit::Minute;
-                map.add(time);
-                time_set = true;
-            }
-            let kind = acc.as_deref().and_then(|a| a.parse().ok()).and_then(ArrayType::from_accession).unwrap_or_else(|| ArrayType::nonstandard(&name));
-            let dtype = dtype.as_deref().and_then(|a| a.parse().ok()).and_then(BinaryDataArrayType::from_accession).unwrap_or(BinaryDataArrayType::Float64);
-            let bytes: Vec<u8> = match dtype {
-                BinaryDataArrayType::Float32 => v.iter().flat_map(|x| (*x as f32).to_ne_bytes()).collect(),
-                BinaryDataArrayType::Int32 => v.iter().flat_map(|x| (*x as i32).to_ne_bytes()).collect(),
-                BinaryDataArrayType::Int64 => v.iter().flat_map(|x| (*x as i64).to_ne_bytes()).collect(),
-                _ => v.iter().flat_map(|x| x.to_ne_bytes()).collect(),
-            };
-            let dtype = if matches!(dtype, BinaryDataArrayType::Float32 | BinaryDataArrayType::Int32 | BinaryDataArrayType::Int64) { dtype } else { BinaryDataArrayType::Float64 };
-            let mut a = DataArray::wrap(&kind, dtype, bytes);
-            a.unit = unit.as_deref().and_then(|u| u.parse().ok()).map_or(Unit::Unknown, |k| Unit::from_curie(&k));
-            map.add(a);
+        if let Some(dtype) = time_type {
+            let times = arrays.first().map(|a| a.times.clone()).unwrap_or_default();
+            let dtype = dtype.parse().ok().and_then(BinaryDataArrayType::from_accession).unwrap_or(BinaryDataArrayType::Float64);
+            let mut t = encoded(&ArrayType::TimeArray, dtype, &times, &[])?;
+            t.unit = time_unit.as_deref().and_then(|u| u.parse().ok()).map_or(Unit::Minute, |k| Unit::from_curie(&k));
+            restore(&mut t, time_params.as_deref(), time_processing)?;
+            map.add(t);
+        }
+        for a in arrays {
+            let Some(name) = a.name else { continue };
+            let kind = a.accession.as_deref().and_then(|k| k.parse().ok()).and_then(ArrayType::from_accession).unwrap_or_else(|| ArrayType::nonstandard(&name));
+            let [params, processing, _, unit, dtype, _] = a.columns;
+            let dtype = dtype.as_deref().and_then(|k| k.parse().ok()).and_then(BinaryDataArrayType::from_accession).unwrap_or(BinaryDataArrayType::Float64);
+            let mut array = encoded(&kind, dtype, &a.floats, &a.ints)?;
+            array.unit = unit.as_deref().and_then(|u| u.parse().ok()).map_or(Unit::Unknown, |k| Unit::from_curie(&k));
+            restore(&mut array, params.as_deref(), processing)?;
+            map.add(array);
         }
         out.push(Chromatogram::new(descr, map));
     }
     Ok(out)
+}
+
+/// An array of `dtype` holding `floats` (a float type) or `ints` (an integer type).
+fn encoded(kind: &ArrayType, dtype: BinaryDataArrayType, floats: &[f64], ints: &[i64]) -> Result<DataArray> {
+    let bytes: Vec<u8> = match dtype {
+        BinaryDataArrayType::Float32 => floats.iter().flat_map(|x| (*x as f32).to_ne_bytes()).collect(),
+        BinaryDataArrayType::Int32 => ints.iter().map(|x| i32::try_from(*x).map(i32::to_ne_bytes)).collect::<std::result::Result<Vec<_>, _>>()?.concat(),
+        BinaryDataArrayType::Int64 => ints.iter().flat_map(|x| x.to_ne_bytes()).collect(),
+        _ => floats.iter().flat_map(|x| x.to_ne_bytes()).collect(),
+    };
+    let dtype = match dtype {
+        BinaryDataArrayType::Float32 | BinaryDataArrayType::Int32 | BinaryDataArrayType::Int64 => dtype,
+        _ => BinaryDataArrayType::Float64,
+    };
+    Ok(DataArray::wrap(kind, dtype, bytes))
+}
+
+/// An array's own parameters (JSON) and data processing, as stored.
+fn restore(a: &mut DataArray, params: Option<&str>, processing: Option<String>) -> Result<()> {
+    if let Some(params) = params {
+        let params: Vec<Param> = serde_json::from_str(params).with_context(|| format!("{MEMBER}: array parameters"))?;
+        a.params = Some(Box::new(params));
+    }
+    a.set_data_processing_reference(processing.map(Into::into));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn array(kind: ArrayType, dtype: BinaryDataArrayType, bytes: Vec<u8>, unit: Unit) -> DataArray {
+        let mut a = DataArray::wrap(&kind, dtype, bytes);
+        a.unit = unit;
+        a
+    }
+
+    fn trace(id: &str, times: &[f64], values: Option<DataArray>) -> Chromatogram {
+        let mut arrays = BinaryArrayMap::new();
+        arrays.add(array(ArrayType::TimeArray, BinaryDataArrayType::Float64, times.iter().flat_map(|t| t.to_ne_bytes()).collect(), Unit::Minute));
+        if let Some(v) = values {
+            arrays.add(v);
+        }
+        let mut descr = ChromatogramDescription { id: id.to_string(), ..Default::default() };
+        descr.add_param(Param::builder().name("Instrument").value("pump").build());
+        Chromatogram::new(descr, arrays)
+    }
+
+    fn floats(values: &[f32]) -> DataArray {
+        array(ArrayType::nonstandard("Valve A Angle"), BinaryDataArrayType::Float32, values.iter().flat_map(|v| v.to_ne_bytes()).collect(), Unit::Unknown)
+    }
+
+    fn back(traces: &[Chromatogram]) -> Vec<Chromatogram> {
+        read_bytes(build(traces).unwrap().unwrap()).unwrap()
+    }
+
+    fn points(c: &Chromatogram, kind: &ArrayType) -> (Vec<f64>, Vec<f64>) {
+        (c.arrays.get(&ArrayType::TimeArray).unwrap().to_f64().unwrap().to_vec(), c.arrays.get(kind).unwrap().to_f64().unwrap().to_vec())
+    }
+
+    /// Review 2026-12-03 (Codex, PXD078573 `Valve T Angle`): a trace with no point keeps its row,
+    /// and comes back as an empty chromatogram with its arrays and parameters.
+    #[test]
+    fn a_trace_without_points_is_kept() {
+        let got = back(&[trace("Valve T Angle", &[], Some(floats(&[])))]);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].id(), "Valve T Angle");
+        assert_eq!(points(&got[0], &ArrayType::nonstandard("Valve A Angle")), (vec![], vec![]));
+        assert!(got[0].params().iter().any(|p| p.name == "Instrument"));
+    }
+
+    /// Two traces with one id (two HyStar sources with one description) stay two traces, each with
+    /// its own points, in their order.
+    #[test]
+    fn traces_sharing_an_id_stay_apart() {
+        let got = back(&[trace("Valve A Angle", &[1.0, 2.0], Some(floats(&[10.0, 20.0]))), trace("Valve A Angle", &[3.0], Some(floats(&[30.0])))]);
+        let kind = ArrayType::nonstandard("Valve A Angle");
+        assert_eq!(got.iter().map(|c| points(c, &kind)).collect::<Vec<_>>(), [(vec![1.0, 2.0], vec![10.0, 20.0]), (vec![3.0], vec![30.0])]);
+    }
+
+    /// An array's parameters and data processing, the time array's 32-bit type, and the trace's
+    /// polarity and MS level come back; 64-bit integers beyond 2^53 exactly.
+    #[test]
+    fn array_metadata_polarity_and_integers_round_trip() {
+        let big = [(1i64 << 53) + 1, -7];
+        let mut ints = array(ArrayType::IntensityArray, BinaryDataArrayType::Int64, big.iter().flat_map(|v| v.to_ne_bytes()).collect(), Unit::DetectorCounts);
+        ints.params = Some(Box::new(vec![Param::builder().name("vendor note").value("x").build()]));
+        ints.set_data_processing_reference(Some("smooth1".into()));
+        let mut c = trace("counts", &[], Some(ints));
+        let time = array(ArrayType::TimeArray, BinaryDataArrayType::Float32, [0.5f32, 1.5].iter().flat_map(|t| t.to_ne_bytes()).collect(), Unit::Minute);
+        c.arrays.add(time);
+        c.description_mut().polarity = mzdata::spectrum::ScanPolarity::Negative;
+        c.description_mut().ms_level = Some(1);
+        let got = back(&[c]);
+        let a = got[0].arrays.get(&ArrayType::IntensityArray).unwrap();
+        assert_eq!((a.dtype, a.to_i64().unwrap().to_vec()), (BinaryDataArrayType::Int64, big.to_vec()));
+        assert_eq!(a.data_processing_reference(), Some("smooth1"));
+        assert_eq!(a.params.as_ref().unwrap()[0].name, "vendor note");
+        assert_eq!(a.unit, Unit::DetectorCounts);
+        let t = got[0].arrays.get(&ArrayType::TimeArray).unwrap();
+        assert_eq!((t.dtype, t.to_f64().unwrap().to_vec()), (BinaryDataArrayType::Float32, vec![0.5, 1.5]));
+        assert_eq!((got[0].description().polarity, got[0].description().ms_level), (mzdata::spectrum::ScanPolarity::Negative, Some(1)));
+    }
+
+    /// `--rt` keeps a trace whose points all fall outside the window, with none, and one without
+    /// times whole, as it does a chromatogram.
+    #[test]
+    fn a_cut_keeps_empty_and_timeless_traces() {
+        let outside = trace("Valve I Angle", &[0.132, 2.846], Some(floats(&[1.0, 2.0])));
+        let mut timeless = trace("timeless", &[], Some(floats(&[5.0, 6.0])));
+        timeless.arrays.byte_buffer_map.remove(&ArrayType::TimeArray);
+        let bytes = build(&[outside, timeless]).unwrap().unwrap();
+        let got = read_bytes(cut(&bytes, (1.0, 2.0)).unwrap()).unwrap();
+        let kind = ArrayType::nonstandard("Valve A Angle");
+        assert_eq!(got.len(), 2);
+        assert_eq!(points(&got[0], &kind), (vec![], vec![]));
+        assert!(got[1].arrays.get(&ArrayType::TimeArray).is_none());
+        assert_eq!(got[1].arrays.get(&kind).unwrap().to_f64().unwrap().to_vec(), [5.0, 6.0]);
+    }
+
+    /// An obsolete term without replacement in a trace's parameters is a user parameter there too.
+    #[test]
+    fn obsolete_terms_in_a_trace_are_user_parameters() {
+        let mut c = trace("t", &[1.0], Some(floats(&[1.0])));
+        c.description_mut().add_param(Param::builder().name("wavelength").curie(mzdata::curie!(MS:1000843)).value(337).build());
+        let got = back(&[c]);
+        let p = got[0].params().iter().find(|p| p.name == "wavelength").unwrap();
+        assert!(p.curie().is_none());
+    }
 }

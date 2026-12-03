@@ -108,12 +108,15 @@ pub struct Captured {
     by_position: BTreeMap<usize, (String, Vec<Window>)>,
     selected_ions: BTreeMap<usize, (String, Vec<(usize, Vec<SelectedIon>)>)>,
     precursor_windows: BTreeMap<usize, (String, Vec<(usize, mzdata::Param)>)>,
-    /// A precursor spectrum's MS level, as ProteoWizard states it in the isolation window.
-    precursor_levels: BTreeMap<usize, (String, Vec<(usize, u8)>)>,
     damaged_chromatograms: bool,
-    /// Whether a `<scan>` names a spectrum (`spectrumRef`, as ProteoWizard writes the frames of a
-    /// combined timsTOF spectrum): the archive lane then tells local ids from external ones.
+    /// Whether a `<scan>` names a spectrum (`spectrumRef`, in any attribute order; ProteoWizard
+    /// names the frames of a combined timsTOF spectrum so): the archive lane then tells local ids
+    /// from external ones.
     pub scan_references: bool,
+    /// The scans that name an external spectrum the schema's way, `sourceFileRef` with
+    /// `externalSpectrumID` (which mzdata's reader does not read), by spectrum position:
+    /// (scan ordinal, source file id, native id).
+    external_scans: BTreeMap<usize, (String, Vec<(usize, String, String)>)>,
     chromatogram_ions: BTreeMap<String, Vec<SelectedIon>>,
     chromatogram_windows: BTreeMap<String, Vec<mzdata::Param>>,
 }
@@ -185,27 +188,17 @@ impl Captured {
         Ok(())
     }
 
-    /// The MS level the source states for each precursor's spectrum of the spectrum at `position`
-    /// (a `ms level` userParam in its isolation window, which mzdata's reader drops), carried to the
-    /// archive writer's precursor `ms_level` column. The archive lane's alone: the mzML exports have
-    /// no column for it.
-    pub fn attach_precursor_levels(
-        &mut self,
-        position: usize,
-        spectrum: &mut mzdata::spectrum::SpectrumDescription,
-    ) -> Result<()> {
-        let Some((id, levels)) = self.precursor_levels.remove(&position) else {
-            return Ok(());
-        };
-        if id != spectrum.id {
-            bail!("spectrum {position} from the precursor level metadata has id {id:?}, got {:?}", spectrum.id);
+    pub fn has_external_scans(&self) -> bool {
+        !self.external_scans.is_empty()
+    }
+
+    /// The external spectra the scans of the spectrum at `position` name by `sourceFileRef` and
+    /// `externalSpectrumID`: (scan ordinal, source file id, native id).
+    pub fn take_external_scans(&mut self, position: usize, id: &str) -> Vec<(usize, String, String)> {
+        match self.external_scans.remove(&position) {
+            Some((stated, scans)) if stated == id => scans,
+            _ => Vec::new(),
         }
-        for (index, level) in levels {
-            if let Some(precursor) = spectrum.precursor.get_mut(index) {
-                precursor.activation.params.push(mzpeak_prototyping::param::carry_precursor_ms_level(level));
-            }
-        }
-        Ok(())
     }
 
     pub fn remaining_precursor_windows(&self) -> usize {
@@ -258,19 +251,19 @@ impl Captured {
 
 /// Capture product windows, precursor mobility terms and selected ions in one streamed XML pass.
 pub fn read(path: &Path, chromatograms: Option<&mzdata::io::OffsetIndex>) -> Result<Captured> {
+    // `spectrumRef` and `externalSpectrumID`: a scan's reference to another spectrum, which the
+    // pass reads in whatever attribute order the source writes it.
     let mentioned = crate::imaging::file_mentions(path, [
-        "productList", "selectedIonList", "MS:1004014", "MS:1004015", "MS:1004016", "<scan spectrumRef=",
+        "productList", "selectedIonList", "MS:1004014", "MS:1004015", "MS:1004016", "spectrumRef", "externalSpectrumID",
     ]).with_context(|| format!("reading {}", path.display()))?;
-    let scan_references = mentioned[5];
-    if !mentioned[..5].iter().any(|present| *present) {
-        return Ok(Captured { scan_references, ..Default::default() });
+    if !mentioned.into_iter().any(|present| present) {
+        return Ok(Captured::default());
     }
     let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut input = BufReader::new(file);
     let mut groups = BTreeMap::new();
     let (mut captured, damaged_chromatogram_list) = parse_xml(&mut input, &mut groups, false)?;
     captured.damaged_chromatograms = damaged_chromatogram_list;
-    captured.scan_references = scan_references;
     if let Some(index) = chromatograms.filter(|i| !i.is_empty())
         && (damaged_chromatogram_list || index.iter().any(|(key, _)| key.contains('\0')))
     {
@@ -323,6 +316,7 @@ fn parse_xml(
     let mut list: Option<(Vec<Window>, Open)> = None;
     let mut group: Option<String> = None;
     let mut next_precursor = 0;
+    let mut next_scan = 0;
     let mut precursor = None;
     let mut chromatogram: Option<String> = None;
     let mut chromatogram_open = false;
@@ -345,6 +339,7 @@ fn parse_xml(
                     b"spectrum" => {
                         spectrum = None;
                         next_precursor = 0;
+                        next_scan = 0;
                     }
                     b"precursor" => precursor = None,
                     b"selectedIon" => ions.extend(ion.take()),
@@ -418,15 +413,26 @@ fn parse_xml(
                     spectrum = None;
                 }
             }
+            b"scan" if spectrum.is_some() => {
+                out.scan_references |= value(&e, b"spectrumRef").is_some();
+                if let (Some(file), Some(native)) = (value(&e, b"sourceFileRef"), value(&e, b"externalSpectrumID")) {
+                    let (at, id) = spectrum.clone().expect("checked");
+                    out.external_scans.entry(at).or_insert_with(|| (id, Vec::new())).1.push((next_scan, file, native));
+                }
+                next_scan += 1;
+            }
             b"chromatogramList" if !empty => in_chromatograms = true,
             b"chromatogram" if chromatogram_open => return Ok((out, true)),
             b"chromatogram" if !empty => {
                 chromatogram_open = true;
                 chromatogram = value(&e, b"id");
             }
+            // mzdata makes no precursor of an empty `<precursor/>` (its empty-element handler has
+            // no case for it), so neither does the count: the next precursor's metadata would land
+            // on the one after it.
             b"precursor" if spectrum.is_some() || chromatogram.is_some() => {
                 precursor = (!empty).then_some(next_precursor);
-                next_precursor += 1;
+                next_precursor += usize::from(!empty);
             }
             b"selectedIon" if precursor.is_some() => {
                 if empty {
@@ -455,14 +461,6 @@ fn parse_xml(
                     vec![read_parameter(&e, name == b"cvParam")]
                 };
                 for p in params {
-                    if p.accession.is_none() && p.name == "ms level" && let Some((at, _)) = &spectrum {
-                        let level = p.value.as_i64().or_else(|| p.value.as_str().and_then(|s| s.trim().parse().ok()));
-                        if let Some(level) = level.and_then(|l| u8::try_from(l).ok()) {
-                            out.precursor_levels.entry(*at).or_insert_with(|| (id.clone(), Vec::new()))
-                                .1.push((precursor.expect("a precursor window is active"), level));
-                        }
-                        continue;
-                    }
                     if let Some(param) = precursor_window_param(p, id)? {
                         if let Some((at, _)) = &spectrum {
                             out.precursor_windows.entry(*at).or_insert_with(|| (id.clone(), Vec::new()))
@@ -936,6 +934,24 @@ mod tests {
         assert_eq!(w[2].parameters[0].value, "013");
         assert_eq!(w[2].parameters[1].accession.as_deref(), Some("CHMO:0000470"));
         assert_eq!(w[2].parameters[1].value, "&");
+    }
+
+    /// mzdata makes no precursor of an empty `<precursor/>`, so the selections of the next one
+    /// belong to its first precursor (review 2026-12-03, Vibe); and a `<scan>`'s `spectrumRef` and
+    /// `sourceFileRef` + `externalSpectrumID` are read in any attribute order.
+    #[test]
+    fn an_empty_precursor_takes_no_ordinal_and_scan_references_are_read() {
+        let doc = r#"<spectrumList><spectrum id="s"><scanList><scan instrumentConfigurationRef="IC1"
+  spectrumRef="frame=1 scan=2"/><scan externalSpectrumID="scan=9" sourceFileRef="sf1"/></scanList>
+<precursorList count="2"><precursor/><precursor><selectedIonList count="2">
+<selectedIon><cvParam accession="MS:1000744" name="selected ion m/z" value="400"/></selectedIon>
+<selectedIon><cvParam accession="MS:1000744" name="selected ion m/z" value="500"/></selectedIon>
+</selectedIonList></precursor></precursorList></spectrum></spectrumList>"#;
+        let mut captured = parse(doc.as_bytes()).unwrap();
+        assert!(captured.scan_references);
+        assert_eq!(captured.take_external_scans(0, "s"), [(1, "sf1".to_string(), "scan=9".to_string())]);
+        let (_, selections) = captured.selected_ions.remove(&0).unwrap();
+        assert_eq!(selections.iter().map(|(at, ions)| (*at, ions.len())).collect::<Vec<_>>(), [(0, 2)]);
     }
 
     #[test]

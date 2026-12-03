@@ -140,8 +140,19 @@ fn a_stated_precursor_level_is_written_for_an_unlinked_precursor() {
                 <cvParam cvRef="MS" accession="MS:1000827" name="isolation window target m/z" value="445.30000000000001""#,
             r#"<precursor>
               <isolationWindow>
-                <userParam name="ms level" value="2"/>
+                <userParam name="ms level" value="2.0" type="xsd:double"/>
                 <cvParam cvRef="MS" accession="MS:1000827" name="isolation window target m/z" value="445.30000000000001""#,
+        ),
+        (
+            r#"<cvParam cvRef="MS" accession="MS:1000045" name="collision energy" value="35" unitCvRef="UO" unitAccession="UO:0000266" unitName="electronvolt"/>
+              </activation>
+            </precursor>
+          "#,
+            r#"<cvParam cvRef="MS" accession="MS:1000045" name="collision energy" value="35" unitCvRef="UO" unitAccession="UO:0000266" unitName="electronvolt"/>
+                <userParam name="mzPeak precursor spectrum ms level" value="1"/>
+              </activation>
+            </precursor>
+          "#,
         ),
         (
             r#"<precursor spectrumRef="scan=19">
@@ -157,7 +168,7 @@ fn a_stated_precursor_level_is_written_for_an_unlinked_precursor() {
     let levels = strings(&archive, "spectra_metadata_precursors.parquet", "ms_level");
     let linked = strings(&archive, "spectra_metadata_precursors.parquet", "precursor_index");
     let unlinked: Vec<_> = levels.iter().zip(&linked).filter(|(_, l)| l.is_none()).map(|(m, _)| m.clone()).collect();
-    assert_eq!(unlinked, [Some("2".to_string()), Some("1".to_string())]);
+    assert_eq!(unlinked, [Some("2".to_string()), Some("1".to_string())], "a stated 2.0 is level 2");
     let names: Vec<_> = member(&archive, "spectra_metadata_precursors.parquet")
         .iter()
         .flat_map(|b| {
@@ -170,36 +181,59 @@ fn a_stated_precursor_level_is_written_for_an_unlinked_precursor() {
             }).collect::<Vec<_>>()
         })
         .collect();
-    assert!(!names.iter().any(|n| n.contains("ms level")), "the carried level is no parameter: {names:?}");
+    assert!(!names.iter().any(|n| n == "ms level"), "the stated level is no parameter: {names:?}");
+    // An input's own parameter of any name is kept, whatever the converter calls things inside.
+    assert!(names.iter().any(|n| n == "mzPeak precursor spectrum ms level"), "{names:?}");
+
+    // mzML → mzPeak → mzML → mzPeak: the export states each level where ProteoWizard does.
+    let mzml = dir.join("out.mzML");
+    run(&[archive.as_os_str(), "--to".as_ref(), "mzml".as_ref(), "-o".as_ref(), mzml.as_os_str(), "--force".as_ref()]);
+    assert_eq!(std::fs::read_to_string(&mzml).unwrap().matches(r#"name="ms level" value=""#).count() - 4, 2, "two isolation-window levels beside the four spectra's");
+    let again_dir = dir.join("again");
+    std::fs::create_dir_all(&again_dir).unwrap();
+    let again = convert(&mzml, &again_dir);
+    let levels: Vec<_> = strings(&again, "spectra_metadata_precursors.parquet", "ms_level").into_iter().flatten().collect();
+    assert_eq!(levels, ["2", "1"]);
 }
 
 /// A scan's `spectrumRef` naming a spectrum of the raw file, not of the mzML (ProteoWizard's
 /// combined timsTOF spectra), is written as a USI of an unpublished collection with the run's
-/// default source file: `frame=1 scan=229` → `nativeId:1,229` (USI 1.0 §3.6.4). An obsolete term
-/// without replacement (MS:1000095 `linear`) is a user parameter, on a scan and in the instrument
-/// configuration alike.
+/// default source file, its native id spelled as that file's format defines (tiny1.yep: YEP,
+/// `scan=` → `scan:`), whatever the attribute order. The mzML export writes it the schema's way,
+/// `sourceFileRef` + `externalSpectrumID`, which the import reads back into the same USI. Without
+/// a default source file the reference is kept as the source spells it. An obsolete term without
+/// replacement (MS:1000095 `linear` on a scan, MS:1000843 `wavelength` in the instrument
+/// configuration, MS:1000498 `full scan` on the run) is a user parameter, and each is declared.
 #[test]
 fn external_scan_references_become_usis_and_obsolete_terms_user_parameters() {
     let dir = tmp("usi");
-    let input = edited_fixture(&dir, "tiny.pwiz.1.1.mzML", "in.mzML", &[
-        (r#"<scan instrumentConfigurationRef="LCQ_x0020_Deca">"#, r#"<scan spectrumRef="frame=1 scan=229" instrumentConfigurationRef="LCQ_x0020_Deca">
+    let edits = [
+        (r#"<scan instrumentConfigurationRef="LCQ_x0020_Deca">"#, r#"<scan instrumentConfigurationRef="LCQ_x0020_Deca"
+              spectrumRef="scan=229">
               <cvParam cvRef="MS" accession="MS:1000095" name="linear" value=""/>"#),
         (
             r#"<cvParam cvRef="MS" accession="MS:1000082" name="quadrupole ion trap" value=""/>"#,
             r#"<cvParam cvRef="MS" accession="MS:1000082" name="quadrupole ion trap" value=""/>
             <cvParam cvRef="MS" accession="MS:1000843" name="wavelength" value="337" unitCvRef="UO" unitAccession="UO:0000018" unitName="nanometer"/>"#,
         ),
-    ]);
+        (r#"<spectrumList count="4" defaultDataProcessingRef="pwiz_processing">"#, r#"<cvParam cvRef="MS" accession="MS:1000498" name="full scan" value=""/>
+      <spectrumList count="4" defaultDataProcessingRef="pwiz_processing">"#),
+    ];
+    let input = edited_fixture(&dir, "tiny.pwiz.1.1.mzML", "in.mzML", &edits);
     let archive = convert(&input, &dir);
+    let usi = "mzspec:USI000000:tiny1.yep:scan:229";
     // tiny's fourth scan (of its third `<scan>` element's spectrum) states no reference.
     let refs: Vec<String> = strings(&archive, "spectra_metadata_scans.parquet", "spectrum_reference").into_iter().flatten().collect();
-    assert_eq!(refs, vec!["mzspec:USI000000:tiny1.yep:nativeId:1,229"; 3]);
+    assert_eq!(refs, vec![usi; 3]);
     let md = index(&archive);
     let applied: Vec<&str> = md["metadata"]["transformations"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-    assert!(applied.contains(&"mzml:external-spectrum-reference-as-usi"), "{applied:?}");
+    for entry in ["mzml:external-spectrum-reference-as-usi", "obsolete-term-as-user-parameter:MS:1000095",
+        "obsolete-term-as-user-parameter:MS:1000498", "obsolete-term-as-user-parameter:MS:1000843"] {
+        assert!(applied.contains(&entry), "{entry}: {applied:?}");
+    }
 
-    let text = serde_json::to_string(&md).unwrap();
-    assert!(!text.contains("MS:1000843") && !text.contains("MS:1000095"), "no obsolete term in the index");
+    let text = serde_json::to_string(&md["metadata"]).unwrap();
+    assert!(!text.contains("\"accession\":\"MS:1000843\"") && !text.contains("\"accession\":\"MS:1000498\""), "no obsolete accession in the index");
     let wavelength = md["metadata"]["instrument_configuration_list"][0]["components"]
         .as_array()
         .unwrap()
@@ -218,7 +252,6 @@ fn external_scan_references_become_usis_and_obsolete_terms_user_parameters() {
             let acc = arrow::compute::cast(s.column_by_name("accession").unwrap(), &DataType::Utf8).unwrap();
             let names = arrow::compute::cast(s.column_by_name("name").unwrap(), &DataType::Utf8).unwrap();
             for j in 0..acc.len() {
-                assert_ne!(acc.as_string::<i32>().is_valid(j).then(|| acc.as_string::<i32>().value(j)), Some("MS:1000095"));
                 if names.as_string::<i32>().value(j) == "linear" {
                     assert!(acc.is_null(j), "linear is a user parameter");
                     linear += 1;
@@ -227,4 +260,52 @@ fn external_scan_references_become_usis_and_obsolete_terms_user_parameters() {
         }
     }
     assert_eq!(linear, refs.len(), "every scan keeps its scan law");
+
+    let mzml = dir.join("out.mzML");
+    run(&[archive.as_os_str(), "--to".as_ref(), "mzml".as_ref(), "-o".as_ref(), mzml.as_os_str(), "--force".as_ref()]);
+    let xml = std::fs::read_to_string(&mzml).unwrap();
+    assert_eq!(xml.matches(r#"sourceFileRef="tiny1.yep" externalSpectrumID="scan=229""#).count(), 3, "the schema's external reference");
+    assert!(!xml.contains("mzspec:"));
+    let again_dir = dir.join("again");
+    std::fs::create_dir_all(&again_dir).unwrap();
+    let again = convert(&mzml, &again_dir);
+    let back: Vec<String> = strings(&again, "spectra_metadata_scans.parquet", "spectrum_reference").into_iter().flatten().collect();
+    assert_eq!(back, vec![usi; 3], "read back into the same USI");
+
+    // No default source file: the reference stays as stated, nothing nulled.
+    let bare_dir = dir.join("bare");
+    std::fs::create_dir_all(&bare_dir).unwrap();
+    let mut no_default = edits.to_vec();
+    no_default.push((r#" defaultSourceFileRef="tiny1.yep""#, ""));
+    let bare = convert(&edited_fixture(&bare_dir, "tiny.pwiz.1.1.mzML", "in.mzML", &no_default), &bare_dir);
+    let refs: Vec<String> = strings(&bare, "spectra_metadata_scans.parquet", "spectrum_reference").into_iter().flatten().collect();
+    assert!(refs.len() == 3 && refs.iter().all(|r| r == "scan=229" || r == usi), "{refs:?}");
+}
+
+/// A chromatogram type mzdata's enum does not name (MS:1000810 ion current chromatogram) is the
+/// row's `chromatogram_type`, not null; an untyped chromatogram with a precursor and a product is a
+/// selected reaction monitoring chromatogram (MS:1001473), declared, the generic term not kept.
+#[test]
+fn unmapped_and_selection_typed_chromatograms_fill_the_type_column() {
+    let dir = tmp("types");
+    let input = edited_fixture(&dir, "tiny.pwiz.1.1.mzML", "in.mzML", &[
+        (
+            r#"<cvParam cvRef="MS" accession="MS:1000235" name="total ion current chromatogram" value=""/>"#,
+            r#"<cvParam cvRef="MS" accession="MS:1000810" name="ion current chromatogram" value=""/>"#,
+        ),
+        (
+            r#"<cvParam cvRef="MS" accession="MS:1000627" name="selected ion current chromatogram" value=""/>"#,
+            r#"<cvParam cvRef="MS" accession="MS:1000625" name="chromatogram" value=""/>"#,
+        ),
+    ]);
+    let archive = convert(&input, &dir);
+    let ids = strings(&archive, "chromatograms_metadata.parquet", "id");
+    let types = strings(&archive, "chromatograms_metadata.parquet", "chromatogram_type");
+    let of = |id: &str| types[ids.iter().position(|i| i.as_deref() == Some(id)).unwrap_or_else(|| panic!("no {id}: {ids:?}"))].clone();
+    assert_eq!(of("tic").as_deref(), Some("MS:1000810"));
+    assert_eq!(of("sic").as_deref(), Some("MS:1001473"));
+    assert!(types.iter().all(Option::is_some), "{ids:?} {types:?}");
+    let md = index(&archive);
+    let applied: Vec<&str> = md["metadata"]["transformations"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(applied.contains(&"chromatogram-type-from-selections"), "{applied:?}");
 }

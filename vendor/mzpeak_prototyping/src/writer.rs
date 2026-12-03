@@ -1212,6 +1212,13 @@ impl<
 
     implement_mz_metadata!();
 
+    /// The run metadata as the index will hold it, serialized now: the converter reads which
+    /// obsolete terms it rewrites ([`crate::param::take_obsolete_rewrites`]) before it declares
+    /// the archive's transformations.
+    pub fn wire_metadata_preview(&self) -> serde_json::Map<String, serde_json::Value> {
+        crate::writer::base::wire_run_metadata(&self.mz_metadata, &[])
+    }
+
     fn add_spectrum_array_metadata(&mut self) {
         let spectrum_array_index: ArrayIndex = self.spectrum_data_buffers.as_array_index();
         self.append_key_value_metadata(

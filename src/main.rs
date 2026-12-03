@@ -3357,6 +3357,7 @@ fn filter_mzpeak_to_mzml(input: &Path, output: &Path, opts: &filter::FilterOpts)
         log::warn!("{}: run metadata not read from the index ({e}); exported without", input.display());
         Default::default()
     });
+    let native_formats = NativeIdFormats::new(archived.file_description());
     let contents = archived.file_description().contents.clone();
     let scan_settings = archived.scan_settings().cloned().unwrap_or_default();
     // Read the standard product columns. An archive-to-archive rewrite separately retains
@@ -3532,6 +3533,7 @@ fn filter_mzpeak_to_mzml(input: &Path, output: &Path, opts: &filter::FilterOpts)
                     configurations.apply(spec.description_mut());
                     encode_source_file_ref(spec.description_mut());
                     unreferenced += drop_references_to(spec.description_mut(), &left_out);
+                    external_scan_references(spec.description_mut(), &native_formats);
                     if let Some(arrays) = spec.arrays.as_mut() {
                         strip_grid_axis(arrays);
                         inexact_intensities += widen_integer_intensities(arrays).map_err(|e| anyhow!("spectrum {i}: intensity array: {e}"))?;
@@ -3665,6 +3667,8 @@ fn filter_mzpeak_to_mzml(input: &Path, output: &Path, opts: &filter::FilterOpts)
         if let Some(window) = opts.rt {
             cut_chromatogram_to_window(&mut c, window);
         }
+        inexact_intensities +=
+            widen_integer_intensities(&mut c.arrays).map_err(|e| anyhow!("device trace {:?}: intensity array: {e}", c.id()))?;
         chroms.push(c);
     }
     if inexact_intensities > 0 {
@@ -4765,6 +4769,10 @@ fn convert_file_tof_grid(
     let mut ran_out = true;
     let mut thermo_windows = matches!(reader, MZReaderType::ThermoRaw(_))
         .then(|| thermo_isolation::UnstatedWidthGuard::open(read_path));
+    // A scan's reference to an external spectrum, as a USI, as on the standard lane ([`ExternalRefs`]).
+    let mut scan_refs = if matches!(reader, MZReaderType::MzML(_)) { mzml_products::read(read_path, None)? } else { Default::default() };
+    let external_refs = (scan_refs.scan_references || scan_refs.has_external_scans()).then(|| ExternalRefs::new(reader.get_index(), &writer));
+    let mut usi_written = 0usize;
     for mut entry in reader.iter() {
         if cap.is_some_and(|m| n >= m) {
             if let Some(a) = tdf_points.as_mut() {
@@ -4779,6 +4787,10 @@ fn convert_file_tof_grid(
         if let Some(r) = source_refs.as_mut() {
             r.check_spectrum(entry.description_mut());
             r.spectrum_processing(&mut entry);
+        }
+        if let Some(refs) = &external_refs {
+            let stated = scan_refs.take_external_scans(n, entry.id());
+            usi_written += refs.apply(entry.description_mut(), stated);
         }
         timed += usize::from(entry.description().acquisition.scans.iter().any(|sc| sc.start_time != 0.0));
         // The source's points, before the grid route re-shapes the arrays. What the route hands
@@ -4863,6 +4875,9 @@ fn convert_file_tof_grid(
     applied.extend(thermo_window_transformation(thermo_windows.as_ref()));
     if tdf_chord {
         declare(&mut applied, TDF_CHORD_TRANSFORMATION);
+    }
+    if usi_written > 0 {
+        declare(&mut applied, EXTERNAL_REFERENCE_USI);
     }
     if let Some(r) = &source_refs {
         r.warn(input);
@@ -6244,7 +6259,7 @@ fn convert_file(
     let mut products = if scan_lane { mzml_products::read(read_path, mzml_chromatogram_offsets(&reader))? } else { Default::default() };
     let product_parents = products.parent_indices(reader.get_index(), cap);
     // A scan's `spectrumRef` to a spectrum outside the source, as a USI ([`external_spectrum_usi`]).
-    let external_refs = products.scan_references.then(|| ExternalRefs::new(reader.get_index(), &writer));
+    let external_refs = (products.scan_references || products.has_external_scans()).then(|| ExternalRefs::new(reader.get_index(), &writer));
     let mut usi_written = 0usize;
     let mut ms1 = Ms1Chroms::default();
     // The fidelity block's source side: points and, for mzML and imzML (whose arrays arrive at
@@ -6385,9 +6400,9 @@ fn convert_file(
             source_tally.add_not_handed_over(a.observe(entry.id(), counted));
         }
         products.attach_precursor_metadata(n, entry.description_mut())?;
-        products.attach_precursor_levels(n, entry.description_mut())?;
         if let Some(refs) = &external_refs {
-            usi_written += refs.apply(entry.description_mut());
+            let stated = products.take_external_scans(n, entry.id());
+            usi_written += refs.apply(entry.description_mut(), stated);
         }
         let own_products = products.take(n, entry.id())?;
         writer.write_spectrum(&entry)?;
@@ -6671,65 +6686,188 @@ fn convert_file(
     finish_archive(writer, tmp_guard, output, input, vendor, Some(AuxInputs { images, sdrf }), &index_blocks, precision)
 }
 
+/// The `transformations` entry, followed by `:<accession>`, of an archive in which an obsolete
+/// PSI-MS term without replacement was written as a user parameter.
+const OBSOLETE_TERM_AS_USER_PARAMETER: &str = "obsolete-term-as-user-parameter";
+
 /// The `transformations` entry of an archive whose scans name external spectra by a USI.
 const EXTERNAL_REFERENCE_USI: &str = "mzml:external-spectrum-reference-as-usi";
 
-/// A scan's `spectrumRef` to a spectrum the source does not hold, written as a USI (spectra.md:
-/// "for *external* sources, a USI SHOULD be used. For unpublished collections, use `USI000000` as
-/// the collection identifier with the `id` of a source file"). ProteoWizard's combined timsTOF
-/// spectra (`Hela_QC_PASEF_…-combineIMS`) name each summed scan by the frame it came from,
-/// `frame=1 scan=229`, which no spectrum of the file is. A reference to a local spectrum is kept.
+/// A scan's reference to a spectrum the source does not hold, written as a USI (spectra.md: "for
+/// *external* sources, a USI SHOULD be used. For unpublished collections, use `USI000000` as the
+/// collection identifier with the `id` of a source file"). ProteoWizard's combined timsTOF spectra
+/// (`Hela_QC_PASEF_…-combineIMS`) name each summed scan by the frame it came from in `spectrumRef`,
+/// `frame=1 scan=229`, which no spectrum of the file is; the schema's own form is `sourceFileRef` +
+/// `externalSpectrumID`, which the export of such an archive writes and this reads back. A
+/// reference to a local spectrum is kept, and so is one no USI can be made of (no default source
+/// file, a native-id format this does not know, an id that is not that format's keys): nothing is
+/// lost, the archive just keeps the source's spelling.
 struct ExternalRefs {
     local: std::collections::HashSet<String>,
-    /// The run's default source file, the file the native ids are in; `None` when the source
-    /// states none in its list.
-    source_file: Option<String>,
+    /// The run's default source file, the file a `spectrumRef`'s native id is in.
+    default_file: Option<String>,
+    formats: NativeIdFormats,
 }
 
 impl ExternalRefs {
     fn new(index: &mzdata::io::OffsetIndex, target: &impl MSDataFileMetadata) -> Self {
-        let source_file = target
+        let formats = NativeIdFormats::new(target.file_description());
+        let default_file = target
             .run_description()
             .and_then(|r| r.default_source_file_id.clone())
-            .filter(|id| target.file_description().source_files.iter().any(|sf| &sf.id == id));
-        Self { local: index.iter().map(|(id, _)| id.to_string()).collect(), source_file }
+            .filter(|id| formats.files.contains_key(id));
+        Self { local: index.iter().map(|(id, _)| id.to_string()).collect(), default_file, formats }
     }
 
-    /// Rewrite the external references of `descr`'s scans; how many were written as a USI.
-    fn apply(&self, descr: &mut mzdata::spectrum::SpectrumDescription) -> usize {
+    /// Rewrite the external references of `descr`'s scans, `stated` the ones the source names by
+    /// `sourceFileRef` + `externalSpectrumID` ([`mzml_products::Captured::take_external_scans`]);
+    /// how many were written as a USI.
+    fn apply(&self, descr: &mut mzdata::spectrum::SpectrumDescription, stated: Vec<(usize, String, String)>) -> usize {
         let mut n = 0;
+        for (at, file, native) in stated {
+            let usi = self.formats.usi(&file, &native);
+            if let (Some(scan), Some(usi)) = (descr.acquisition.scans.get_mut(at), usi) {
+                if scan.spectrum_reference.is_none() {
+                    scan.spectrum_reference = Some(usi.into());
+                    n += 1;
+                }
+            }
+        }
+        let Some(file) = &self.default_file else { return n };
         for scan in descr.acquisition.scans.iter_mut() {
             let Some(id) = scan.spectrum_reference.as_deref() else { continue };
             if self.local.contains(id) || id.starts_with("mzspec:") {
                 continue;
             }
-            match &self.source_file {
-                Some(file) => {
-                    if let Some(usi) = external_spectrum_usi(file, id) {
-                        scan.spectrum_reference = Some(usi.into());
-                        n += 1;
-                    }
-                }
-                None => scan.spectrum_reference = None,
+            if let Some(usi) = self.formats.usi(file, id) {
+                scan.spectrum_reference = Some(usi.into());
+                n += 1;
             }
         }
         n
     }
 }
 
-/// The USI of spectrum `native_id` in `source_file` of an unpublished collection: `scan:<n>` for a
-/// bare scan number and the Thermo form with controller 0/1, otherwise the compact
-/// `nativeId:<v1>,<v2>,…` of the id's values in order (USI 1.0 §3.6.4: `frame=120 scan=475` →
-/// `nativeId:120,475`). `None` for an id that is not `key=integer` pairs.
-fn external_spectrum_usi(source_file: &str, native_id: &str) -> Option<String> {
-    let pairs: Vec<(&str, u64)> =
-        native_id.split_whitespace().map(|t| t.split_once('=').and_then(|(k, v)| Some((k, v.parse().ok()?)))).collect::<Option<_>>()?;
-    let index = match pairs.as_slice() {
-        [] => return None,
-        [("scan", n)] | [("controllerType", 0), ("controllerNumber", 1), ("scan", n)] => format!("scan:{n}"),
-        _ => format!("nativeId:{}", pairs.iter().map(|(_, v)| v.to_string()).collect::<Vec<_>>().join(",")),
-    };
-    Some(format!("mzspec:USI000000:{source_file}:{index}"))
+/// The native-id format of each source file (its child of MS:1000767), and the keys that format
+/// defines, in the order it defines them.
+struct NativeIdFormats {
+    files: std::collections::HashMap<String, Option<&'static [&'static str]>>,
+}
+
+impl NativeIdFormats {
+    fn new(files: &mzdata::meta::FileDescription) -> Self {
+        let files = files
+            .source_files
+            .iter()
+            .map(|sf| (sf.id.clone(), sf.id_format.iter().chain(sf.params()).filter_map(|p| p.curie()).find_map(native_id_keys)))
+            .collect();
+        Self { files }
+    }
+
+    /// The USI of spectrum `native` in source file `file` of an unpublished collection: the id's
+    /// values in the order its format defines its keys (USI 1.0 §3.6.4: `frame=120 scan=475` →
+    /// `nativeId:120,475`), `scan:<n>` for a format of the scan number alone and a Thermo scan of
+    /// controller 0/1. `None` when the file's format is not known or the id is not its keys.
+    fn usi(&self, file: &str, native: &str) -> Option<String> {
+        let keys = (*self.files.get(file)?)?;
+        let pairs: std::collections::HashMap<&str, u64> = native
+            .split_whitespace()
+            .map(|t| t.split_once('=').and_then(|(k, v)| Some((k, v.parse().ok()?))))
+            .collect::<Option<_>>()?;
+        if pairs.len() != keys.len() || !keys.iter().all(|k| pairs.contains_key(k)) {
+            return None;
+        }
+        let values: Vec<u64> = keys.iter().map(|k| pairs[k]).collect();
+        let index = match (keys, values.as_slice()) {
+            (["scan"], [n]) | (["controllerType", "controllerNumber", "scan"], [0, 1, n]) => format!("scan:{n}"),
+            _ => format!("nativeId:{}", values.iter().map(u64::to_string).collect::<Vec<_>>().join(",")),
+        };
+        Some(format!("mzspec:USI000000:{file}:{index}"))
+    }
+
+    /// A USI of an unpublished collection naming one of these source files, as (source file id,
+    /// native id): the mzML export writes it as `sourceFileRef` + `externalSpectrumID`. `None`
+    /// for any other reference, or a USI whose native id this cannot spell.
+    fn native_id(&self, usi: &str) -> Option<(String, String)> {
+        let rest = usi.strip_prefix("mzspec:USI000000:")?;
+        // The msRun name is not escaped (USI §3.3.4) and may hold colons: split from the right.
+        let mut parts = rest.rsplitn(3, ':');
+        let (index, kind, file) = (parts.next()?, parts.next()?, parts.next()?);
+        let keys = (*self.files.get(file)?)?;
+        let values: Vec<u64> = match kind {
+            "scan" => {
+                let n: u64 = index.parse().ok()?;
+                match keys {
+                    ["scan"] => vec![n],
+                    ["controllerType", "controllerNumber", "scan"] => vec![0, 1, n],
+                    _ => return None,
+                }
+            }
+            "nativeId" => index.split(',').map(|v| v.parse().ok()).collect::<Option<_>>()?,
+            _ => return None,
+        };
+        (values.len() == keys.len()).then(|| {
+            (file.to_string(), keys.iter().zip(&values).map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" "))
+        })
+    }
+}
+
+/// mzML export: a scan's USI of an unpublished collection naming one of the archive's source files
+/// ([`ExternalRefs`]) is written the schema's way, `sourceFileRef` + `externalSpectrumID` (mzML's
+/// `spectrumRef` names a spectrum of the same file), which the import reads back into the USI.
+/// Any other reference stays the `spectrumRef`.
+fn external_scan_references(descr: &mut mzdata::spectrum::SpectrumDescription, formats: &NativeIdFormats) {
+    use mzdata::io::mzml::{SCAN_EXTERNAL_SPECTRUM_ID, SCAN_SOURCE_FILE_REF};
+    for scan in descr.acquisition.scans.iter_mut() {
+        let Some((file, native)) = scan.spectrum_reference.as_deref().and_then(|r| formats.native_id(r)) else { continue };
+        scan.spectrum_reference = None;
+        scan.add_param(Param::new_key_value(SCAN_SOURCE_FILE_REF, mzdata::params::Value::String(pwiz_id::encode(&file))));
+        scan.add_param(Param::new_key_value(SCAN_EXTERNAL_SPECTRUM_ID, mzdata::params::Value::String(native)));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn external_references_follow_their_native_id_format() {
+    use mzdata::meta::{FileDescription, SourceFile};
+    let file = |id: &str, format: Option<Param>| SourceFile { id: id.into(), name: id.into(), id_format: format, ..Default::default() };
+    let tdf = Param::builder().name("Bruker TDF nativeID format").curie(curie!(MS:1002818)).build();
+    let thermo = Param::builder().name("Thermo nativeID format").curie(curie!(MS:1000768)).build();
+    let files = FileDescription { source_files: vec![file("a:b.tdf", Some(tdf)), file("x.raw", Some(thermo)), file("plain", None)], ..Default::default() };
+    let f = NativeIdFormats::new(&files);
+    // The format's key order, whatever the id's; the msRun name unescaped (USI §3.3.4).
+    assert_eq!(f.usi("a:b.tdf", "scan=229 frame=1").as_deref(), Some("mzspec:USI000000:a:b.tdf:nativeId:1,229"));
+    assert_eq!(f.usi("x.raw", "controllerType=0 controllerNumber=1 scan=43920").as_deref(), Some("mzspec:USI000000:x.raw:scan:43920"));
+    assert_eq!(f.usi("x.raw", "controllerType=5 controllerNumber=1 scan=7").as_deref(), Some("mzspec:USI000000:x.raw:nativeId:5,1,7"));
+    // Keys the format does not define, or a file of no known format: no USI, the id stays.
+    assert_eq!(f.usi("a:b.tdf", "index=7"), None);
+    assert_eq!(f.usi("a:b.tdf", "frame=1"), None);
+    assert_eq!(f.usi("plain", "scan=1"), None);
+    // And back, for the mzML export's sourceFileRef + externalSpectrumID.
+    assert_eq!(f.native_id("mzspec:USI000000:a:b.tdf:nativeId:1,229"), Some(("a:b.tdf".into(), "frame=1 scan=229".into())));
+    assert_eq!(f.native_id("mzspec:USI000000:x.raw:scan:43920"), Some(("x.raw".into(), "controllerType=0 controllerNumber=1 scan=43920".into())));
+    assert_eq!(f.native_id("mzspec:PXD000001:x.raw:scan:1"), None);
+}
+
+/// The keys of a PSI-MS native-id format (a child of MS:1000767), in the order its definition
+/// gives them.
+// ponytail: the integer formats seen in mzML sources, from their PSI-MS definitions; extend as
+// sources name others.
+fn native_id_keys(format: mzdata::params::CURIE) -> Option<&'static [&'static str]> {
+    if format.controlled_vocabulary != mzdata::params::ControlledVocabulary::MS {
+        return None;
+    }
+    Some(match format.accession {
+        1000768 => &["controllerType", "controllerNumber", "scan"],
+        1000769 => &["function", "process", "scan"],
+        1000770 => &["sample", "period", "cycle", "experiment"],
+        1000771 | 1000772 | 1000776 => &["scan"],
+        1001508 => &["scanId"],
+        1002532 => &["frame", "scan", "frameType"],
+        1002818 => &["frame", "scan"],
+        1003283 => &["frame"],
+        _ => return None,
+    })
 }
 
 /// The per-frame point account of a TDF read through mzdata's reader
@@ -8518,6 +8656,19 @@ fn finish_archive(
     // per facet, against the lane's source types), `intensity-f32-rounding` and
     // `intensity-type-narrowing` (the lane's counts of source intensities the stored column does
     // not hold: stored as the nearest float32, or cast into a column of another type).
+    // An obsolete term without replacement is written as a user parameter wherever it is stated
+    // (census 2026-12-03, `cv_terms_exist`): in the index blocks the lane hands over (run
+    // parameters, contacts) here, in the writer's own metadata and tables by its serializers. Each
+    // rewritten accession is declared; the writer's metadata is serialized once now to learn them.
+    let mut index_blocks: Vec<(String, serde_json::Value)> = index_blocks.to_vec();
+    for (key, block) in index_blocks.iter_mut() {
+        if key != "transformations" && key != fidelity::BLOCK {
+            mzpeak_prototyping::param::demote_obsolete_json(block);
+        }
+    }
+    let _ = writer.wire_metadata_preview();
+    let obsolete = mzpeak_prototyping::param::take_obsolete_rewrites();
+    let index_blocks = &index_blocks[..];
     let mut declared: Vec<String> = index_blocks
         .iter()
         .find(|(key, _)| key == "transformations")
@@ -8559,6 +8710,9 @@ fn finish_archive(
             fidelity::INTENSITY_TYPE_NARROWING
         );
         declare(&mut declared, fidelity::INTENSITY_TYPE_NARROWING);
+    }
+    for accession in &obsolete {
+        declare(&mut declared, &format!("{OBSOLETE_TERM_AS_USER_PARAMETER}:{accession}"));
     }
     // The (amended) `transformations` block, mirrored into the conversion's processing method
     // before the metadata is written: here, so no lane can declare one without the other. A lane
@@ -10714,14 +10868,31 @@ fn finish_chromatograms<I: Iterator<Item = Chromatogram>>(
     // without is typed by its unit or name, and one that stays untyped (a solvent composition, a
     // pump volume) goes to the proprietary `vendor_device_traces.parquet` instead
     // ([`device_traces`]). Its id stays taken, so no synthesized summary takes it. A chromatogram
-    // with a precursor or product is an MS trace whose source left its type out: it stays, untyped
-    // as before, since the member has no place for its selections.
+    // with a precursor is an MS trace whose source left its type out: with a product it is a
+    // selected reaction monitoring chromatogram (MS:1001473), without one a selected ion
+    // monitoring chromatogram (MS:1001472), declared as `chromatogram-type-from-selections`; one
+    // with a product alone stays, untyped as before, since the member has no place for it.
     let mut ids: std::collections::HashSet<String> = source.iter().map(|(c, _, _)| c.id().to_string()).collect();
+    let mut from_selections = 0usize;
     let (source, mut untyped): (Vec<_>, Vec<_>) = source
         .into_iter()
         .map(|(mut c, rescaled, merged)| {
-            let selected = !c.description().precursor.is_empty() || !c.description().products.is_empty();
-            (device_traces::type_by_unit_or_name(&mut c) || selected, (c, rescaled, merged))
+            let typed = device_traces::type_by_unit_or_name(&mut c);
+            let d = c.description();
+            let kind = match (typed, d.precursor.is_empty(), d.products.is_empty()) {
+                (true, ..) | (false, true, true) => None,
+                (false, false, false) => Some(ChromatogramType::SelectedReactionMonitoringChromatogram),
+                (false, false, true) => Some(ChromatogramType::SelectedIonMonitoringChromatogram),
+                (false, true, false) => return (true, (c, rescaled, merged)),
+            };
+            if let Some(param) = kind.and_then(chromatogram_type_param) {
+                let d = c.description_mut();
+                d.chromatogram_type = kind.unwrap();
+                d.params.retain(|p| p.curie() != Some(curie!(MS:1000625)));
+                d.params.insert(0, param);
+                from_selections += 1;
+            }
+            (typed || kind.is_some(), (c, rescaled, merged))
         })
         .partition(|(kept, _)| *kept);
     let source: Vec<(Chromatogram, bool, bool)> = source.into_iter().map(|(_, t)| t).collect();
@@ -10785,6 +10956,13 @@ fn finish_chromatograms<I: Iterator<Item = Chromatogram>>(
             device_traces::MEMBER
         );
         declare(&mut applied, device_traces::ROUTED);
+    }
+    if from_selections > 0 {
+        log::info!(
+            "{from_selections} chromatogram(s) without a chromatogram type but with a precursor are typed by their \
+             selections: selected reaction monitoring with a product, selected ion monitoring without"
+        );
+        declare(&mut applied, device_traces::TYPED_BY_SELECTIONS);
     }
     device_traces::stash(input, device_traces::build(&routed)?);
     let carried_note = if synth && !ms1.is_empty() && source_tic + source_bpc > 0 {
@@ -11898,6 +12076,35 @@ mod tests {
         let applied = super::finish_chromatograms(&mut writer, dot_d, &ms1, std::iter::empty(), true).unwrap();
         finish_with_device_traces(writer, dot_d);
         applied
+    }
+
+    /// An untyped integer trace kept in the proprietary member is exported as the facet's
+    /// chromatograms are: its integer intensities widened to 64-bit floats, which OpenMS reads
+    /// (review 2026-12-03).
+    #[test]
+    fn a_device_trace_s_integer_intensities_are_widened_on_export() {
+        use mzdata::spectrum::ChromatogramDescription;
+        let (dir, _cleanup) = trace_scratch("int-export");
+        let mut arrays = BinaryArrayMap::new();
+        let mut time = DataArray::wrap(&ArrayType::TimeArray, BinaryDataArrayType::Float64, [1.0f64, 2.0].iter().flat_map(|x| x.to_ne_bytes()).collect());
+        time.unit = mzdata::params::Unit::Minute;
+        arrays.add(time);
+        arrays.add(DataArray::wrap(&ArrayType::IntensityArray, BinaryDataArrayType::Int32, [7i32, 9].iter().flat_map(|x| x.to_ne_bytes()).collect()));
+        let counter = super::Chromatogram::new(ChromatogramDescription { id: "counter".into(), ..Default::default() }, arrays);
+        let path = dir.join("int.mzpeak");
+        let mut writer = super::MzPeakWriterType::<std::fs::File>::builder()
+            .chromatogram_chunked_encoding(None)
+            .build(std::fs::File::create(&path).unwrap(), true);
+        let _ = super::fixup_run_metadata(&mut writer, &dir);
+        super::finish_chromatograms(&mut writer, &dir, &super::Ms1Chroms::default(), std::iter::once(counter), false).unwrap();
+        finish_with_device_traces(writer, &dir);
+        assert_eq!(super::device_traces::read(&path).unwrap().len(), 1, "the trace is in the member");
+        let out = dir.join("int.mzML");
+        super::filter_mzpeak_to_mzml(&path, &out, &super::filter::FilterOpts::default()).unwrap();
+        let xml = std::fs::read_to_string(&out).unwrap();
+        let start = xml.find(r#"<chromatogram id="counter""#).expect("exported");
+        let element = &xml[start..start + xml[start..].find("</chromatogram>").unwrap()];
+        assert!(!element.contains("32-bit integer") && element.matches("64-bit float").count() == 2, "{element}");
     }
 
     /// Close an archive `finish_chromatograms` wrote for `input` as `finish_archive` does with its

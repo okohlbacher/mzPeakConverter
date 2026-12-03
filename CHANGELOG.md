@@ -21,13 +21,24 @@ All notable changes to this project are documented here. The format follows
     `chromatogram` (`MS:1000625`) chromatograms, after the archive's own.
   - A precursor outside the archive gets the MS level its mzML states (ProteoWizard's `ms level`
     userParam in the isolation window; an SPS MS3's notches are level 2, its MS1 precursor level 1),
-    where "one below the spectrum's" was ambiguous (`precursor_ms_level_when_unlinked`).
+    where "one below the spectrum's" was ambiguous (`precursor_ms_level_when_unlinked`); the archive
+    reader puts it back, so the mzML export states it.
   - A scan's `spectrumRef` to a spectrum outside the source is written as a USI,
     `mzspec:USI000000:<source file>:nativeId:1,229` (`external_spectrum_usi`), declared
     `mzml:external-spectrum-reference-as-usi`.
   - The obsolete PSI-MS terms `linear` (MS:1000095), `full scan` (MS:1000498) and `wavelength`
     (MS:1000843), which have no replacement, are written as user parameters with their name, value
-    and unit (`cv_terms_exist`).
+    and unit (`cv_terms_exist`), in every table and index block, declared
+    `obsolete-term-as-user-parameter:<accession>`.
+  - Review of the above: trace typing by whole words with valve/angle/position/setpoint/composition
+    and `%` blocking it, every bracketed unit checked; the device-trace member keeps empty traces,
+    traces sharing an id, array parameters and processing, polarity, MS level, the time type and
+    64-bit integers exactly, and `--rt` cuts it as it cuts chromatograms; a chromatogram type mzdata
+    does not name (MS:1000810) fills the type column; an untyped chromatogram with a precursor is
+    typed SRM/SIM (`chromatogram-type-from-selections`). The precursor level is read from the
+    isolation window's `ms level` (any number form, no XML pre-scan) and written back on export.
+    USIs follow the source file's native-id format; a reference that cannot become one is kept;
+    `sourceFileRef` + `externalSpectrumID` are read and, on export, written.
 
 ## [0.19.2] — 2026-12-02
 

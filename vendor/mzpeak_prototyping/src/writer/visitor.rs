@@ -911,8 +911,20 @@ impl VisitorBase for ParamBuilder {
 impl StructVisitor<mzdata::Param> for ParamBuilder {
     fn append_value(&mut self, item: &mzdata::Param) -> bool {
         if let Some(literal) = crate::param::LiteralCvParam::decode_name(item.name()) {
-            self.curie.0.append_option(literal.accession.as_deref());
-            self.name.append_value(literal.name);
+            match literal.accession.as_deref().and_then(crate::param::obsolete_accession) {
+                Some(Some((term, name))) => {
+                    self.curie.0.append_value(crate::param::curie_to_string(&term));
+                    self.name.append_value(name);
+                }
+                Some(None) => {
+                    self.curie.0.append_null();
+                    self.name.append_value(literal.name);
+                }
+                None => {
+                    self.curie.0.append_option(literal.accession.as_deref());
+                    self.name.append_value(literal.name);
+                }
+            }
             self.unit.0.append_option(literal.unit.as_deref());
         } else {
             let curie = item.curie();
@@ -1764,9 +1776,7 @@ impl StructVisitor<mzdata::spectrum::Activation> for ActivationBuilder {
 
         self.parameters
             .append_iter(item.params().iter().chain(self.buffer.iter()).filter(|p| {
-                if crate::param::restore_precursor_window_param(p).is_some()
-                    || crate::param::precursor_ms_level_param(p).is_some()
-                {
+                if crate::param::restore_precursor_window_param(p).is_some() {
                     false
                 } else if let Some(c) = p.curie() {
                     !self.curies_to_mask.contains(&c)
@@ -3245,11 +3255,11 @@ impl SpectrumBuilder {
             // VENDORED PATCH (Draft 6 spectra.md:287-289): a precursor spectrum outside the archive
             // gets its MS level, one below the spectrum's (at least 1), when that is unambiguous: an
             // MS2, or a spectrum with a single precursor row. A level the source states for the
-            // precursor's spectrum, below the spectrum's own, is written instead (census 2026-12-03:
-            // ProteoWizard's Thermo mzML states it, and an MS3's unlinked rows are not all n−1).
+            // precursor's spectrum (ProteoWizard: a `ms level` userParam in the isolation window,
+            // which mzdata keeps among the window's parameters), below the spectrum's own, is written
+            // instead (census 2026-12-03: an MS3's unlinked rows are not all n−1).
             let level = item.ms_level();
-            let stated = precursor.activation.params().iter()
-                .find_map(crate::param::precursor_ms_level_param)
+            let stated = crate::param::stated_precursor_ms_level(&precursor.isolation_window)
                 .filter(|&l| l > 0 && l < level);
             let unlinked_level = (precursor_index.is_none()
                 && level > 0
@@ -3505,6 +3515,18 @@ impl ChromatogramDetailsBuilder {
             mzdata::spectrum::ChromatogramType::SelectedIonMonitoringChromatogram => mzdata::curie!(MS:1001472),
             mzdata::spectrum::ChromatogramType::SelectedReactionMonitoringChromatogram => mzdata::curie!(MS:1001473),
             other => other.to_curie(),
+        };
+        // VENDORED PATCH (census review 2026-12-03): a chromatogram type mzdata's enum does not
+        // name (MS:1000810 ion current chromatogram, MS:4000025, …) is still the row's type: the
+        // first parameter whose term is a child of MS:1000626 (the converter's `has_type` agrees).
+        let ctype = if ctype == mzdata::curie!(MS:1000626) {
+            item.params()
+                .iter()
+                .filter_map(|p| p.curie())
+                .find(|c| mzdata::params::MSVocabulary::is_child_of(*c, mzdata::curie!(MS:1000626)))
+                .unwrap_or(ctype)
+        } else {
+            ctype
         };
         if ctype == mzdata::curie!(MS:1000626) {
             self.chromatogram_type.append_null();

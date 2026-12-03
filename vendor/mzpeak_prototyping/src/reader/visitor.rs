@@ -2010,6 +2010,21 @@ impl<'a> MzPrecursorVisitor<'a> {
         visit_source_index!(self, spec_arr, index);
     }
 
+    fn visit_precursor_ms_level(&mut self, spec_arr: &StructArray, index: usize) {
+        let arr = spec_arr.column(index);
+        let Ok(arr) = arrow::compute::cast(arr, &DataType::Int64) else { return };
+        let arr = arr.as_primitive::<arrow::datatypes::Int64Type>();
+        for (index, descr) in self.iter_instances() {
+            if arr.is_null(index) {
+                continue;
+            }
+            let window = &mut descr.description_mut().isolation_window;
+            if crate::param::stated_precursor_ms_level(window).is_none() {
+                window.add_param(mzdata::Param::builder().name(crate::param::PRECURSOR_MS_LEVEL).value(arr.value(index)).build());
+            }
+        }
+    }
+
     fn visit_precursor_id(&mut self, spec_arr: &StructArray, index: usize) {
         let arr = spec_arr.column(index);
         macro_rules! process {
@@ -2320,6 +2335,9 @@ impl<'a> MzPrecursorVisitor<'a> {
                 "activation" => self.visit_activation(spec_arr, index),
                 "isolation_window" => self.visit_isolation_window(spec_arr, index),
                 "precursor_id" => self.visit_precursor_id(spec_arr, index),
+                // VENDORED PATCH (census 2026-12-03): the precursor spectrum's MS level, back where
+                // an mzML states it (`crate::param::stated_precursor_ms_level`).
+                "ms_level" => self.visit_precursor_ms_level(spec_arr, index),
                 _ => {
                     // self.visit_as_param(spec_arr, index, None, Some(colname));
                 }

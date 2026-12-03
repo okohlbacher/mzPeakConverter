@@ -44,6 +44,12 @@ pub const ENTITY_PROCESSING_PARAM: &str = "mzPeak internal entity processing id"
 pub const LEGACY_ENTITY_PROCESSING_PARAM: &str = "mzPeak entity processing id";
 pub const ARRAY_PROCESSING_PARAM: &str = "mzML array processing overrides";
 pub const LITERAL_PROCESSING_PARAM_PREFIX: &str = "mzpeak-convert: literal parameter: ";
+/// MZPEAK PATCH: a scan's `sourceFileRef` and `externalSpectrumID` attributes, which the scan model
+/// has no field for, carried as scan parameters under names no XML text can hold (U+0001), so no
+/// source parameter can be taken for them. [`MzMLWriterType::write_scan_list`] writes them as the
+/// attributes and never as parameters.
+pub const SCAN_SOURCE_FILE_REF: &str = "\u{1}sourceFileRef";
+pub const SCAN_EXTERNAL_SPECTRUM_ID: &str = "\u{1}externalSpectrumID";
 
 fn is_entity_processing_param(param: &Param) -> bool {
     !param.is_controlled() && param.name == ENTITY_PROCESSING_PARAM
@@ -1485,6 +1491,14 @@ where
                 false
             };
 
+            let carried = |name: &str| scan.params().iter().find(|p| p.name == name && !p.is_controlled()).map(|p| p.value.to_string());
+            let external = carried(SCAN_SOURCE_FILE_REF).zip(carried(SCAN_EXTERNAL_SPECTRUM_ID));
+            if let Some((file, native)) = external.as_ref() {
+                attrib!("sourceFileRef", file, scan_tag);
+                attrib!("externalSpectrumID", native, scan_tag);
+            }
+            let had_ref = had_ref || external.is_some();
+
             let id = instrument_id(&scan.instrument_configuration_id);
             attrib!("instrumentConfigurationRef", id, scan_tag);
             self.handle.write_event(Event::Start(scan_tag.borrow()))?;
@@ -1506,7 +1520,7 @@ where
                 ))?;
             }
 
-            for param in scan.params() {
+            for param in scan.params().iter().filter(|p| p.is_controlled() || (p.name != SCAN_SOURCE_FILE_REF && p.name != SCAN_EXTERNAL_SPECTRUM_ID)) {
                 self.handle.write_param(param)?
             }
 
