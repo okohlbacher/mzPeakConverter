@@ -362,7 +362,7 @@ fn extract_writes_checked_members_below_the_directory() {
     // The index has no checksum of its own: extracted, with a warning.
     let r = extract(&src, &to, &["mzpeak_index.json"], &[]);
     ok(&r);
-    assert!(stderr(&r).contains("no SHA-512 in the archive index"), "{}", stderr(&r));
+    assert!(stderr(&r).contains("is not listed in the archive index"), "{}", stderr(&r));
     assert_eq!(std::fs::read(to.join("mzpeak_index.json")).unwrap(), member(&src, "mzpeak_index.json"));
 
     // No match, -o, a lone --extract-dir: refused.
@@ -394,7 +394,7 @@ fn extract_refuses_zip_slip_and_a_bad_checksum() {
         }));
     }, &[("../escaped.txt", b"escaped")]);
     let to = dir.join("deep/out");
-    refused(&extract(&evil, &to, &["*"], &[]), "would be written outside");
+    refused(&extract(&evil, &to, &["*"], &[]), "would not be written below");
     assert!(!dir.join("deep/escaped.txt").exists() && !to.exists(), "something was extracted");
 
     let bad = dir.join("bad.mzpeak");
@@ -535,7 +535,8 @@ fn assert_summaries(src: &Path, out: &Path) -> usize {
         if let (Some(n), Some(_)) = (n_peaks, &peaks) {
             assert_eq!(n, len(&peaks), "spectrum {i}: number_of_peaks");
         }
-        let source = if u64_col(&before, "number_of_data_points")[row].is_some_and(|n| n > 0) { data } else { peaks };
+        // The writer's rule on what the cut left: the profile points if any are left, else the peaks.
+        let source = if data.is_some() { data } else { peaks };
         let tic = f64_col(&after, "total_ion_current")[row].unwrap();
         let (bp_mz, bp_int) = (f64_col(&after, "base_peak_mz")[row], f64_col(&after, "base_peak_intensity")[row]);
         let (lo, hi) = (f64_col(&after, "lowest_observed_mz")[row], f64_col(&after, "highest_observed_mz")[row]);
@@ -654,7 +655,7 @@ fn auxiliary_arrays_follow_the_cut() {
         let out = dir.join(format!("{tag}_cut.mzpeak"));
         let r = convert(&src, &out, &["--mz", "5-12"]);
         ok(&r);
-        assert!(stderr(&r).contains("is not one per stored point; --mz keeps it whole"), "{tag}: {}", stderr(&r));
+        assert!(stderr(&r).contains("is not one per point; --mz keeps it whole"), "{tag}: {}", stderr(&r));
         let (kept, removed) = assert_roundtrip(&src, &out, &|_| Some((5.0, 12.0)));
         assert!(kept > 0 && removed > 0, "{tag}");
         let items: Vec<i64> = {
@@ -800,4 +801,365 @@ fn roundtrip_of_a_given_pair() {
     let (kept, removed) = assert_roundtrip(Path::new(&orig), Path::new(&out), &|l| levels.get(&l).copied().or(all));
     let checked = assert_summaries(Path::new(&orig), Path::new(&out));
     println!("roundtrip: {kept} points kept bit for bit, {removed} removed, summaries of {checked} changed spectra checked");
+}
+
+// ── review fixes (2026-12-03): extraction hardening ─────────────────────────────────────────────
+
+/// E1: the temporary is a random, exclusively created file: a link planted at the old predictable
+/// `<target>.tmp`, or at any other name, is neither followed nor touched, and a member called
+/// `<x>.tmp` is extracted beside `<x>`.
+#[test]
+fn extract_never_follows_a_planted_temporary() {
+    let dir = scratch("extract_planted");
+    let src = with_notes(&dir);
+    let to = dir.join("out");
+    std::fs::create_dir_all(to.join("notes")).unwrap();
+    let victim = dir.join("victim.txt");
+    std::fs::write(&victim, b"untouched").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&victim, to.join("notes/a.txt.tmp")).unwrap();
+    ok(&extract(&src, &to, &["notes/a.txt"], &[]));
+    assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+    assert_eq!(std::fs::read(to.join("notes/a.txt")).unwrap(), b"note a\n");
+    #[cfg(unix)]
+    assert!(std::fs::symlink_metadata(to.join("notes/a.txt.tmp")).unwrap().file_type().is_symlink(), "the planted link was replaced");
+
+    // A member named like a temporary of another one.
+    let tmpish = dir.join("tmpish.mzpeak");
+    let x = dir.join("x.bin");
+    std::fs::write(&x, b"x").unwrap();
+    let xt = dir.join("x.tmp.bin");
+    std::fs::write(&xt, b"x.tmp").unwrap();
+    ok(&convert(&src, &tmpish, &["--add-file", &format!("{}=x.tmp", xt.display()), "--add-file", &format!("{}=x", x.display())]));
+    let to2 = dir.join("out2");
+    ok(&extract(&tmpish, &to2, &["x*"], &[]));
+    assert_eq!(std::fs::read(to2.join("x")).unwrap(), b"x");
+    assert_eq!(std::fs::read(to2.join("x.tmp")).unwrap(), b"x.tmp");
+
+    // A checksum failure leaves the directory as it was: no temporary, no target.
+    let bad = dir.join("bad.mzpeak");
+    rewrite_index(&src, &bad, |index| {
+        index["files"].as_array_mut().unwrap().push(serde_json::json!({
+            "name": "note.txt", "entity_type": "other", "data_kind": "other", "checksum": sha512(b"else")
+        }));
+    }, &[("note.txt", b"bytes")]);
+    let to3 = dir.join("out3");
+    refused(&extract(&bad, &to3, &["note.txt"], &[]), "does not match the SHA-512");
+    assert_eq!(std::fs::read_dir(&to3).map(|d| d.count()).unwrap_or(0), 0, "something was left in the directory");
+}
+
+/// E2: a symbolic link below DIR is refused in the preflight, before anything is written or created.
+#[cfg(unix)]
+#[test]
+fn extract_refuses_a_link_below_the_directory_before_writing() {
+    let dir = scratch("extract_link");
+    let src = with_notes(&dir);
+    let to = dir.join("out");
+    let outside = dir.join("outside");
+    std::fs::create_dir_all(&to).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, to.join("notes")).unwrap();
+    refused(&extract(&src, &to, &["spectra_peaks.parquet", "notes/*"], &[]), "is a symbolic link");
+    assert!(!to.join("spectra_peaks.parquet").exists(), "a member was written before the refusal");
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "something was created outside");
+}
+
+/// E3: two targets one case-insensitive or normalising filesystem would make one file, and a file
+/// where another target needs a directory, are refused before anything is written.
+#[test]
+fn extract_refuses_colliding_targets() {
+    let dir = scratch("extract_collide");
+    let src = source(TINY, &dir, &[]);
+    for (a, b, why) in [
+        ("Notes.txt", "notes.txt", "would be one file"),
+        ("caf\u{e9}.txt", "cafe\u{301}.txt", "would be one file"),
+        ("a", "a/b", "needs a directory"),
+    ] {
+        let archive = dir.join("collide.mzpeak");
+        let fa = dir.join("fa");
+        let fb = dir.join("fb");
+        std::fs::write(&fa, b"a").unwrap();
+        std::fs::write(&fb, b"b").unwrap();
+        ok(&convert(&src, &archive, &["--add-file", &format!("{}={a}", fa.display()), "--add-file", &format!("{}={b}", fb.display())]));
+        let to = dir.join("out");
+        let _ = std::fs::remove_dir_all(&to);
+        refused(&extract(&archive, &to, &["*"], &[]), why);
+        assert!(!to.exists(), "{a} / {b}: something was written");
+    }
+}
+
+/// E4: a selected member with no checksum, listed twice in the index, or a ZIP holding a name twice.
+#[test]
+fn extract_refuses_unchecked_or_ambiguous_members() {
+    let dir = scratch("extract_ambiguous");
+    let src = source(TINY, &dir, &[]);
+    let to = dir.join("out");
+    let nosum = dir.join("nosum.mzpeak");
+    rewrite_index(&src, &nosum, |index| {
+        index["files"].as_array_mut().unwrap().push(serde_json::json!({"name": "note.txt", "entity_type": "other", "data_kind": "other", "checksum": null}));
+    }, &[("note.txt", b"bytes")]);
+    refused(&extract(&nosum, &to, &["note.txt"], &[]), "records no SHA-512 checksum");
+    let twice = dir.join("twice.mzpeak");
+    rewrite_index(&src, &twice, |index| {
+        let e = serde_json::json!({"name": "note.txt", "entity_type": "other", "data_kind": "other", "checksum": sha512(b"bytes")});
+        index["files"].as_array_mut().unwrap().extend([e.clone(), e]);
+    }, &[("note.txt", b"bytes")]);
+    refused(&extract(&twice, &to, &["note.txt"], &[]), "is listed 2 times in its index");
+    // Two ZIP entries of one name: written as dupA.txt / dupB.txt, the second renamed in place.
+    let dup = dir.join("dup.mzpeak");
+    rewrite_index(&src, &dup, |index| {
+        index["files"].as_array_mut().unwrap().push(serde_json::json!({"name": "dupA.txt", "entity_type": "other", "data_kind": "other", "checksum": sha512(b"one")}));
+    }, &[("dupA.txt", b"one"), ("dupB.txt", b"two")]);
+    let mut bytes = std::fs::read(&dup).unwrap();
+    let mut i = 0;
+    while let Some(at) = bytes[i..].windows(8).position(|w| w == b"dupB.txt") {
+        bytes[i + at + 3] = b'A';
+        i += at + 8;
+    }
+    std::fs::write(&dup, &bytes).unwrap();
+    refused(&extract(&dup, &to, &["dupA.txt"], &[]), "a member name occurs twice");
+    assert!(!to.exists());
+}
+
+/// E5 + E6: one glob that matches nothing refuses the run; device names and `:` are refused names.
+#[test]
+fn extract_refuses_an_unmatched_glob_and_add_file_device_names() {
+    let dir = scratch("extract_unmatched");
+    let src = with_notes(&dir);
+    let to = dir.join("out");
+    refused(&extract(&src, &to, &["notes/*", "typo*"], &[]), "match no member");
+    assert!(!to.exists());
+    let f = dir.join("f");
+    std::fs::write(&f, b"f").unwrap();
+    for name in ["CON", "nul.txt", "docs/com1.log", "Lpt9", "a/b:stream", "ab:y"] {
+        refused(&convert(&src, &dir.join("o.mzpeak"), &["--add-file", &format!("{}={name}", f.display())]), if name.contains(':') { "holds a `:`" } else { "Windows device" });
+    }
+    ok(&convert(&src, &dir.join("o.mzpeak"), &["--add-file", &format!("{}=console.txt", f.display()), "--add-file", &format!("{}=com10.txt", f.display())]));
+}
+
+// ── review fixes: the m/z cut ───────────────────────────────────────────────────────────────────
+
+/// Profile spectra on a 0.01 m/z axis with zero runs between peaks, written by the vendored writer
+/// with the zero-run mask on (null markers and a delta model), `n` points each.
+fn masked_profile_archive(path: &Path, encoding: Option<mzpeak_prototyping::chunk_series::ChunkingStrategy>, n: usize) {
+    use mzdata::spectrum::{BinaryArrayMap, BinaryDataArrayType, DataArray, SignalContinuity};
+    let mut source = mzdata::MZReader::open_path(TINY).unwrap();
+    let template = source.get_spectrum_by_index(1).unwrap();
+    let spectra: Vec<_> = (0..3).map(|i| {
+        let mut s = template.clone();
+        s.description.index = i;
+        s.description.id = format!("scan={}", i + 1);
+        s.description.signal_continuity = SignalContinuity::Profile;
+        let mut mz = DataArray::from_name_and_type(&ArrayType::MZArray, BinaryDataArrayType::Float64);
+        let mut int = DataArray::from_name_and_type(&ArrayType::IntensityArray, BinaryDataArrayType::Float32);
+        for k in 0..n {
+            mz.push(100.0 + 0.01 * k as f64).unwrap();
+            let phase = (k + 7 * i) % 23;
+            int.push(if (6..12).contains(&phase) { (phase * 10) as f32 } else { 0.0f32 }).unwrap();
+        }
+        let mut arrays = BinaryArrayMap::new();
+        arrays.add(mz);
+        arrays.add(int);
+        s.arrays = Some(arrays);
+        s
+    }).collect();
+    let mut container = std::io::Cursor::new(Vec::new());
+    let mut writer = mzpeak_prototyping::MzPeakWriter::<std::io::Cursor<Vec<u8>>>::builder()
+        .chunked_encoding(encoding)
+        .null_zeros(true)
+        .sample_array_types_from_spectra(spectra.iter().take(1).cloned())
+        .build(&mut container, true);
+    writer.copy_metadata_from(&source);
+    writer.write_all_owned(spectra.into_iter()).unwrap();
+    writer.finish().unwrap();
+    drop(writer);
+    std::fs::write(path, container.into_inner()).unwrap();
+}
+
+fn null_mz(archive: &Path) -> usize {
+    let t = table(archive, "spectra_data.parquet");
+    let s = t.column(0).as_struct();
+    let col = s.column_by_name("mz_chunk_values").or_else(|| s.column_by_name("mz")).unwrap();
+    match col.data_type() {
+        DataType::LargeList(_) => col.as_list::<i64>().values().null_count(),
+        _ => col.null_count(),
+    }
+}
+
+/// M1: null markers are judged by the m/z the reader reconstructs for them; a cut that starts or
+/// ends on a marker re-encodes; the point layout does not depend on batch boundaries (one spectrum
+/// of 3000 points spans three reader batches).
+#[test]
+fn null_markers_are_cut_by_their_reconstructed_mz() {
+    use mzpeak_prototyping::chunk_series::ChunkingStrategy;
+    let dir = scratch("mz_nulls");
+    for (tag, encoding, n) in [("delta", Some(ChunkingStrategy::Delta { chunk_size: 5.0 }), 2000), ("point", None, 3000)] {
+        let src = dir.join(format!("{tag}.mzpeak"));
+        masked_profile_archive(&src, encoding, n);
+        assert!(null_mz(&src) > 0, "{tag}: the fixture holds no null marker");
+        // Boundaries everywhere in a period of 23 points: on markers, on peaks, leading and trailing.
+        for (lo, hi) in [(100.03, 100.2), (101.015, 107.333), (100.0, 102.475), (103.111, 119.99), (105.06, 105.11)] {
+            let out = dir.join(format!("{tag}_{lo}.mzpeak"));
+            let arg = format!("{lo}-{hi}");
+            ok(&convert(&src, &out, &["--mz", &arg]));
+            let (kept, removed) = assert_roundtrip(&src, &out, &|_| Some((lo, hi)));
+            assert!(kept > 0 && removed > 0, "{tag} {arg}");
+            assert!(assert_summaries(&src, &out) > 0, "{tag} {arg}");
+        }
+    }
+}
+
+/// M3: a 32-bit m/z is judged by the 32-bit value the reader returns.
+#[test]
+fn a_32_bit_mz_is_judged_by_its_32_bit_value() {
+    use mzdata::spectrum::{BinaryArrayMap, BinaryDataArrayType, DataArray, SignalContinuity};
+    use mzpeak_prototyping::chunk_series::ChunkingStrategy;
+    let dir = scratch("mz_f32");
+    let mut source = mzdata::MZReader::open_path(TINY).unwrap();
+    let mut s = source.get_spectrum_by_index(1).unwrap();
+    s.description.index = 0;
+    s.description.signal_continuity = SignalContinuity::Centroid;
+    let mut mz = DataArray::from_name_and_type(&ArrayType::MZArray, BinaryDataArrayType::Float32);
+    let mut int = DataArray::from_name_and_type(&ArrayType::IntensityArray, BinaryDataArrayType::Float32);
+    for v in [99.5f32, 100.1, 100.7, 101.3] {
+        mz.push(v).unwrap();
+        int.push(10.0f32).unwrap();
+    }
+    let mut arrays = BinaryArrayMap::new();
+    arrays.add(mz);
+    arrays.add(int);
+    s.arrays = Some(arrays);
+    s.peaks = None;
+    let mut container = std::io::Cursor::new(Vec::new());
+    let mut writer = mzpeak_prototyping::MzPeakWriter::<std::io::Cursor<Vec<u8>>>::builder()
+        .peaks_chunked_encoding(Some(ChunkingStrategy::NumpressLinear { chunk_size: 50.0 }))
+        .chunked_encoding(Some(ChunkingStrategy::NumpressLinear { chunk_size: 50.0 }))
+        .sample_array_types_from_spectra([s.clone()].into_iter())
+        .sample_array_types_for_peaks_from_spectra([s.clone()].into_iter())
+        .build(&mut container, false);
+    writer.copy_metadata_from(&source);
+    writer.write_all_owned([s].into_iter()).unwrap();
+    writer.finish().unwrap();
+    drop(writer);
+    let src = dir.join("f32.mzpeak");
+    std::fs::write(&src, container.into_inner()).unwrap();
+    // The reader's value of 100.1 as f32, as the lower bound: that point stays.
+    let lo = 100.1f32 as f64;
+    let out = dir.join("out.mzpeak");
+    ok(&convert(&src, &out, &["--mz", &format!("{lo}-100.9")]));
+    let (kept, removed) = assert_roundtrip(&src, &out, &|_| Some((lo, 100.9)));
+    assert_eq!((kept, removed), (2, 2));
+}
+
+/// M4: a numpress chunk whose kept run its own fixed point cannot encode is refused when the codec's
+/// own choice would move an m/z beyond the source chunk's bound.
+#[test]
+fn a_numpress_fallback_stays_within_the_source_bound() {
+    use mzdata::spectrum::{BinaryArrayMap, BinaryDataArrayType, DataArray, SignalContinuity};
+    use mzpeak_prototyping::chunk_series::ChunkingStrategy;
+    let dir = scratch("mz_numpress");
+    let mut source = mzdata::MZReader::open_path(TINY).unwrap();
+    let mut s = source.get_spectrum_by_index(1).unwrap();
+    s.description.index = 0;
+    s.description.signal_continuity = SignalContinuity::Profile;
+    let mut mz = DataArray::from_name_and_type(&ArrayType::MZArray, BinaryDataArrayType::Float64);
+    let mut int = DataArray::from_name_and_type(&ArrayType::IntensityArray, BinaryDataArrayType::Float32);
+    for v in [1.0, 2.0, 3.0, 4.0, 5.1] {
+        mz.push(v).unwrap();
+        int.push(10.0f32).unwrap();
+    }
+    let mut arrays = BinaryArrayMap::new();
+    arrays.add(mz);
+    arrays.add(int);
+    s.arrays = Some(arrays);
+    let mut container = std::io::Cursor::new(Vec::new());
+    let mut writer = mzpeak_prototyping::MzPeakWriter::<std::io::Cursor<Vec<u8>>>::builder()
+        .chunked_encoding(Some(ChunkingStrategy::NumpressLinear { chunk_size: 50.0 }))
+        .sample_array_types_from_spectra([s.clone()].into_iter())
+        .build(&mut container, false);
+    writer.copy_metadata_from(&source);
+    writer.write_all_owned([s].into_iter()).unwrap();
+    writer.finish().unwrap();
+    drop(writer);
+    let src = dir.join("np.mzpeak");
+    std::fs::write(&src, container.into_inner()).unwrap();
+    let out = dir.join("out.mzpeak");
+    // The writer's fixed point for 1..5.1 is 1073741823; 5.1 alone overflows it, and the codec's own
+    // choice for it moves the value by 6.7e-10, beyond the source's 4.66e-10: refused.
+    refused(&convert(&src, &out, &["--mz", "5.05-6"]), "cannot be compressed again within its own error bound");
+    assert!(!out.exists());
+    // A run its fixed point can encode is cut bit for bit.
+    ok(&convert(&src, &out, &["--mz", "0.5-3.5"]));
+    assert_roundtrip(&src, &out, &|_| Some((0.5, 3.5)));
+    assert!(index(&out)["metadata"]["filter"]["mz"]["spectra_data"].get("numpress_chunks_reencoded").is_none());
+}
+
+/// M5 + M6: a spectrum with profile and centroids, its profile all cut away: TIC, base peak and
+/// observed range come from the surviving centroids; a per-point auxiliary array of the profile
+/// follows the profile points.
+#[test]
+fn summaries_fall_back_to_the_surviving_peaks() {
+    let dir = scratch("mz_dual");
+    let src = source(SMALL_RAW, &dir, &[]);
+    // Find a profile spectrum with centroids, and a range holding a centroid but no profile point.
+    let mut r = MzPeakReader::new(&src).unwrap();
+    let mut found = None;
+    'outer: for i in 0..r.len() as u64 {
+        let (Some(d), Some(p)) = (signal(&mut r, i, false), signal(&mut r, i, true)) else { continue };
+        for &c in mz_of(&p) {
+            let (lo, hi) = (c - 1e-7, c + 1e-7);
+            if !mz_of(&d).iter().any(|m| *m >= lo && *m <= hi) {
+                found = Some((i, lo, hi));
+                break 'outer;
+            }
+        }
+    }
+    let (i, lo, hi) = found.expect("a centroid with no profile point at its m/z");
+    let out = dir.join("out.mzpeak");
+    ok(&convert(&src, &out, &["--mz", &format!("{lo}-{hi}")]));
+    assert_roundtrip(&src, &out, &|_| Some((lo, hi)));
+    assert!(assert_summaries(&src, &out) > 0);
+    let meta = table(&out, "spectra_metadata.parquet");
+    let row = u64_col(&meta, "index").iter().position(|x| *x == Some(i)).unwrap();
+    assert!(f64_col(&meta, "total_ion_current")[row].unwrap() > 0.0, "the surviving centroid's TIC");
+    assert!(f64_col(&meta, "base_peak_mz")[row].is_some());
+}
+
+/// M7: spectra `--ms-level` / `--rt` drop are neither cut nor counted nor declared.
+#[test]
+fn spectra_the_run_drops_are_not_cut() {
+    let dir = scratch("mz_order");
+    let src = source(SMALL_RAW, &dir, &[]);
+    let out = dir.join("out.mzpeak");
+    ok(&convert(&src, &out, &["--ms-level", "1", "--mz", "2:100-200"]));
+    let meta = &index(&out)["metadata"];
+    assert!(!meta["transformations"].as_array().is_some_and(|t| t.iter().any(|x| x == "mz-range-filter")));
+    assert_eq!(meta["filter"]["mz"]["spectra_peaks"]["points_removed"], 0);
+    assert_eq!(meta["filter"]["mz"]["spectra_data"]["points_removed"], 0);
+    let ms1 = dir.join("ms1.mzpeak");
+    ok(&convert(&src, &ms1, &["--ms-level", "1"]));
+    for m in ["spectra_data.parquet", "spectra_peaks.parquet", "spectra_metadata.parquet"] {
+        assert_eq!(member(&out, m), member(&ms1, m), "{m}");
+    }
+}
+
+/// M9: the archive options without -o are refused, not silently ignored; `--mz -500` and a bound in
+/// scientific notation parse; a config-file `mz:` on the mzML export is refused.
+#[test]
+fn mz_without_output_and_open_or_scientific_bounds() {
+    let dir = scratch("mz_cli");
+    let src = source(TINY, &dir, &[]);
+    for args in [&["--mz", "400-500"][..], &["--keep-aux", "x"], &["--rt", "1-2"]] {
+        let mut a: Vec<&OsStr> = vec![src.as_os_str()];
+        a.extend(args.iter().map(OsStr::new));
+        refused(&mzpc(&a), "give -o");
+    }
+    let out = dir.join("out.mzpeak");
+    ok(&convert(&src, &out, &["--mz", "-12.5"]));
+    assert_eq!(index(&out)["metadata"]["filter"]["mz"]["all_levels"], serde_json::json!([0.0, 12.5]));
+    ok(&convert(&src, &out, &["--mz", "5e0-1.25E1"]));
+    assert_eq!(index(&out)["metadata"]["filter"]["mz"]["all_levels"], serde_json::json!([5.0, 12.5]));
+    let cfg = dir.join("cfg.yaml");
+    std::fs::write(&cfg, "mz: [\"5-12\"]\n").unwrap();
+    refused(&convert(&src, &dir.join("out.mzML"), &["--config", cfg.to_str().unwrap()]), "not honoured by the .mzpeak → mzML export");
 }

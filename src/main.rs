@@ -612,7 +612,7 @@ struct Cli {
     /// every MS level and `LEVEL:MIN-MAX` for one (overriding the general range there). Repeatable.
     /// Spectra stay, with zero points when none is in range; their point counts, TIC, base peak and
     /// observed m/z range are recomputed.
-    #[arg(long, value_name = "[LEVEL:]MIN-MAX")]
+    #[arg(long, value_name = "[LEVEL:]MIN-MAX", allow_hyphen_values = true)]
     mz: Vec<String>,
 
     /// mzPeak input only, without `-o`: write the members matching this glob (repeatable) below
@@ -1605,6 +1605,21 @@ fn run(cli: &Cli, cfg: &Settings) -> Result<i32> {
     if cfg.extract_dir.is_some() && cfg.extract.is_empty() {
         bail!("--extract-dir is where --extract writes; give --extract GLOB too");
     }
+    // The archive options write a new archive: without -o they would only inspect the input and
+    // exit 0 (a command-line flag or a config-file key alike).
+    if cfg.output.is_none() {
+        let mut set: Vec<&str> = Vec::new();
+        for (on, flag) in [(cfg.rt.is_some(), "--rt"), (!cfg.ms_level.is_empty(), "--ms-level"), (!cfg.drop_aux.is_empty(), "--drop-aux"),
+            (!cfg.keep_aux.is_empty(), "--keep-aux"), (!cfg.add_file.is_empty(), "--add-file"), (!cfg.mz.is_empty(), "--mz")]
+        {
+            if on {
+                set.push(flag);
+            }
+        }
+        if !set.is_empty() {
+            bail!("{} write a new archive (or mzML); give -o (they are not applied without one)", set.join(", "));
+        }
+    }
     if let Some(path) = &cfg.mzqc {
         if cfg.output.is_some() {
             mzqc::set(mzqc::load(path)?);
@@ -1735,6 +1750,17 @@ fn run(cli: &Cli, cfg: &Settings) -> Result<i32> {
         // to a narrow RT window then hand the small mzML to a search engine" workflow. Otherwise the
         // filter writes a new `.mzpeak` (aux drop/inject + spectrum-level filtering).
         if cfg.output_format == OutputFormat::Mzml {
+            // The member options and --mz have no effect on the export, whether the command line or
+            // a config file set them (`refuse_unsupported_flags` sees the command line only).
+            let mut dropped: Vec<&str> = Vec::new();
+            for (on, flag) in [(!cfg.keep_aux.is_empty(), "--keep-aux"), (!cfg.add_file.is_empty(), "--add-file"), (!cfg.mz.is_empty(), "--mz")] {
+                if on {
+                    dropped.push(flag);
+                }
+            }
+            if !dropped.is_empty() {
+                bail!("{} not honoured by the .mzpeak → mzML export (set on the command line or in the config file); drop them, or write a .mzpeak", dropped.join(", "));
+            }
             filter_mzpeak_to_mzml(&cli.input, &output, &opts)
                 .with_context(|| format!("filtering {} to mzML", cli.input.display()))?;
             return Ok(exit::OK);

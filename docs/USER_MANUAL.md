@@ -682,21 +682,40 @@ one no signature covers, and this tool does not sign); a name another member hol
 archive's that stays (drop it in the same run with `--drop-aux NAME` to replace it), the `--sdrf` or
 `--mzqc` member, or another `--add-file`; `mzpeak_index.json`; any name a reader classifies as a
 core facet or the provenance table by its suffix (`spectra_data.parquet`, `…chromatograms_metadata.parquet`,
-`provenance.parquet`, …); and a name that is empty, absolute (`/x`, `C:/x`), holds a backslash,
-or has an empty, `.` or `..` segment. The `filter` block lists the names under `added_files` (and
+`provenance.parquet`, …); and a name that is empty, absolute (`/x`, `C:/x`), holds a backslash or a
+`:`, has an empty, `.` or `..` segment, or names a Windows device (`CON`, `PRN`, `AUX`, `NUL`,
+`COM1`–`COM9`, `LPT1`–`LPT9`, in any letter case, with or without an extension). The `filter` block lists the names under `added_files` (and
 `injected_aux`).
 
 **`--extract <GLOB>`** (repeatable) with **`--extract-dir <DIR>`** (default: the current directory)
 writes the members a glob matches below DIR under their member names (`vendor/a.method.gz` →
-`DIR/vendor/a.method.gz`), creating the directories it needs; there is no `-o`. Each member is
-streamed into `<file>.tmp` while its SHA-512 is taken, and renamed into place only when the hash
-matches the `checksum` of its index entry: a member that fails the check is not written, and the
-run fails. A member the index does not list (`mzpeak_index.json` itself) is written with a warning
-that it was not checked. **Refused before anything is written:** a member name that would leave DIR
-(absolute, a `..` segment, a backslash: a "zip slip"), a target that exists (unless `--force`) or is a
-directory, and globs that match no member. A directory below DIR that is a symbolic link out of it
-stops the run. `--extract-mzqc FILE` (§4.4) is the one-member form for the embedded mzQC, and takes
-the same path; both can be given in one run.
+`DIR/vendor/a.method.gz`), creating the directories it needs; there is no `-o`.
+
+**Checked before anything is created or written**, for every selected member at once:
+- every glob matches a member (one that matches nothing refuses the run);
+- no member name is unsafe: absolute, a `..` segment, a backslash, a `:`, a Windows device name (a
+  "zip slip" is refused, not cleaned up);
+- the archive's ZIP directory holds no name twice, and the index lists each selected member once,
+  **with a checksum** (Draft 6 requires one for every member; one recorded as null is refused). A
+  member the index does not list at all — only `mzpeak_index.json` itself — is written with a
+  warning that it was not checked;
+- no two targets would be one file on a case-insensitive or Unicode-normalising filesystem (APFS,
+  HFS+, NTFS): names that differ only in letter case, or in accents (precomposed or combining), are
+  refused together on every filesystem — conservatively, `café` and `cafè` count as one; and no
+  target is a file where another target needs a directory (`a` and `a/b`);
+- every path component that already exists below DIR is a real directory — not a symbolic link,
+  not a file — and no target exists (unless `--force`) or is a directory.
+
+Then each member is streamed into a **randomly named temporary file created exclusively**
+(`O_EXCL`, so nothing planted under any name is followed, truncated or reused) in its target's
+directory while its SHA-512 is taken; the directories are checked again and the file is renamed onto
+its target only when the hash matches the index (without `--force`, a rename that would replace a
+file that appeared meanwhile fails). A member that fails its checksum leaves nothing behind and the
+run fails. **Residual risk:** a concurrent local process that replaces a checked directory below DIR
+with a symbolic link between the last check and the rename is not defended against; extract into a
+directory no one else writes to. `--extract-mzqc FILE` (§4.4) is the one-member form for the
+embedded mzQC and takes the same path (a missing checksum refuses it too); both can be given in one
+run.
 
 ```sh
 mzpeak-convert run.mzpeak --extract 'vendor/*' --extract 'run.mzQC' --extract-dir run_files
@@ -709,37 +728,56 @@ ends); `--mz LEVEL:MIN-MAX` sets the range of the spectra of one MS level and **
 general one there. Repeatable, one general range and one per level at most: `--mz 400-1200 --mz
 2:100-2000` keeps 400–1200 in MS1 (and every level without a range of its own) and 100–2000 in MS2;
 `--mz 2:150-` cuts MS2 only, from 150 up, and leaves every other spectrum whole. A bound left out
-is open (`-500` is 0–500). A `.mzpeak` input only, and it combines with `--rt`, `--ms-level` and the
-member options; the archive → mzML export refuses it.
+is open (`--mz -500` is 0–500); a bound may be written in scientific notation (`1e-3-5e2`). A
+`.mzpeak` input only, with `-o` (without one the run fails: the archive options are not applied by
+an inspection), and it combines with `--rt`, `--ms-level` and the member options: the spectra those
+leave out are neither cut nor counted. The archive → mzML export refuses it, from the command line
+or a config file.
+
+**Which points stay** is decided on the m/z the archive's reader returns: every spectrum the run
+keeps that has a range is read through the vendored reader, so a point the writer stored as a
+zero-run marker (a null m/z) is judged by the m/z the reader reconstructs for it from the
+spectrum's delta model, a TOF-grid point by its reconstructed m/z, and a 32-bit m/z by its 32-bit
+value. The facets are then cut by position, whatever their Parquet batches.
 
 Both spectrum signal facets are cut, `spectra_data` (profile) and `spectra_peaks` (centroids), in
 either layout:
 
-- **point layout:** the points outside the range are left out (a point whose m/z the writer nulled
-  as a zero-run marker goes with its neighbours);
-- **chunked layout:** a chunk whose points all lie in the range is copied as it is and a chunk with
-  none is left out. Only a chunk the boundary crosses is decoded and encoded again, with its own
-  encoding: a `basic` or `delta` chunk keeps the stored values of its kept points (the first kept
-  point becomes the chunk start: delta decoding adds the same differences up from the same value, so
-  every kept m/z comes back bit for bit; a delta chunk with null markers goes through the writer's
-  own delta encoder and is decoded again to check it); a numpress-linear chunk is compressed again
-  **with its own fixed point**, so each kept m/z decodes to exactly the value it decoded to before
-  (checked). Where that fixed point cannot encode the kept run — one that starts later in a chunk
-  near m/z 0 can overflow the codec's integers — the chunk is compressed under the codec's own choice
-  for the kept values, its largest m/z change measured, checked against the codec's bound and stated
-  in the `filter` block (`numpress_chunks_reencoded`, `numpress_max_abs_mz_change`), with a warning; a grid chunk keeps its kept points' grid indices under the
-  row's model. Every per-point array beside the m/z — intensity, ion mobility (a list or a grid such
-  as the timsTOF mobility indices), any other — is cut to the same points, so the arrays stay in
-  lockstep. A chunk whose m/z axis is an integer TOF index, or an array behind a byte transform
-  other than numpress-linear m/z, is refused.
+- **point layout:** the rows of the points outside the range are left out. A kept zero-run marker
+  of a spectrum the cut changes is written with the m/z the reader reconstructed for it (and its
+  null intensity as the 0 the reader returns), so the reader returns the same values from the cut
+  spectrum, whose neighbours have changed;
+- **chunked layout:** a chunk whose points all stay is copied as it is and a chunk with none is left
+  out. Only a chunk the boundary crosses is encoded again, with its own encoding. A `basic` or
+  `delta` chunk without null markers keeps the stored values of its kept points (the first kept
+  point becomes the chunk start: delta decoding adds the same differences up from the same value,
+  so every kept m/z comes back bit for bit); one with markers, or whose kept points are not one run,
+  is encoded from the values the reader returns (the markers filled in) by the writer's own encoder
+  and decoded again to check it. A numpress-linear chunk is compressed again **with its own fixed
+  point**, so each kept m/z decodes to exactly the value it decoded to before. Where that fixed
+  point cannot encode the kept run (a run that starts later in a chunk near m/z 0 can overflow the
+  codec's integers), the codec's own choice is tried, and accepted only if no kept m/z moves by more
+  than the **source chunk's** own bound (`0.5 / fixed point` plus four ulp, §8); the change is then
+  stated in the `filter` block (`numpress_chunks_reencoded`, `numpress_max_abs_mz_change`) with a
+  warning, and the summaries below use the values written. Otherwise the run is refused rather than
+  storing coarser m/z. A grid chunk keeps its kept points' grid indices under the row's model.
+  Every per-point array beside the m/z — every intensity column (a row may hold its values in one
+  of several), ion mobility (a list or a grid such as the timsTOF mobility indices), a
+  numpress-SLOF or -PIC byte column (decoded, cut, encoded again with its own fixed point and
+  checked bit for bit) — is cut to the same points. A chunk whose m/z axis is an integer TOF index,
+  or an array behind another byte transform, is refused.
 
 What a spectrum lost is written back into `spectra_metadata` for **each spectrum the cut changed**
 (the others keep their row as it was): `number_of_data_points` (the points kept in `spectra_data`),
 `number_of_peaks` (in `spectra_peaks`, or of a centroid spectrum stored in `spectra_data`), and —
-from the kept points of the profile data where the spectrum has any, else of its peaks, the
-writer's rule — `total_ion_current`, `base_peak_mz` / `base_peak_intensity` and
-`lowest_observed_mz` / `highest_observed_mz`. A per-point auxiliary array of the metadata row is cut
-with the points (and its `items` count with it). A spectrum with no point left **stays**, with zero
+the writer's rule applied to what the cut left: the kept profile points when any are left, else the
+kept peaks — `total_ion_current`, `base_peak_mz` / `base_peak_intensity` and `lowest_observed_mz` /
+`highest_observed_mz` (a spectrum whose profile is cut away entirely takes them from its surviving
+centroids). A per-point auxiliary array of the metadata row belongs to the facet the writer took it
+from — `spectra_data` when the spectrum has profile points (the writer keeps that path's arrays when
+it writes both), else `spectra_peaks` — and is cut with that facet's points (its `items` count with
+it). One whose length is not that facet's point count, or that states no length, is kept whole with
+a warning; one of one value per point stored encoded is refused. A spectrum with no point left **stays**, with zero
 points, a total ion current of 0 and no base peak or observed range (`--ms-level` and `--rt` are the
 filters that remove spectra). The footers' point counts follow. Left as they are: precursors,
 selected ions and isolation windows, the scan windows, the wavelength spectra, the chromatograms

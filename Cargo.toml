@@ -29,6 +29,9 @@ mzpeaks = "=1.0.9"
 # point, and a delta chunk decoded in its stored float type. Both already in the tree (mzpeak_prototyping).
 numpress-rs = "1.1.0"
 num-traits = "0.2"
+# `--extract`: each member is written to an exclusively created, randomly named temporary file
+# (O_EXCL) beside its target. Already in the tree (3.27) through the dependencies.
+tempfile = "3"
 
 # Reference mzPeak writer, vendored locally (default-features=false drops the async/tokio/
 # object_store stack — local-file-only). This is also the seam we will extend for the native

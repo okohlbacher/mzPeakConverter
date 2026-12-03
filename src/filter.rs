@@ -133,6 +133,16 @@ pub fn check_member_name(name: &str) -> Result<()> {
         if part.is_empty() || part == "." || part == ".." {
             bail!("member name {name:?} has an empty, `.` or `..` segment");
         }
+        if part.contains(':') {
+            bail!("member name {name:?} holds a `:` (a drive or a Windows alternate data stream)");
+        }
+        // Windows device names, with or without an extension, in any letter case.
+        let stem = part.split('.').next().unwrap_or(part).trim_end().to_ascii_uppercase();
+        let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && matches!(stem.as_bytes()[3], b'1'..=b'9'));
+        if device {
+            bail!("member name {name:?} names a Windows device ({part})");
+        }
     }
     Ok(())
 }
@@ -332,21 +342,17 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
 
     // ── --mz: which spectra take which range ────────────────────────────────────────────────────
     let spectrum_meta = find_member(&orig_files, EntityType::Spectrum, DataKind::Metadata).map(|e| e.name.clone());
-    let mz_levels: Option<HashMap<u64, u8>> = match (&opts.mz, &spectrum_meta) {
+    let mz_levels: HashMap<u64, u8> = match (&opts.mz, &spectrum_meta) {
         (Some(_), None) => bail!("--mz: {} has no spectrum metadata facet", input.display()),
-        (Some(ranges), Some(meta)) => {
+        (Some(_), Some(meta)) => {
             let bytes = archive.read(meta)?;
             let facet = ParquetRecordBatchReaderBuilder::try_new(bytes_of(&bytes))?;
             if facet.schema().column_with_name("spectrum").is_some() {
                 bail!("{} uses the pre-0.7.0 packed metadata layout; reconvert the source before filtering by m/z", input.display());
             }
-            if ranges.per_level() {
-                Some(crate::mz_cut::levels_of(facet.build()?.map(|b| b.map_err(anyhow::Error::from)))?)
-            } else {
-                None
-            }
+            crate::mz_cut::levels_of(facet.build()?.map(|b| b.map_err(anyhow::Error::from)))?
         }
-        _ => None,
+        _ => HashMap::new(),
     };
 
     // ── survivors ───────────────────────────────────────────────────────────────────────────────
@@ -476,44 +482,68 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
     // refreshed from, in whatever order the archive stores its members. Held until the member loop
     // writes them in their place.
     let mut precut: HashMap<String, (Vec<u8>, bool)> = HashMap::new();
-    let (mut mz_data, mut mz_peaks): (Option<crate::mz_cut::FacetCut>, Option<crate::mz_cut::FacetCut>) = (None, None);
+    let (mut mz_data, mut mz_peaks): (Option<crate::mz_cut::FacetPlan>, Option<crate::mz_cut::FacetPlan>) = (None, None);
     if let Some(ranges) = &opts.mz {
+        // The facets, their layout and the spectra with rows in them.
+        let mut facets = Vec::new();
         for kind in [DataKind::DataArray, DataKind::Peaks] {
-            let Some(entry) = find_member(&orig_files, EntityType::Spectrum, kind.clone()).cloned() else { continue };
-            let name = entry.name.clone();
-            let bytes = archive.read(&name)?;
-            let class = classify_facet(&bytes, &entry).with_context(|| format!("classifying facet {name}"))?;
-            let Facet::SpectrumData(field) = &class else {
-                bail!("--mz: {name} is not laid out as a spectrum signal facet (no struct with a spectrum_index)");
+            let Some(entry) = find_member(&orig_files, EntityType::Spectrum, kind.clone()).cloned() else {
+                facets.push(None);
+                continue;
             };
+            let bytes = archive.read(&entry.name)?;
+            let class = classify_facet(&bytes, &entry).with_context(|| format!("classifying facet {}", entry.name))?;
+            let Facet::SpectrumData(field) = class.clone() else {
+                bail!("--mz: {} is not laid out as a spectrum signal facet (no struct with a spectrum_index)", entry.name);
+            };
+            let present = signal_spectra(&bytes, &field).with_context(|| format!("reading the spectrum indices of {}", entry.name))?;
+            let info = crate::mz_cut::FacetInput { present, point: field == "point" };
+            facets.push(Some((entry, bytes, class, field, info)));
+        }
+        // Which points stay, decided on the m/z the reader returns, for the spectra the run keeps.
+        let keep = |i: u64| spectra.is_none_or(|s| s.kept.contains(i));
+        let info = |k: usize| facets[k].as_ref().map(|f| &f.4);
+        let (data_plan, peaks_plan) = crate::mz_cut::plan(input, ranges, &mz_levels, &keep, info(0), info(1))
+            .context("--mz: reading the spectra")?;
+        for (facet, mut plan) in facets.into_iter().zip([data_plan, peaks_plan]) {
+            let (Some((entry, bytes, class, field, _)), Some(plan_ref)) = (facet, plan.as_mut()) else { continue };
+            let name = entry.name.clone();
             let builder = ParquetRecordBatchReaderBuilder::try_new(bytes_of(&bytes))?;
-            let cutter = crate::mz_cut::Cutter::new(builder.metadata(), builder.schema(), field, ranges, mz_levels.as_ref(), &name)?;
+            let cutter = crate::mz_cut::Cutter::new(builder.metadata(), builder.schema(), &field, plan_ref, &name)?;
             drop(builder);
             let mut repair = repairs.remove(&name).unwrap_or_default();
             if grid_migrated {
                 repair.migrate_grid = true;
             }
-            let out = process_parquet(&name, &bytes, class, spectra, opts, chrom_kept.as_ref(),
-                wavelength_survivors.as_ref(), &repair, Some(MzStep::Cut(&cutter)))
-                .with_context(|| format!("cutting facet {name} to the --mz range"))?;
+            let any = plan_ref.any();
+            let out = if any || filtering_spectra || repair.needed() {
+                Some(process_parquet(&name, &bytes, class, spectra, opts, chrom_kept.as_ref(),
+                    wavelength_survivors.as_ref(), &repair, any.then_some(MzStep::Cut(&cutter)))
+                    .with_context(|| format!("cutting facet {name} to the --mz range"))?)
+            } else {
+                None
+            };
             scale_repaired |= repair.scale_applied.get();
-            let cut = cutter.finish();
-            log::info!("--mz: {name}: {} spectra cut, {} points removed", cut.spectra.values().filter(|s| s.touched()).count(), cut.points_removed());
-            if cut.numpress_reencoded > 0 {
+            let outcome = cutter.finish().with_context(|| format!("cutting facet {name} to the --mz range"))?;
+            crate::mz_cut::absorb(plan_ref, &outcome);
+            log::info!("--mz: {name}: {} spectra cut, {} points removed", plan_ref.spectra_changed(), plan_ref.points_removed());
+            if plan_ref.numpress_reencoded > 0 {
                 log::warn!(
-                    "--mz: {name}: {} numpress-linear chunks could not keep their fixed point and were compressed under \
-                     the codec's choice for the kept values; their m/z moved by at most {:e} (the filter block's \
+                    "--mz: {name}: {} numpress-linear chunks could not keep their fixed point and were compressed again \
+                     within the source chunks' error bound; their m/z moved by at most {:e} (the filter block's \
                      `numpress_max_abs_mz_change`)",
-                    cut.numpress_reencoded, cut.numpress_max_error
+                    plan_ref.numpress_reencoded, plan_ref.numpress_max_error
                 );
             }
             // Nothing cut and nothing else to change: the member is copied byte for byte.
-            let unchanged = !cut.any() && !filtering_spectra && !repair.needed();
-            precut.insert(name, if unchanged { (bytes, false) } else { (out, true) });
-            if kind == DataKind::DataArray { mz_data = Some(cut) } else { mz_peaks = Some(cut) }
+            precut.insert(name, match out {
+                Some(out) => (out, true),
+                None => (bytes, false),
+            });
+            if entry.data_kind == DataKind::DataArray { mz_data = plan } else { mz_peaks = plan }
         }
     }
-    let mz_changed = mz_data.iter().chain(&mz_peaks).any(crate::mz_cut::FacetCut::any);
+    let mz_changed = mz_data.iter().chain(&mz_peaks).any(crate::mz_cut::FacetPlan::any);
     let mz_refresh = mz_changed.then(|| MzStep::Refresh(mz_data.as_ref(), mz_peaks.as_ref()));
 
     // ── write the output archive ────────────────────────────────────────────────────────────────
@@ -749,6 +779,20 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
     Ok(())
 }
 
+/// The spectrum indices with rows in a signal facet (its `<field>.spectrum_index`).
+fn signal_spectra(bytes: &[u8], field: &str) -> Result<BTreeSet<u64>> {
+    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes_of(bytes))?;
+    let mask = ProjectionMask::columns(builder.parquet_schema(), [format!("{field}.spectrum_index").as_str()]);
+    let mut out = BTreeSet::new();
+    for batch in builder.with_projection(mask).build()? {
+        let batch = batch?;
+        let s = struct_col(&batch, field).ok_or_else(|| anyhow!("expected `{field}` struct column"))?;
+        let idx = s.column_by_name("spectrum_index").and_then(to_u64).ok_or_else(|| anyhow!("no integer {field}.spectrum_index"))?;
+        out.extend(idx.iter().flatten());
+    }
+    Ok(out)
+}
+
 /// The index entry of an `--add-file` member, without the checksum (`finish_preserving_index` fills
 /// it in from the bytes written): entity type and data kind `other`, no parameters — a member whose
 /// format no PSI-MS term this tool sets names (an image, a PDF, a table).
@@ -764,8 +808,8 @@ fn add_file_index_entry(name: &str) -> serde_json::Value {
 
 /// What `--mz` did, for the index ([`carry_index_metadata`]).
 struct MzOutcome<'a> {
-    data: Option<&'a crate::mz_cut::FacetCut>,
-    peaks: Option<&'a crate::mz_cut::FacetCut>,
+    data: Option<&'a crate::mz_cut::FacetPlan>,
+    peaks: Option<&'a crate::mz_cut::FacetPlan>,
     /// A point was removed from some spectrum.
     changed: bool,
 }
@@ -1471,7 +1515,7 @@ fn process_parquet(
 #[derive(Clone, Copy)]
 enum MzStep<'a> {
     Cut(&'a crate::mz_cut::Cutter<'a>),
-    Refresh(Option<&'a crate::mz_cut::FacetCut>, Option<&'a crate::mz_cut::FacetCut>),
+    Refresh(Option<&'a crate::mz_cut::FacetPlan>, Option<&'a crate::mz_cut::FacetPlan>),
 }
 
 /// How to recompute the per-facet count KVs after filtering.
@@ -1545,6 +1589,16 @@ where
     let intensity = signal_key.zip(signal_index.as_ref())
         .and_then(|((_, field), index)| axis_buffer(index, field, "MS:1000515", "chunk_secondary"))
         .map_or("intensity", |(name, _)| name);
+    // Further intensity columns of a spectrum facet (a third-party layout may hold the intensities of
+    // one row in another column): a row's point count is its first non-null intensity list.
+    let alternates: Vec<String> = match (signal_key, signal_index.as_ref()) {
+        (Some((_, field)), Some(index)) if matches!(mode, CountMode::SpectrumData(_)) => index["entries"].as_array().into_iter().flatten()
+            .filter(|e| e["array_type"] == "MS:1000515" && e["buffer_format"] == "chunk_secondary")
+            .filter_map(|e| e["path"].as_str()?.split_once('.').filter(|(root, _)| root == field).map(|(_, c)| c.to_string()))
+            .filter(|c| c != intensity)
+            .collect(),
+        _ => Vec::new(),
+    };
     let reader = builder.build()?;
 
     // Preserve original KV except ARROW:schema (regenerated) and the count keys we recompute.
@@ -1646,7 +1700,7 @@ where
             } else {
                 out
             };
-            accumulate_counts(&out, mode, intensity, &mut rows, &mut points, &mut keys);
+            accumulate_counts(&out, mode, intensity, &alternates, &mut rows, &mut points, &mut keys);
             write_row_groups(&mut writer, &mut row_groups, out, None)?;
         }
         // Append the recomputed counts as footer KV.
@@ -1663,6 +1717,7 @@ fn accumulate_counts(
     batch: &RecordBatch,
     mode: &CountMode,
     intensity: &str,
+    alternates: &[String],
     rows: &mut u64,
     points: &mut u64,
     keys: &mut BTreeSet<u64>,
@@ -1686,7 +1741,7 @@ fn accumulate_counts(
                     }
                 }
                 // point layout: one row per data point; chunk layout: sum the intensity-list items.
-                match intensity_list_len(s, intensity) {
+                match spectrum_points(s, intensity, alternates) {
                     Some(n) => *points += n,
                     None => *points += batch.num_rows() as u64,
                 }
@@ -1732,6 +1787,29 @@ fn accumulate_counts(
 /// a chunk-layout facet). `intensity` is always a populated plain list, unlike the m/z/time value list
 /// which may be empty when a numpress transform is active. Returns None for point-layout structs
 /// (scalar `intensity`), where the data-point count is the row count.
+/// A spectrum signal batch's points: [`intensity_list_len`], or, with further intensity columns,
+/// each row's first non-null intensity list.
+fn spectrum_points(s: &StructArray, intensity: &str, alternates: &[String]) -> Option<u64> {
+    if alternates.is_empty() {
+        return intensity_list_len(s, intensity);
+    }
+    let lists: Vec<Vec<Option<u64>>> = std::iter::once(intensity).chain(alternates.iter().map(String::as_str))
+        .filter_map(|name| s.column_by_name(name))
+        .filter_map(|col| {
+            let offsets: Vec<i64> = match col.data_type() {
+                DataType::LargeList(_) => col.as_any().downcast_ref::<LargeListArray>()?.value_offsets().to_vec(),
+                DataType::List(_) => col.as_any().downcast_ref::<arrow::array::ListArray>()?.value_offsets().iter().map(|&o| o as i64).collect(),
+                _ => return None,
+            };
+            Some((0..col.len()).map(|r| col.is_valid(r).then(|| (offsets[r + 1] - offsets[r]) as u64)).collect())
+        })
+        .collect();
+    if lists.is_empty() {
+        return None;
+    }
+    Some((0..s.len()).map(|r| lists.iter().find_map(|l| l[r]).unwrap_or(0)).sum())
+}
+
 fn intensity_list_len(s: &StructArray, name: &str) -> Option<u64> {
     let col = s.column_by_name(name)?;
     match col.data_type() {
@@ -3320,9 +3398,9 @@ fn carry_index_metadata(
     }
     if let Some(ranges) = &opts.mz {
         let mut block = ranges.to_json();
-        let count = |cut: Option<&crate::mz_cut::FacetCut>| cut.map(|c| {
+        let count = |cut: Option<&crate::mz_cut::FacetPlan>| cut.map(|c| {
             let mut v = serde_json::json!({
-                "spectra_changed": c.spectra.values().filter(|s| s.touched()).count(),
+                "spectra_changed": c.spectra_changed(),
                 "points_removed": c.points_removed(),
             });
             // Only when it happened: a numpress chunk compressed under another fixed point.
@@ -3508,98 +3586,203 @@ fn index_file_entries(index: &serde_json::Value) -> Result<HashMap<String, FileE
 }
 
 /// `--extract-mzqc`: write the mzQC embedded in the archive `input` to `dest`, after checking its
-/// bytes against the SHA-512 the index records. Written beside `dest` and renamed onto it, so a
-/// failure leaves no partial file; an existing `dest` needs `force`. The same path as `--extract`
-/// ([`extract_member`]).
+/// bytes against the SHA-512 the index records. The same path as `--extract` ([`write_member`]): an
+/// exclusive temporary beside `dest`, renamed onto it once the hash matches; an existing `dest` needs
+/// `force`.
 pub fn extract_mzqc(input: &Path, dest: &Path, force: bool) -> Result<()> {
     let (mut archive, index) = RewriteInput::open(input)?;
+    archive.refuse_duplicate_names(input)?;
     let entry = crate::mzqc::find_entry(&index)
         .with_context(|| format!("{} holds no mzQC (no index entry with {} or named {})", input.display(), crate::mzqc::FORMAT_ACCESSION, crate::mzqc::MEMBER))?;
-    let name = entry["name"].as_str().context("the mzQC index entry has no name")?;
-    if dest.exists() && !force {
+    let name = entry["name"].as_str().context("the mzQC index entry has no name")?.to_string();
+    let recorded = indexed_checksum(&index, &name, input)?
+        .with_context(|| format!("{name} in {} is not listed in its index", input.display()))?;
+    if std::fs::symlink_metadata(dest).is_ok() && !force {
         bail!("{} exists (use --force to overwrite)", dest.display());
     }
-    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    }
-    let (size, checked) = extract_member(&mut archive, name, entry["checksum"].as_str(), dest)
+    let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let size = write_member(&mut archive, &name, Some(&recorded), dest, force, &|| Ok(()))
         .with_context(|| format!("{name} in {}", input.display()))?;
-    if !checked {
-        log::warn!("{name} has no checksum in the index; extracted unchecked");
-    }
-    println!("extracted:     {name} -> {} ({size} bytes{})", dest.display(), if checked { ", SHA-512 checked" } else { "" });
+    println!("extracted:     {name} -> {} ({size} bytes, SHA-512 checked)", dest.display());
     Ok(())
+}
+
+/// The SHA-512 the index records for member `name`: `None` when the index does not list it; an
+/// error when it lists it twice, or without a checksum (Draft 6 requires one for every member).
+fn indexed_checksum(index: &serde_json::Value, name: &str, input: &Path) -> Result<Option<String>> {
+    let entries: Vec<&serde_json::Value> = index["files"].as_array().into_iter().flatten().filter(|e| e["name"] == name).collect();
+    match entries.as_slice() {
+        [] => Ok(None),
+        [entry] => match entry["checksum"].as_str() {
+            Some(sum) => Ok(Some(sum.to_string())),
+            None => bail!(
+                "{name} in {}: its index entry records no SHA-512 checksum (Draft 6 requires one for every member); \
+                 not extracted",
+                input.display()
+            ),
+        },
+        _ => bail!("{name} in {} is listed {} times in its index; not extracted", input.display(), entries.len()),
+    }
 }
 
 /// `--extract GLOB… [--extract-dir DIR]`: write every member of `input` a glob matches below `dir`,
-/// under its member name. Each member's bytes are checked against the SHA-512 its index entry
-/// records (a member the index does not list — the index itself — is written with a warning). A
-/// name that would leave `dir` (absolute, `..`, a backslash) is refused, as is an existing file
-/// unless `force`. Everything is checked before the first file is written; each file is streamed
-/// into a temporary beside its target and renamed onto it once its checksum matched.
+/// under its member name, each checked against the SHA-512 its index entry records.
+///
+/// Everything is checked before anything is created: every glob matches a member; no member name is
+/// unsafe ([`check_member_name`]: absolute, `..`, a backslash, a `:`, a Windows device name); the
+/// archive holds no member name twice, in its ZIP directory or in its index, and every selected
+/// member its index lists has a checksum; no two targets collide where a case-insensitive or
+/// Unicode-normalising filesystem would make them one file ([`collision_key`]), and none is a
+/// directory another target needs; every path component that exists below `dir` is a real
+/// directory, not a symbolic link; and no target exists, unless `force`. Then each member is
+/// streamed into an exclusively created temporary file (a random name, `O_EXCL`) in its target's
+/// directory while its SHA-512 is taken, and renamed onto the target only when the hash matches, after
+/// the directories are checked again. A concurrent local process that swaps a checked directory for
+/// a link between that last check and the rename is not defended against (the manual says so).
 pub fn extract_members(input: &Path, globs: &[String], dir: &Path, force: bool) -> Result<()> {
     let (mut archive, index) = RewriteInput::open(input)?;
+    archive.refuse_duplicate_names(input)?;
     let files = index_file_entries(&index)?;
-    let checksums: HashMap<&str, Option<&str>> = index["files"].as_array().into_iter().flatten()
-        .filter_map(|e| Some((e["name"].as_str()?, e["checksum"].as_str()))).collect();
     let names = archive.names(&files);
+    let unmatched: Vec<&String> = globs.iter().filter(|g| !names.iter().any(|n| glob_match(g, n))).collect();
+    if !unmatched.is_empty() {
+        bail!(
+            "--extract: {unmatched:?} match no member of {}; nothing was extracted (`mzpeak-convert {}` lists them)",
+            input.display(),
+            input.display()
+        );
+    }
     let matched: Vec<&String> = names.iter().filter(|n| globs.iter().any(|g| glob_match(g, n))).collect();
-    for glob in globs {
-        if !names.iter().any(|n| glob_match(glob, n)) {
-            log::warn!("--extract {glob:?} matches no member of {}", input.display());
-        }
-    }
-    if matched.is_empty() {
-        bail!("--extract: no member of {} matches {globs:?} (`mzpeak-convert {}` lists them)", input.display(), input.display());
-    }
-    // Every target first: a refusal leaves nothing written.
-    let mut targets = Vec::with_capacity(matched.len());
+    let root = match dir.canonicalize() {
+        Ok(root) => root,
+        Err(_) if !dir.exists() => std::path::absolute(dir).with_context(|| format!("resolving {}", dir.display()))?,
+        Err(e) => return Err(e).with_context(|| format!("resolving {}", dir.display())),
+    };
+    let mut plans: Vec<(String, Vec<String>, Option<String>)> = Vec::with_capacity(matched.len());
+    let mut keys: HashMap<String, &String> = HashMap::new();
+    let mut dirs: HashMap<String, &String> = HashMap::new();
     for name in &matched {
-        check_member_name(name).with_context(|| format!("--extract: member {name:?} of {} would be written outside {}", input.display(), dir.display()))?;
-        let target = name.split('/').fold(dir.to_path_buf(), |path, part| path.join(part));
-        if target.exists() && !force {
-            bail!("{} exists (use --force to overwrite); nothing was extracted", target.display());
+        check_member_name(name).with_context(|| format!("--extract: member {name:?} of {} would not be written below {}", input.display(), dir.display()))?;
+        let recorded = indexed_checksum(&index, name, input)?;
+        let parts: Vec<String> = name.split('/').map(str::to_string).collect();
+        let key = collision_key(name);
+        if let Some(other) = keys.insert(key.clone(), name) {
+            bail!("--extract: {other:?} and {name:?} would be one file on a case-insensitive or Unicode-normalising filesystem; nothing was extracted");
         }
-        if target.is_dir() {
-            bail!("{} is a directory; nothing was extracted", target.display());
+        for k in 1..parts.len() {
+            dirs.insert(collision_key(&parts[..k].join("/")), name);
         }
-        targets.push(((*name).clone(), target));
+        plans.push(((*name).clone(), parts, recorded));
     }
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let root = dir.canonicalize().with_context(|| format!("resolving {}", dir.display()))?;
-    for (name, target) in &targets {
-        let parent = target.parent().expect("a member path has a parent below the directory");
-        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-        // A directory below `dir` that is a symbolic link out of it would carry the file elsewhere.
-        if !parent.canonicalize().with_context(|| format!("resolving {}", parent.display()))?.starts_with(&root) {
-            bail!("{}: {} leads outside {} (a symbolic link); not extracted", name, parent.display(), dir.display());
+    for (key, name) in &keys {
+        if let Some(other) = dirs.get(key) {
+            bail!("--extract: {name:?} is a file where {other:?} needs a directory; nothing was extracted");
         }
-        let recorded = checksums.get(name.as_str()).copied().flatten();
-        let (size, checked) = extract_member(&mut archive, name, recorded, target)
+    }
+    for (name, parts, _) in &plans {
+        check_below(&root, parts, force).with_context(|| format!("--extract {name}"))?;
+    }
+    // Everything checked: now the directories and files.
+    std::fs::create_dir_all(&root).with_context(|| format!("creating {}", dir.display()))?;
+    let root = root.canonicalize().with_context(|| format!("resolving {}", dir.display()))?;
+    for (name, parts, recorded) in &plans {
+        let mut parent = root.clone();
+        for part in &parts[..parts.len() - 1] {
+            parent.push(part);
+            match std::fs::symlink_metadata(&parent) {
+                Ok(m) if m.is_dir() => {}
+                Ok(_) => bail!("{}: {} is no longer a directory; stopped", name, parent.display()),
+                Err(_) => match std::fs::create_dir(&parent) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && std::fs::symlink_metadata(&parent).is_ok_and(|m| m.is_dir()) => {}
+                    Err(e) => return Err(e).with_context(|| format!("creating {}", parent.display())),
+                },
+            }
+        }
+        let target = parent.join(&parts[parts.len() - 1]);
+        let recheck = || check_below(&root, parts, force).map(|_| ());
+        let size = write_member(&mut archive, name, recorded.as_deref(), &target, force, &recheck)
             .with_context(|| format!("{name} in {}", input.display()))?;
-        if !checked {
-            log::warn!("{name} has no SHA-512 in the archive index (not listed there); extracted unchecked");
+        if recorded.is_none() {
+            log::warn!("{name} is not listed in the archive index (no SHA-512 to check against); extracted unchecked");
         }
-        println!("extracted:     {name} -> {} ({size} bytes{})", target.display(), if checked { ", SHA-512 checked" } else { ", unchecked" });
+        println!("extracted:     {name} -> {} ({size} bytes{})", target.display(), if recorded.is_some() { ", SHA-512 checked" } else { ", unchecked" });
     }
     Ok(())
 }
 
-/// Stream member `name` into `<dest>.tmp`, hashing it on the way, and rename it onto `dest` when the
-/// SHA-512 matches `recorded` (or there is none). Returns the size and whether it was checked. A
-/// mismatch removes the temporary and leaves `dest` as it was.
-fn extract_member(archive: &mut RewriteInput, name: &str, recorded: Option<&str>, dest: &Path) -> Result<(u64, bool)> {
+/// The target of member path `parts` below `root`, after checking that every component that exists
+/// on the way is a real directory (not a symbolic link, not a file) and that the target is not a
+/// directory, nor an existing file without `force`.
+fn check_below(root: &Path, parts: &[String], force: bool) -> Result<PathBuf> {
+    let mut path = root.to_path_buf();
+    for part in &parts[..parts.len() - 1] {
+        path.push(part);
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_symlink() => bail!("{} is a symbolic link; nothing is extracted through one", path.display()),
+            Ok(m) if !m.is_dir() => bail!("{} is not a directory", path.display()),
+            Ok(_) => {}
+            Err(_) => {
+                // Nothing below a component that does not exist yet exists either.
+                path.extend(&parts[parts.len() - 1..]);
+                return Ok(path);
+            }
+        }
+    }
+    path.push(&parts[parts.len() - 1]);
+    if let Ok(m) = std::fs::symlink_metadata(&path) {
+        if m.is_dir() {
+            bail!("{} is a directory", path.display());
+        }
+        if !force {
+            bail!("{} exists (use --force to overwrite); nothing was extracted", path.display());
+        }
+    }
+    Ok(path)
+}
+
+/// Where a case-insensitive, Unicode-normalising filesystem (APFS, HFS+, NTFS) could make two
+/// names one: lower-cased, combining marks dropped, and a Latin letter with a diacritic (precomposed,
+/// or a base letter a combining mark followed) folded to one placeholder. Conservative: two names
+/// that differ only in accents are taken to collide.
+fn collision_key(name: &str) -> String {
+    let combining = |c: char| matches!(c as u32, 0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F);
+    let chars: Vec<char> = name.chars().flat_map(char::to_lowercase).collect();
+    let mut key = String::with_capacity(chars.len());
+    for (i, &c) in chars.iter().enumerate() {
+        if combining(c) {
+            continue;
+        }
+        let accented = chars.get(i + 1).is_some_and(|&n| combining(n)) && c.is_alphabetic();
+        if accented || matches!(c as u32, 0x00C0..=0x024F) && c.is_alphabetic() {
+            key.push('\u{FFFD}');
+        } else {
+            key.push(c);
+        }
+    }
+    key
+}
+
+/// Stream member `name` into an exclusively created temporary file in `dest`'s directory, hashing
+/// it on the way, and rename it onto `dest` once the SHA-512 matches `recorded` (any, when there is
+/// none) and `recheck` passes. A mismatch removes the temporary and leaves `dest` as it was.
+fn write_member(archive: &mut RewriteInput, name: &str, recorded: Option<&str>, dest: &Path, force: bool, recheck: &dyn Fn() -> Result<()>) -> Result<u64> {
     use sha2::Digest;
     use std::io::Write;
-    let mut tmp = dest.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    let guard = crate::TmpGuard::new(&tmp);
+    let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let base = dest.file_name().and_then(|n| n.to_str()).unwrap_or("member");
+    // A random name, created with O_EXCL: nothing planted at a predictable name is followed or reused.
+    let mut tmp = tempfile::Builder::new()
+        .prefix(&format!(".{base}."))
+        .suffix(".mzpc-part")
+        .tempfile_in(parent)
+        .with_context(|| format!("creating a temporary file in {}", parent.display()))?;
     let mut hasher = sha2::Sha512::new();
     let mut size = 0u64;
     {
         let mut src = archive.open_member(name)?;
-        let mut out = std::io::BufWriter::new(File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?);
+        let mut out = std::io::BufWriter::new(tmp.as_file_mut());
         let mut buf = vec![0u8; 1 << 16];
         loop {
             let n = src.read(&mut buf)?;
@@ -3607,10 +3790,10 @@ fn extract_member(archive: &mut RewriteInput, name: &str, recorded: Option<&str>
                 break;
             }
             hasher.update(&buf[..n]);
-            out.write_all(&buf[..n]).with_context(|| format!("writing {}", tmp.display()))?;
+            out.write_all(&buf[..n]).with_context(|| format!("writing {}", dest.display()))?;
             size += n as u64;
         }
-        out.flush().with_context(|| format!("writing {}", tmp.display()))?;
+        out.flush().with_context(|| format!("writing {}", dest.display()))?;
     }
     let digest: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
     if let Some(recorded) = recorded {
@@ -3618,8 +3801,13 @@ fn extract_member(archive: &mut RewriteInput, name: &str, recorded: Option<&str>
             bail!("the member does not match the SHA-512 its index entry records; not extracted");
         }
     }
-    guard.finish(dest)?;
-    Ok((size, recorded.is_some()))
+    recheck()?;
+    if force {
+        tmp.persist(dest).map_err(|e| e.error).with_context(|| format!("writing {}", dest.display()))?;
+    } else {
+        tmp.persist_noclobber(dest).map_err(|e| e.error).with_context(|| format!("writing {} (it appeared meanwhile; use --force to overwrite)", dest.display()))?;
+    }
+    Ok(size)
 }
 
 enum RewriteInput {
@@ -3683,6 +3871,22 @@ impl RewriteInput {
         Ok(repair)
     }
 
+    /// Refuse a ZIP whose central directory holds a member name twice: the `zip` crate keeps one of
+    /// them, so which bytes a name stands for would be the reader's choice.
+    fn refuse_duplicate_names(&self, input: &Path) -> Result<()> {
+        let Self::Zip(zip) = self else { return Ok(()) };
+        let stated = central_directory_entries(input)?;
+        if stated != zip.len() as u64 {
+            bail!(
+                "{}: its ZIP directory lists {stated} entries for {} distinct names, so a member name occurs twice; \
+                 nothing was extracted",
+                input.display(),
+                zip.len()
+            );
+        }
+        Ok(())
+    }
+
     fn names(&self, files: &HashMap<String, FileEntry>) -> Vec<String> {
         match self {
             Self::Zip(zip) => zip.file_names().filter(|name| !name.ends_with('/')).map(str::to_owned).collect(),
@@ -3713,6 +3917,32 @@ fn has_positioned_scan(bytes: &[u8], kept: Option<&Renumber>) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// The entry count a ZIP's end-of-central-directory record states (its ZIP64 record's when present).
+fn central_directory_entries(path: &Path) -> Result<u64> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = File::open(path)?;
+    let len = f.metadata()?.len();
+    let tail_len = len.min(65_557);
+    f.seek(SeekFrom::Start(len - tail_len))?;
+    let mut tail = vec![0u8; tail_len as usize];
+    f.read_exact(&mut tail)?;
+    let eocd = (0..tail.len().saturating_sub(21)).rev()
+        .find(|&i| tail[i..i + 4] == [0x50, 0x4b, 0x05, 0x06])
+        .ok_or_else(|| anyhow!("{}: no ZIP end-of-central-directory record", path.display()))?;
+    let total = u16::from_le_bytes([tail[eocd + 10], tail[eocd + 11]]) as u64;
+    if total != 0xFFFF || eocd < 20 || tail[eocd - 20..eocd - 16] != [0x50, 0x4b, 0x06, 0x07] {
+        return Ok(total);
+    }
+    let at = u64::from_le_bytes(tail[eocd - 12..eocd - 4].try_into().unwrap());
+    f.seek(SeekFrom::Start(at))?;
+    let mut record = [0u8; 40];
+    f.read_exact(&mut record)?;
+    if record[..4] != [0x50, 0x4b, 0x06, 0x06] {
+        bail!("{}: a broken ZIP64 end-of-central-directory record", path.display());
+    }
+    Ok(u64::from_le_bytes(record[32..40].try_into().unwrap()))
 }
 
 /// Synthesize a FileEntry for a member absent from the original index files list.
@@ -3828,6 +4058,30 @@ fn to_u64(a: &ArrayRef) -> Option<UInt64Array> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A row's point count is its first non-null intensity list, whichever column holds it.
+    #[test]
+    fn points_are_counted_per_row_across_intensity_columns() {
+        let list = |rows: Vec<Option<Vec<f32>>>| -> ArrayRef {
+            let mut b = LargeListBuilder::new(arrow::array::Float32Builder::new());
+            for r in rows {
+                match r {
+                    Some(v) => {
+                        b.values().append_slice(&v);
+                        b.append(true);
+                    }
+                    None => b.append(false),
+                }
+            }
+            Arc::new(b.finish())
+        };
+        let a = list(vec![Some(vec![1.0, 2.0]), None, Some(vec![])]);
+        let b = list(vec![None, Some(vec![1.0, 2.0, 3.0]), None]);
+        let fields: arrow::datatypes::Fields = vec![Field::new("intensity", a.data_type().clone(), true), Field::new("alt", b.data_type().clone(), true)].into();
+        let s = StructArray::new(fields, vec![a, b], None);
+        assert_eq!(spectrum_points(&s, "intensity", &[]), Some(2));
+        assert_eq!(spectrum_points(&s, "intensity", &["alt".to_string()]), Some(5));
+    }
 
     /// In-memory Parquet holding `columns`, nullable as the writer declares them, with `kv` in its footer.
     fn parquet(columns: Vec<(&str, ArrayRef)>, kv: &[(&str, &str)]) -> Vec<u8> {

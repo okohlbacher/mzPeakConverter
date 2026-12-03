@@ -66,6 +66,16 @@ All notable changes to this project are documented here. The format follows
     `mz-range-filter` in `transformations` and in the `filter` block's `mz`; the `fidelity` block and
     `imaging.mz_range` are left out, as for a spectrum filter. The chromatograms and an embedded
     mzQC are kept as they are, with a warning that they describe the unfiltered spectra.
+  - Review hardening (Codex, Kimi, Vibe): `--extract` writes through exclusively created random
+    temporaries, checks every target in a preflight (links below DIR, case- and
+    normalisation-insensitive collisions, file/directory conflicts, unmatched globs, duplicate ZIP or
+    index names, missing checksums) before creating anything, and refuses Windows device names and
+    `:`. `--mz` decides on the m/z the reader returns (zero-run markers reconstructed, 32-bit values,
+    grids), cuts only the spectra `--rt` / `--ms-level` keep, re-encodes cuts that start or end on a
+    marker, keeps a numpress fallback within the source chunk's bound or refuses, takes the summaries
+    of a spectrum whose profile is cut away from its peaks, cuts SLOF/PIC and alternate intensity
+    columns, and is refused without `-o` or (from a config file too) on the mzML export;
+    `--mz -500` and scientific bounds parse.
 
 ## [0.19.2] — 2026-12-02
 
