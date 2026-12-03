@@ -415,14 +415,15 @@ fn embed_one_image(
     let member = format!("images/image_{ordinal:04}.{ext}");
 
     // Stream the bytes into the ZIP (64 KiB chunks inside add_file_from_read — never a whole-file
-    // load) as the imaging profile lists an image: `entity_type` `image`, `data_kind` `other`.
+    // load). Draft 6 lists no entity type for embedded images (imaging profile: "not yet covered"), so
+    // `other`/`other`, as for the embedded mzQC; archives through 0.19.2 wrote `image`.
     let mut f = match File::open(path) {
         Ok(f) => f,
         Err(_) => fail!("file became unreadable before embed"),
     };
     let fe = FileEntry::new(
         member.clone(),
-        EntityType::Other("image".to_string()),
+        EntityType::Other("other".to_string()),
         DataKind::Other("other".to_string()),
     );
     if zip.add_file_from_read(&mut f, None::<&String>, Some(fe)).is_err() {
@@ -1085,9 +1086,9 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&idx).unwrap();
         let meta = &v["metadata"];
         assert_eq!(meta["imaging"]["images"][0]["archive_path"], "images/image_0000.png");
-        // The imaging profile lists an image member as entity_type `image`, data_kind `other`.
+        // An embedded image is entity_type `other`, data_kind `other` (Draft 6 lists no image type).
         let listed = v["files"].as_array().unwrap().iter().find(|f| f["name"] == "images/image_0000.png").unwrap();
-        assert_eq!((&listed["entity_type"], &listed["data_kind"]), (&serde_json::json!("image"), &serde_json::json!("other")), "{listed:#}");
+        assert_eq!((&listed["entity_type"], &listed["data_kind"]), (&serde_json::json!("other"), &serde_json::json!("other")), "{listed:#}");
         // The data-kinds table pairs `sdrf` with entity type `other` (`sample-metadata` through 0.19.2).
         let sdrf = v["files"].as_array().unwrap().iter().find(|f| f["name"] == SDRF_MEMBER_NAME).unwrap();
         assert_eq!((&sdrf["entity_type"], &sdrf["data_kind"]), (&serde_json::json!("other"), &serde_json::json!("sdrf")), "{sdrf:#}");

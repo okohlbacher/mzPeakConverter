@@ -1164,6 +1164,13 @@ impl From<&mzdata::meta::Software> for Software {
                 parameters.push(custom_software_parameter(name));
             }
         }
+        // software.md: custom software carries its name as the value of MS:1000799. Inputs often
+        // state the term bare (imzML "TMC", "imzMLConverter"); the software's id is then its name.
+        for param in parameters.iter_mut().filter(|p| p.accession == Some(CUSTOM_SOFTWARE)) {
+            if (param.value.is_null() || param.value.as_str().is_some_and(|v| v.trim().is_empty())) && !value.id.trim().is_empty() {
+                param.value = serde_json::Value::from(value.id.clone());
+            }
+        }
         Self {
             id: value.id.clone(),
             version: value.version.clone(),

@@ -231,8 +231,9 @@ pub fn embed_into_archive(
         let encoding = if do_gzip { "gzip" } else { "identity" };
         // Declared as a `proprietary` FileEntry so it lands in the index `files[]` — the viewer
         // surfaces proprietary members in its Structure inspector and the validator skips them
-        // (they are not parsed as Parquet).
-        let fe = FileEntry::new(member.clone(), EntityType::Other("vendor".into()), DataKind::Proprietary);
+        // (they are not parsed as Parquet). Entity type `proprietary` per entity-types.md (Draft 6);
+        // archives through 0.19.2 wrote `vendor`, which readers still take as `other`.
+        let fe = FileEntry::new(member.clone(), EntityType::Other("proprietary".into()), DataKind::Proprietary);
         if do_gzip {
             let mut enc = GzEncoder::new(BufReader::new(f), Compression::default());
             zip.add_file_from_read(&mut enc, None::<&String>, Some(fe))

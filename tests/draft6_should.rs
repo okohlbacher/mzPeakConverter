@@ -173,3 +173,14 @@ fn a_pasef_peak_list_states_its_ion_mobility_frame() {
         assert_eq!(frames[0].1, "ion mobility profile frame");
     }
 }
+
+#[test]
+fn a_bare_custom_software_term_takes_the_software_id_as_its_name() {
+    use mzdata::params::{Param, ParamDescribed};
+    let mut sw = mzdata::meta::Software::new("TMC".into(), "1.0".into(), vec![]);
+    sw.add_param(Param::builder().name("custom unreleased software tool").curie(mzdata::curie!(MS:1000799)).build());
+    let out = mzpeak_prototyping::param::Software::from(&sw);
+    let custom: Vec<_> = out.parameters.iter().filter(|p| p.accession == Some(mzdata::curie!(MS:1000799))).collect();
+    assert_eq!(custom.len(), 1);
+    assert_eq!(custom[0].value, serde_json::json!("TMC"));
+}

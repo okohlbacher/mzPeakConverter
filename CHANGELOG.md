@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+- Embedded vendor files are listed with entity type `proprietary` (entity-types.md) instead of
+  `vendor`; embedded images with `other` instead of `image` (Draft 6 defines no image type). Archives
+  with the old values are read as before.
+- Custom software stated without a name (`MS:1000799` with no value, e.g. imzML's `TMC`,
+  `imzMLConverter`) carries the software's id as its name (software.md).
+
 ## [0.19.2] — 2026-12-02
 
 mzQC embedding (handoff from FASTag):
