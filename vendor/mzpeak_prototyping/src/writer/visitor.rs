@@ -916,10 +916,16 @@ impl StructVisitor<mzdata::Param> for ParamBuilder {
             self.unit.0.append_option(literal.unit.as_deref());
         } else {
             let curie = item.curie();
+            // An obsolete term as its replacement, or as a user parameter (census 2026-12-03).
+            let (curie, replaced) = match curie.as_ref().and_then(crate::param::obsolete_term) {
+                Some(Some((term, name))) => (Some(term), Some(name)),
+                Some(None) => (None, None),
+                None => (curie, None),
+            };
             self.curie.append_option(curie.as_ref());
             // VENDORED PATCH (Draft 6 param.md:14): the vocabulary's current name for the accession.
             let current = curie.and_then(|c| crate::param::current_cv_name(&c, item.name()));
-            self.name.append_value(current.as_deref().unwrap_or(item.name()));
+            self.name.append_value(replaced.or(current.as_deref()).unwrap_or(item.name()));
             self.unit.append_option(item.unit.to_curie().as_ref());
         }
         self.value.append_value(&item.value)
@@ -928,11 +934,18 @@ impl StructVisitor<mzdata::Param> for ParamBuilder {
 
 impl StructVisitor<crate::reader::ProductParameter> for ParamBuilder {
     fn append_value(&mut self, item: &crate::reader::ProductParameter) -> bool {
-        self.curie.0.append_option(item.accession.as_deref());
-        let current = item.accession.as_deref()
-            .and_then(|a| crate::param::parse_curie(a).ok())
+        let parsed = item.accession.as_deref().and_then(|a| crate::param::parse_curie(a).ok());
+        let obsolete = parsed.as_ref().and_then(crate::param::obsolete_term);
+        let replaced = obsolete.flatten().map(|(term, name)| (crate::param::curie_to_string(&term), name));
+        let accession = match (&obsolete, &replaced) {
+            (Some(_), Some((term, _))) => Some(term.as_str()),
+            (Some(_), None) => None,
+            (None, _) => item.accession.as_deref(),
+        };
+        self.curie.0.append_option(accession);
+        let current = parsed.filter(|_| obsolete.is_none())
             .and_then(|c| crate::param::current_cv_name(&c, &item.name));
-        self.name.append_value(current.as_deref().unwrap_or(&item.name));
+        self.name.append_value(replaced.as_ref().map(|r| r.1).or(current.as_deref()).unwrap_or(&item.name));
         self.unit.0.append_option(item.unit.as_deref());
         let param: mzdata::Param = crate::param::MetaParam {
             value: item.value.clone(),
@@ -1751,7 +1764,9 @@ impl StructVisitor<mzdata::spectrum::Activation> for ActivationBuilder {
 
         self.parameters
             .append_iter(item.params().iter().chain(self.buffer.iter()).filter(|p| {
-                if crate::param::restore_precursor_window_param(p).is_some() {
+                if crate::param::restore_precursor_window_param(p).is_some()
+                    || crate::param::precursor_ms_level_param(p).is_some()
+                {
                     false
                 } else if let Some(c) = p.curie() {
                     !self.curies_to_mask.contains(&c)
@@ -3229,12 +3244,17 @@ impl SpectrumBuilder {
             let precursor = classified.as_ref().unwrap_or(precursor);
             // VENDORED PATCH (Draft 6 spectra.md:287-289): a precursor spectrum outside the archive
             // gets its MS level, one below the spectrum's (at least 1), when that is unambiguous: an
-            // MS2, or a spectrum with a single precursor row. Inputs state none.
+            // MS2, or a spectrum with a single precursor row. A level the source states for the
+            // precursor's spectrum, below the spectrum's own, is written instead (census 2026-12-03:
+            // ProteoWizard's Thermo mzML states it, and an MS3's unlinked rows are not all n−1).
             let level = item.ms_level();
+            let stated = precursor.activation.params().iter()
+                .find_map(crate::param::precursor_ms_level_param)
+                .filter(|&l| l > 0 && l < level);
             let unlinked_level = (precursor_index.is_none()
                 && level > 0
-                && (level <= 2 || given.len() + replicated.len() == 1))
-                .then(|| level.saturating_sub(1).max(1));
+                && (stated.is_some() || level <= 2 || given.len() + replicated.len() == 1))
+                .then(|| stated.unwrap_or_else(|| level.saturating_sub(1).max(1)));
             self.precursor.append_with_ms_level(
                 &(self.spectrum_index_counter, precursor_index, precursor),
                 unlinked_level,

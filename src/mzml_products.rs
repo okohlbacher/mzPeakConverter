@@ -108,7 +108,12 @@ pub struct Captured {
     by_position: BTreeMap<usize, (String, Vec<Window>)>,
     selected_ions: BTreeMap<usize, (String, Vec<(usize, Vec<SelectedIon>)>)>,
     precursor_windows: BTreeMap<usize, (String, Vec<(usize, mzdata::Param)>)>,
+    /// A precursor spectrum's MS level, as ProteoWizard states it in the isolation window.
+    precursor_levels: BTreeMap<usize, (String, Vec<(usize, u8)>)>,
     damaged_chromatograms: bool,
+    /// Whether a `<scan>` names a spectrum (`spectrumRef`, as ProteoWizard writes the frames of a
+    /// combined timsTOF spectrum): the archive lane then tells local ids from external ones.
+    pub scan_references: bool,
     chromatogram_ions: BTreeMap<String, Vec<SelectedIon>>,
     chromatogram_windows: BTreeMap<String, Vec<mzdata::Param>>,
 }
@@ -180,6 +185,29 @@ impl Captured {
         Ok(())
     }
 
+    /// The MS level the source states for each precursor's spectrum of the spectrum at `position`
+    /// (a `ms level` userParam in its isolation window, which mzdata's reader drops), carried to the
+    /// archive writer's precursor `ms_level` column. The archive lane's alone: the mzML exports have
+    /// no column for it.
+    pub fn attach_precursor_levels(
+        &mut self,
+        position: usize,
+        spectrum: &mut mzdata::spectrum::SpectrumDescription,
+    ) -> Result<()> {
+        let Some((id, levels)) = self.precursor_levels.remove(&position) else {
+            return Ok(());
+        };
+        if id != spectrum.id {
+            bail!("spectrum {position} from the precursor level metadata has id {id:?}, got {:?}", spectrum.id);
+        }
+        for (index, level) in levels {
+            if let Some(precursor) = spectrum.precursor.get_mut(index) {
+                precursor.activation.params.push(mzpeak_prototyping::param::carry_precursor_ms_level(level));
+            }
+        }
+        Ok(())
+    }
+
     pub fn remaining_precursor_windows(&self) -> usize {
         self.precursor_windows.len()
     }
@@ -231,16 +259,18 @@ impl Captured {
 /// Capture product windows, precursor mobility terms and selected ions in one streamed XML pass.
 pub fn read(path: &Path, chromatograms: Option<&mzdata::io::OffsetIndex>) -> Result<Captured> {
     let mentioned = crate::imaging::file_mentions(path, [
-        "productList", "selectedIonList", "MS:1004014", "MS:1004015", "MS:1004016",
+        "productList", "selectedIonList", "MS:1004014", "MS:1004015", "MS:1004016", "<scan spectrumRef=",
     ]).with_context(|| format!("reading {}", path.display()))?;
-    if !mentioned.into_iter().any(|present| present) {
-        return Ok(Captured::default());
+    let scan_references = mentioned[5];
+    if !mentioned[..5].iter().any(|present| *present) {
+        return Ok(Captured { scan_references, ..Default::default() });
     }
     let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut input = BufReader::new(file);
     let mut groups = BTreeMap::new();
     let (mut captured, damaged_chromatogram_list) = parse_xml(&mut input, &mut groups, false)?;
     captured.damaged_chromatograms = damaged_chromatogram_list;
+    captured.scan_references = scan_references;
     if let Some(index) = chromatograms.filter(|i| !i.is_empty())
         && (damaged_chromatogram_list || index.iter().any(|(key, _)| key.contains('\0')))
     {
@@ -425,6 +455,14 @@ fn parse_xml(
                     vec![read_parameter(&e, name == b"cvParam")]
                 };
                 for p in params {
+                    if p.accession.is_none() && p.name == "ms level" && let Some((at, _)) = &spectrum {
+                        let level = p.value.as_i64().or_else(|| p.value.as_str().and_then(|s| s.trim().parse().ok()));
+                        if let Some(level) = level.and_then(|l| u8::try_from(l).ok()) {
+                            out.precursor_levels.entry(*at).or_insert_with(|| (id.clone(), Vec::new()))
+                                .1.push((precursor.expect("a precursor window is active"), level));
+                        }
+                        continue;
+                    }
                     if let Some(param) = precursor_window_param(p, id)? {
                         if let Some((at, _)) = &spectrum {
                             out.precursor_windows.entry(*at).or_insert_with(|| (id.clone(), Vec::new()))

@@ -11,6 +11,23 @@ All notable changes to this project are documented here. The format follows
   with the old values are read as before.
 - Custom software stated without a name (`MS:1000799` with no value, e.g. imzML's `TMC`,
   `imzMLConverter`) carries the software's id as its name (software.md).
+- Validator corpus census 2026-12-03 (`HANDOFF-corpus-census-converter.md`):
+  - Every chromatogram row is typed (`chromatogram_must`, now checked per row; six corpus archives
+    failed). An untyped device trace is typed by its unit, else its name (`LoadingPump_Pressure`,
+    `NC_Pump_Flow` → pressure / flow rate chromatogram); one that stays untyped (solvent composition,
+    pump displacement/volume/setpoint, valve angle — no PSI-MS term) is kept in the new proprietary
+    member `vendor_device_traces.parquet` instead of the chromatogram facets, declared
+    `chromatogram-untyped-to-proprietary`. `--to mzml` from the archive writes those traces back as
+    `chromatogram` (`MS:1000625`) chromatograms, after the archive's own.
+  - A precursor outside the archive gets the MS level its mzML states (ProteoWizard's `ms level`
+    userParam in the isolation window; an SPS MS3's notches are level 2, its MS1 precursor level 1),
+    where "one below the spectrum's" was ambiguous (`precursor_ms_level_when_unlinked`).
+  - A scan's `spectrumRef` to a spectrum outside the source is written as a USI,
+    `mzspec:USI000000:<source file>:nativeId:1,229` (`external_spectrum_usi`), declared
+    `mzml:external-spectrum-reference-as-usi`.
+  - The obsolete PSI-MS terms `linear` (MS:1000095), `full scan` (MS:1000498) and `wavelength`
+    (MS:1000843), which have no replacement, are written as user parameters with their name, value
+    and unit (`cv_terms_exist`).
 
 ## [0.19.2] — 2026-12-02
 

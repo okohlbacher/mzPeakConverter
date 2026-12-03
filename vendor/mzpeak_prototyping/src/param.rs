@@ -370,6 +370,22 @@ impl LiteralCvParam {
     }
 }
 
+/// What the writer states for an obsolete PSI-MS term (census 2026-12-03, `cv_terms_exist`):
+/// `Some(Some((term, name)))` for one the vocabulary replaced, written as its replacement;
+/// `Some(None)` for one with no replacement, written as a user parameter (the name, value and unit
+/// kept, no accession); `None` for a term that is not obsolete.
+// ponytail: mzdata's embedded vocabulary has no obsolete flag, so the obsolete terms seen in
+// inputs are listed here (PSI-MS 4.2.18: none of the three has a replaced_by); replace with a
+// lookup once the embedded vocabulary carries `is_obsolete` and `replaced_by`.
+pub fn obsolete_term(curie: &CURIE) -> Option<Option<(CURIE, &'static str)>> {
+    use mzdata::params::ControlledVocabulary;
+    match (curie.controlled_vocabulary, curie.accession) {
+        // linear (scan law; imzML), full scan (imzML), wavelength (laser; imzML)
+        (ControlledVocabulary::MS, 1000095 | 1000498 | 1000843) => Some(None),
+        _ => None,
+    }
+}
+
 /// DELIBERATE DEVIATION (Draft 6 param.md:14, mzPeakConverter #4): the name the vocabulary gives
 /// `curie`, when `name` is another one. Inputs copy names from older releases ("Thermo RAW file",
 /// "pixel size x"); the accession is what a term means, so the writer states its current name.
@@ -462,6 +478,23 @@ pub fn precursor_mobility_accession(accession: &str) -> bool {
     matches!(accession, "MS:1004014" | "MS:1004015" | "MS:1004016")
 }
 
+const PRECURSOR_MS_LEVEL_PARAM: &str = "mzPeak precursor spectrum ms level";
+
+/// The MS level an mzML source states for a precursor's spectrum (ProteoWizard: a `ms level`
+/// userParam in the precursor's isolation window, which mzdata's reader drops), carried on the
+/// precursor's activation for the writer's `ms_level` column (spectra.md:287-289); never written as
+/// a parameter.
+pub fn carry_precursor_ms_level(level: u8) -> mzdata::Param {
+    mzdata::Param::builder().name(PRECURSOR_MS_LEVEL_PARAM).value(level as i64).build()
+}
+
+/// The level [`carry_precursor_ms_level`] carries, when `param` is that carrier.
+pub fn precursor_ms_level_param(param: &mzdata::Param) -> Option<u8> {
+    (param.name == PRECURSOR_MS_LEVEL_PARAM && param.curie().is_none())
+        .then(|| param.value.to_i64().ok().and_then(|v| u8::try_from(v).ok()))
+        .flatten()
+}
+
 pub fn carry_precursor_window_param(literal: LiteralCvParam, value: mzdata::params::Value) -> mzdata::Param {
     mzdata::Param::builder()
         .name(format!("{PRECURSOR_WINDOW_PARAM}{}", literal.encode_name()))
@@ -525,14 +558,19 @@ impl From<MetaParam> for WireMetaParam {
         if let Some(literal) = param.name.as_deref().and_then(LiteralCvParam::decode_name) {
             return Self { name: Some(literal.name), accession: literal.accession, value: param.value, unit: literal.unit };
         }
-        // The current vocabulary name (param.md:14) at this one choke point of every metadata param.
-        let name = match (param.accession.as_ref(), param.name) {
-            (Some(curie), Some(name)) => Some(current_cv_name(curie, &name).map_or(name, |n| n.into_owned())),
-            (_, name) => name,
+        // The current vocabulary name (param.md:14) at this one choke point of every metadata param;
+        // an obsolete term as its replacement, or as a user parameter.
+        let (accession, name) = match (param.accession, param.name) {
+            (Some(curie), name) => match obsolete_term(&curie) {
+                Some(Some((term, current))) => (Some(term), Some(current.to_string())),
+                Some(None) => (None, name),
+                None => (Some(curie), name.map(|name| current_cv_name(&curie, &name).map_or(name, |n| n.into_owned()))),
+            },
+            (None, name) => (None, name),
         };
         Self {
             name,
-            accession: param.accession.as_ref().map(curie_to_string),
+            accession: accession.as_ref().map(curie_to_string),
             value: param.value,
             unit: param.unit.as_ref().map(curie_to_string),
         }

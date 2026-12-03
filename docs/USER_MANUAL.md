@@ -781,6 +781,22 @@ Contents:
   the unit, this parameter carries the original accession. The
   facet keeps its `intensity` column when the first chromatograms of the source are all device
   traces.
+  Every chromatogram row states a chromatogram type (a child of `MS:1000626`). A device trace without
+  one is typed by its unit, else its name: a pressure (Pa, psi, bar), flow rate (µL/min) or
+  temperature (°C, K) unit, or with no unit (none stated, an empty `[]`) the name tokens `pressure`,
+  `flow`, `temp` (`LoadingPump_Pressure`, `NC_Pump_Flow`); any other unit (`[%]`, `[µL]`) leaves it
+  untyped.
+- `vendor_device_traces.parquet` — (since the census fixes after 0.19.2) the traces that stay
+  untyped: PSI-MS has no chromatogram type for a solvent composition, a pump displacement, volume or
+  setpoint, or a valve angle (`Fraction A - [%]`, `Pump A:Displacement - [µL]`, `Valve A Angle`).
+  They are no chromatograms of the archive; this proprietary member (entity type and data kind
+  `proprietary`) keeps them, one row per point: `trace`, `source` (the instrument), `array` /
+  `array_accession`, `unit` / `unit_accession`, `value_type` (stored data type), `time` (minutes),
+  `value` (64-bit), `parameters` (the trace's other parameters, JSON). Declared as
+  `chromatogram-untyped-to-proprietary`. `--to mzml` from the archive writes them back as
+  chromatograms of the generic type `chromatogram` (`MS:1000625`), after the archive's own, so the
+  export's chromatogram list holds the same traces as before (in another order); `--to mzml` from
+  the source writes them where the source has them.
 - `vendor/…` — embedded original side-files (optional, see §8).
 
 **Footer count keys.** The spectrum, chromatogram and wavelength facets carry `<entity>_count`
@@ -1527,6 +1543,8 @@ The vocabulary:
 | `thermo:invalid-precursor-reference-dropped` | at least one precursor named, as the spectrum it was selected from, the spectrum itself or a spectrum whose MS level is not below its own, and the reference was cleared (`precursor_id` and `precursor_index` null). mzdata names the reader library's parent index on every scan, and the library reports index 0 where a scan has no parent: on a run without MS1 (SRM) every spectrum named scan 1, scan 1 included. The run's warning gives the count | Thermo `.raw` (`--to mzml` applies the same rule, with no list to declare it in) |
 | `bruker:trace-unit-rescale` | a HyStar device trace recorded in a unit mzdata cannot state (bar, mbar, kPa, MPa, mL/min, nL/min, mAU, kV, mV, µs, h, Å) was multiplied by the exact factor into one it can, as 64-bit floats | Bruker `.d` with `chromatography-data.sqlite` |
 | `bruker:trace-sort-dedup` | a HyStar device trace was stored out of time order or with repeated samples (overlapping chunks), and was written in time order with each exact (time, value) repeat once | Bruker `.d` with `chromatography-data.sqlite` |
+| `chromatogram-untyped-to-proprietary` | at least one chromatogram had no chromatogram type (a child of `MS:1000626`), by its terms, its unit or its name, and is kept in `vendor_device_traces.parquet` instead of the chromatogram facets (§7) | every lane with chromatograms: Bruker `.d` HyStar traces, mzML |
+| `mzml:external-spectrum-reference-as-usi` | at least one scan's `spectrumRef` named a spectrum the source does not hold (ProteoWizard's combined timsTOF spectra name their frames, `frame=1 scan=229`), and is written as a USI of an unpublished collection with the run's default source file, `mzspec:USI000000:<source file id>:nativeId:1,229` (spectra.md; USI 1.0 §3.6.4: `scan:<n>` for a bare or Thermo scan number). With no default source file the reference is null. `--to mzml` from the archive writes the USI as the `spectrumRef` | mzML |
 | `mzml:dangling-reference-dropped` | a reference the source states between its own lists names no entry of them, and was dropped: a scan's `instrumentConfigurationRef` (its `instrument_configuration_id` is null), a processing method's or an instrument configuration's `softwareRef` (empty), the run's `defaultInstrumentConfigurationRef` or `defaultSourceFileRef` or the spectrum list's `defaultDataProcessingRef` (each then names the first entry of its list, as for a source that states none — the spec requires all three), a spectrum's `sourceFileRef` (no `sourceFileRef` parameter is written). A self-closing `<software/>`, `<sourceFile/>` or `<instrumentConfiguration/>`, which mzdata skips, is read back from the header first and put back where the source states it, so a reference to it resolves and is kept. The run's warning counts each kind and names the ids as the source states them | mzML, imzML (the mzML exports apply the same rule, §4.1, with no list to declare it in) |
 
 **The list in `data_processing_method_list`.** The same entries are mirrored into the conversion's

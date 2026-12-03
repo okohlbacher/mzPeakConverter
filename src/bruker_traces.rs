@@ -263,7 +263,47 @@ fn chromatogram_type(s: &Source) -> ChromatogramType {
         9999 if PRESSURE.contains(&s.unit) => ChromatogramType::PressureChromatogram,
         9999 if FLOW.contains(&s.unit) => ChromatogramType::FlowRateChromatogram,
         9999 if TEMPERATURE.contains(&s.unit) => ChromatogramType::TemperatureChromatogram,
+        // NoneUnit or UnknownUnit: no unit contradicts the name (PXD079300's Thermo pump traces,
+        // `LoadingPump_Pressure`, `NC_Pump_Flow`, state UnknownUnit).
+        _ if matches!(s.unit, 0 | 7) => type_by_unit_or_name(Unit::Unknown, &s.description),
         _ => ChromatogramType::Unknown,
+    }
+}
+
+/// A device trace's PSI-MS chromatogram type from its unit, else from its name (census
+/// 2026-12-03: every chromatogram row needs a child of MS:1000626, and a trace without one is not
+/// written as a chromatogram, `crate::device_traces`). The unit decides first: a pressure (Pa, psi),
+/// flow rate (µL/min) or temperature (°C, K) unit types the trace, any other stated unit leaves it
+/// untyped whatever the name says. Without a unit, a unit in the name's last brackets decides the
+/// same way (`Fraction A - [%]`, `Pump A:Displacement - [µL]` stay untyped; an empty `[]` states
+/// none); then a name token: `pressure`, `flow`, `temp`. A setpoint without such a token stays
+/// untyped (`Pump A:Setpoint - []`).
+pub fn type_by_unit_or_name(unit: Unit, name: &str) -> ChromatogramType {
+    use ChromatogramType as C;
+    match unit {
+        Unit::Pascal | Unit::Psi => return C::PressureChromatogram,
+        Unit::MicrolitersPerMinute => return C::FlowRateChromatogram,
+        Unit::Celsius | Unit::Kelvin => return C::TemperatureChromatogram,
+        Unit::Unknown => {}
+        _ => return C::Unknown,
+    }
+    let name = name.to_lowercase();
+    let bracketed = name.rfind('[').and_then(|at| name[at + 1..].split_once(']')).map(|(u, _)| u.trim());
+    match bracketed {
+        Some("bar" | "mbar" | "psi" | "pa" | "hpa" | "kpa" | "mpa") => return C::PressureChromatogram,
+        Some("µl/min" | "μl/min" | "ul/min" | "nl/min" | "ml/min") => return C::FlowRateChromatogram,
+        Some("°c" | "k") => return C::TemperatureChromatogram,
+        Some("") | None => {}
+        Some(_) => return C::Unknown,
+    }
+    if name.contains("pressure") {
+        C::PressureChromatogram
+    } else if name.contains("flow") {
+        C::FlowRateChromatogram
+    } else if name.contains("temp") {
+        C::TemperatureChromatogram
+    } else {
+        C::Unknown
     }
 }
 
@@ -497,7 +537,15 @@ mod tests {
             (9999, 5, "", C::TemperatureChromatogram),
             (9999, 30, "", C::TemperatureChromatogram),
             (9999, 4, "", C::Unknown),
-            (9999, 7, "LoadingPump_Pressure", C::Unknown),
+            (9999, 7, "LoadingPump_Pressure", C::PressureChromatogram),
+            (9999, 7, "NC_Pump_Flow", C::FlowRateChromatogram),
+            (9999, 7, "ColumnOven_Temp", C::TemperatureChromatogram),
+            (9999, 7, "Pump A:Setpoint - []", C::Unknown),
+            (9999, 0, "Pump B:Pressure Setpoint - [%]", C::Unknown),
+            (9999, 42, "Pump A:Displacement - [µL]", C::Unknown),
+            (9999, 41, "Pump A Volume", C::Unknown),
+            (5, 0, "Fraction A - [%]", C::Unknown),
+            (9999, 0, "Valve A Angle", C::Unknown),
         ] {
             assert_eq!(chromatogram_type(&src(kind, code, description)), want, "Type {kind}, Unit {code}");
         }

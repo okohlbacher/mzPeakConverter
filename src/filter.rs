@@ -400,6 +400,18 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
         }
         let parquet = known_table || prefix == b"PAR1";
         let mut src = std::io::Cursor::new(prefix).chain(src);
+        if let (true, Some(window)) = (name == crate::device_traces::MEMBER, opts.rt) {
+            // The untyped device traces beside the chromatograms are cut to the window like them.
+            let mut bytes = Vec::new();
+            src.read_to_end(&mut bytes)?;
+            let out_bytes = crate::device_traces::cut(&bytes, window).with_context(|| format!("rewriting {name}"))?;
+            if out_bytes != bytes {
+                changed_members.insert(name.clone());
+            }
+            w.add_file_from_read(&mut std::io::Cursor::new(&out_bytes), None::<&String>, Some(fe))
+                .with_context(|| format!("writing member {name}"))?;
+            continue;
+        }
         if parquet && (filtering_spectra || chrom_kept.is_some() || repair.needed()) {
             let mut bytes = Vec::new();
             src.read_to_end(&mut bytes)?;

@@ -60,6 +60,7 @@ mod agilent_profile;
 mod bruker_native;
 mod bruker_tsf;
 mod bruker_traces;
+mod device_traces;
 mod tof_grid;
 mod tims_mobility;
 mod thermo_status;
@@ -3658,6 +3659,14 @@ fn filter_mzpeak_to_mzml(input: &Path, output: &Path, opts: &filter::FilterOpts)
             widen_integer_intensities(&mut c.arrays).map_err(|e| anyhow!("chromatogram {:?}: intensity array: {e}", c.id()))?;
         chroms.push(c);
     }
+    // The untyped device traces the archive keeps beside its chromatograms ([`device_traces`]),
+    // which an mzML may hold as chromatograms of the generic type.
+    for mut c in device_traces::read(input).with_context(|| format!("reading {} of {}", device_traces::MEMBER, input.display()))? {
+        if let Some(window) = opts.rt {
+            cut_chromatogram_to_window(&mut c, window);
+        }
+        chroms.push(c);
+    }
     if inexact_intensities > 0 {
         log::warn!(
             "{inexact_intensities} 64-bit integer intensities exceed 2^53 and are rounded to the nearest 64-bit float: \
@@ -6234,6 +6243,9 @@ fn convert_file(
     // The spectra's SRM/MRM products, which mzdata reads and drops ([`mzml_products`]).
     let mut products = if scan_lane { mzml_products::read(read_path, mzml_chromatogram_offsets(&reader))? } else { Default::default() };
     let product_parents = products.parent_indices(reader.get_index(), cap);
+    // A scan's `spectrumRef` to a spectrum outside the source, as a USI ([`external_spectrum_usi`]).
+    let external_refs = products.scan_references.then(|| ExternalRefs::new(reader.get_index(), &writer));
+    let mut usi_written = 0usize;
     let mut ms1 = Ms1Chroms::default();
     // The fidelity block's source side: points and, for mzML and imzML (whose arrays arrive at
     // their declared binary types), the numeric types.
@@ -6373,6 +6385,10 @@ fn convert_file(
             source_tally.add_not_handed_over(a.observe(entry.id(), counted));
         }
         products.attach_precursor_metadata(n, entry.description_mut())?;
+        products.attach_precursor_levels(n, entry.description_mut())?;
+        if let Some(refs) = &external_refs {
+            usi_written += refs.apply(entry.description_mut());
+        }
         let own_products = products.take(n, entry.id())?;
         writer.write_spectrum(&entry)?;
         if let Some(p) = own_products {
@@ -6644,12 +6660,76 @@ fn convert_file(
             applied.extend(thermo_window_transformation(thermo_windows.as_ref()));
             applied.extend(thermo_centroids.as_ref().map(thermo_centroids::VendorCentroids::transformations).unwrap_or_default());
             applied.extend(source_refs.as_ref().and_then(mzml_refs::DanglingRefs::transformation).map(str::to_string));
+            if usi_written > 0 {
+                declare(&mut applied, EXTERNAL_REFERENCE_USI);
+            }
             applied.extend(chromatogram_transforms);
             applied
         })))
         .chain(std::iter::once(source_tally.block()))
         .collect();
     finish_archive(writer, tmp_guard, output, input, vendor, Some(AuxInputs { images, sdrf }), &index_blocks, precision)
+}
+
+/// The `transformations` entry of an archive whose scans name external spectra by a USI.
+const EXTERNAL_REFERENCE_USI: &str = "mzml:external-spectrum-reference-as-usi";
+
+/// A scan's `spectrumRef` to a spectrum the source does not hold, written as a USI (spectra.md:
+/// "for *external* sources, a USI SHOULD be used. For unpublished collections, use `USI000000` as
+/// the collection identifier with the `id` of a source file"). ProteoWizard's combined timsTOF
+/// spectra (`Hela_QC_PASEF_…-combineIMS`) name each summed scan by the frame it came from,
+/// `frame=1 scan=229`, which no spectrum of the file is. A reference to a local spectrum is kept.
+struct ExternalRefs {
+    local: std::collections::HashSet<String>,
+    /// The run's default source file, the file the native ids are in; `None` when the source
+    /// states none in its list.
+    source_file: Option<String>,
+}
+
+impl ExternalRefs {
+    fn new(index: &mzdata::io::OffsetIndex, target: &impl MSDataFileMetadata) -> Self {
+        let source_file = target
+            .run_description()
+            .and_then(|r| r.default_source_file_id.clone())
+            .filter(|id| target.file_description().source_files.iter().any(|sf| &sf.id == id));
+        Self { local: index.iter().map(|(id, _)| id.to_string()).collect(), source_file }
+    }
+
+    /// Rewrite the external references of `descr`'s scans; how many were written as a USI.
+    fn apply(&self, descr: &mut mzdata::spectrum::SpectrumDescription) -> usize {
+        let mut n = 0;
+        for scan in descr.acquisition.scans.iter_mut() {
+            let Some(id) = scan.spectrum_reference.as_deref() else { continue };
+            if self.local.contains(id) || id.starts_with("mzspec:") {
+                continue;
+            }
+            match &self.source_file {
+                Some(file) => {
+                    if let Some(usi) = external_spectrum_usi(file, id) {
+                        scan.spectrum_reference = Some(usi.into());
+                        n += 1;
+                    }
+                }
+                None => scan.spectrum_reference = None,
+            }
+        }
+        n
+    }
+}
+
+/// The USI of spectrum `native_id` in `source_file` of an unpublished collection: `scan:<n>` for a
+/// bare scan number and the Thermo form with controller 0/1, otherwise the compact
+/// `nativeId:<v1>,<v2>,…` of the id's values in order (USI 1.0 §3.6.4: `frame=120 scan=475` →
+/// `nativeId:120,475`). `None` for an id that is not `key=integer` pairs.
+fn external_spectrum_usi(source_file: &str, native_id: &str) -> Option<String> {
+    let pairs: Vec<(&str, u64)> =
+        native_id.split_whitespace().map(|t| t.split_once('=').and_then(|(k, v)| Some((k, v.parse().ok()?)))).collect::<Option<_>>()?;
+    let index = match pairs.as_slice() {
+        [] => return None,
+        [("scan", n)] | [("controllerType", 0), ("controllerNumber", 1), ("scan", n)] => format!("scan:{n}"),
+        _ => format!("nativeId:{}", pairs.iter().map(|(_, v)| v.to_string()).collect::<Vec<_>>().join(",")),
+    };
+    Some(format!("mzspec:USI000000:{source_file}:{index}"))
 }
 
 /// The per-frame point account of a TDF read through mzdata's reader
@@ -8324,6 +8404,9 @@ fn convert_ims_compact_sdk(
 /// cleared), and the native SciEX glue's counted value
 /// changes `sciex:nan-intensity-to-zero`, `sciex:clamp-intensity-to-f32` and
 /// `sciex:truncate-unequal-arrays` (`sciex_run::GlueValueChanges`), and
+/// `chromatogram-untyped-to-proprietary` (a chromatogram without a chromatogram type was kept in
+/// [`device_traces::MEMBER`]), `mzml:external-spectrum-reference-as-usi` (a scan's reference to a
+/// spectrum outside the source was written as a USI; [`ExternalRefs`]),
 /// `mzml:dangling-reference-dropped` (an mzML or imzML reference that names no entry of the source's
 /// lists was dropped; [`mzml_refs`]). An entry names the transformation and never how often it was
 /// applied, which the run's warning says; `tof-grid:<ppm>ppm` is the one entry with a parameter, the
@@ -8541,6 +8624,14 @@ fn finish_archive(
     }
     if let Some(block) = &row_groups_block {
         zip.add_index_metadata(fidelity::ROW_GROUPS_BLOCK, block).context("writing row_groups index block")?;
+    }
+    if let Some(bytes) = device_traces::take(input) {
+        let fe = mzpeak_prototyping::archive::FileEntry::new(
+            device_traces::MEMBER.to_string(),
+            mzpeak_prototyping::archive::EntityType::Other("proprietary".into()),
+            mzpeak_prototyping::archive::DataKind::Proprietary,
+        );
+        embed_parquet_facet(&mut zip, bytes, fe).with_context(|| format!("embedding {}", device_traces::MEMBER))?;
     }
     embed_vendor_members(&mut zip, input, vendor)?;
     // The FlexImaging sequence's image with its teach-point registration, on every lane that read
@@ -10619,6 +10710,21 @@ fn finish_chromatograms<I: Iterator<Item = Chromatogram>>(
     let traces = bruker_traces::read(input).into_iter().map(|t| (t.chromatogram, t.rescaled, t.merged));
     let source: Vec<(Chromatogram, bool, bool)> =
         source.map(|c| (unit_keeping_chromatogram_arrays(readable_chromatogram_arrays(c), false), false, false)).chain(traces).collect();
+    // A chromatogram row needs a chromatogram type (chromatograms.md, census 2026-12-03): one
+    // without is typed by its unit or name, and one that stays untyped (a solvent composition, a
+    // pump volume) goes to the proprietary `vendor_device_traces.parquet` instead
+    // ([`device_traces`]). Its id stays taken, so no synthesized summary takes it. A chromatogram
+    // with a precursor or product is an MS trace whose source left its type out: it stays, untyped
+    // as before, since the member has no place for its selections.
+    let mut ids: std::collections::HashSet<String> = source.iter().map(|(c, _, _)| c.id().to_string()).collect();
+    let (source, mut untyped): (Vec<_>, Vec<_>) = source
+        .into_iter()
+        .map(|(mut c, rescaled, merged)| {
+            let selected = !c.description().precursor.is_empty() || !c.description().products.is_empty();
+            (device_traces::type_by_unit_or_name(&mut c) || selected, (c, rescaled, merged))
+        })
+        .partition(|(kept, _)| *kept);
+    let source: Vec<(Chromatogram, bool, bool)> = source.into_iter().map(|(_, t)| t).collect();
     let carried = |kind: ChromatogramType| source.iter().filter(|(c, _, _)| c.chromatogram_type() == kind).count();
     let (source_tic, source_bpc) =
         (carried(ChromatogramType::TotalIonCurrentChromatogram), carried(ChromatogramType::BasePeakChromatogram));
@@ -10641,7 +10747,6 @@ fn finish_chromatograms<I: Iterator<Item = Chromatogram>>(
         }).collect();
         writer.set_chromatogram_array_processing(shared);
     }
-    let mut ids: std::collections::HashSet<String> = source.iter().map(|(c, _, _)| c.id().to_string()).collect();
     let synthesized = ms1.write(writer, want_tic, want_bpc, &mut ids)?;
     let mut n = synthesized;
     let mut applied: Vec<String> = Vec::new();
@@ -10662,6 +10767,26 @@ fn finish_chromatograms<I: Iterator<Item = Chromatogram>>(
             }
         }
     }
+    let mut routed = Vec::with_capacity(untyped.len());
+    for (_, (mut chrom, rescaled, merged)) in untyped.drain(..) {
+        let to_minutes = chromatogram_time_to_minutes(&mut chrom.arrays)?;
+        for (done, entry) in [(to_minutes, "chromatogram-time-to-minutes"), (rescaled, "bruker:trace-unit-rescale"), (merged, "bruker:trace-sort-dedup")] {
+            if done {
+                declare(&mut applied, entry);
+            }
+        }
+        routed.push(chrom);
+    }
+    if !routed.is_empty() {
+        log::info!(
+            "{} chromatogram(s) without a PSI-MS chromatogram type ({}) are kept in {} rather than as chromatograms",
+            routed.len(),
+            routed.iter().map(|c| format!("{:?}", c.id())).collect::<Vec<_>>().join(", "),
+            device_traces::MEMBER
+        );
+        declare(&mut applied, device_traces::ROUTED);
+    }
+    device_traces::stash(input, device_traces::build(&routed)?);
     let carried_note = if synth && !ms1.is_empty() && source_tic + source_bpc > 0 {
         format!("; the source carries {source_tic} TIC and {source_bpc} base-peak chromatogram(s), stored as they are")
     } else {
@@ -11771,8 +11896,23 @@ mod tests {
         let _ = super::fixup_run_metadata(&mut writer, dot_d);
         let ms1 = super::Ms1Chroms { time: vec![2.5], tic: vec![10.0], bpc: vec![4.0], saw_ms1: true, ..Default::default() };
         let applied = super::finish_chromatograms(&mut writer, dot_d, &ms1, std::iter::empty(), true).unwrap();
-        writer.finish_parquet().unwrap().finish().unwrap();
+        finish_with_device_traces(writer, dot_d);
         applied
+    }
+
+    /// Close an archive `finish_chromatograms` wrote for `input` as `finish_archive` does with its
+    /// untyped traces: into their proprietary member.
+    fn finish_with_device_traces(writer: super::MzPeakWriterType<std::fs::File>, input: &std::path::Path) {
+        let mut zip = writer.finish_parquet().unwrap();
+        if let Some(bytes) = super::device_traces::take(input) {
+            let fe = mzpeak_prototyping::archive::FileEntry::new(
+                super::device_traces::MEMBER.to_string(),
+                mzpeak_prototyping::archive::EntityType::Other("proprietary".into()),
+                mzpeak_prototyping::archive::DataKind::Proprietary,
+            );
+            super::embed_parquet_facet(&mut zip, bytes, fe).unwrap();
+        }
+        zip.finish().unwrap();
     }
 
     /// A fresh `mzpc-device-traces-<tag>-<pid>` directory and the guard that removes it.
@@ -12030,7 +12170,9 @@ mod tests {
         super::filter::run(&src, &out, &super::filter::FilterOpts { rt: Some((2.0, 4.0)), ..Default::default() }).unwrap();
 
         let mut r = MzPeakReader::new(&out).unwrap();
-        let chroms: Vec<_> = (0..r.len_chromatograms()).map(|i| r.get_chromatogram(i).unwrap()).collect();
+        let mut chroms: Vec<_> = (0..r.len_chromatograms()).map(|i| r.get_chromatogram(i).unwrap()).collect();
+        // The untyped trace is in the proprietary member, which `--rt` cuts too.
+        chroms.extend(super::device_traces::read(&out).unwrap());
         let trace = |id: &str| chroms.iter().find(|c| c.id() == id).unwrap_or_else(|| panic!("no {id}"));
         let values = |id: &str, array: ArrayType| {
             let c = trace(id);
@@ -12261,7 +12403,9 @@ mod tests {
         type Trace = (ChromatogramType, Unit, Vec<(f64, f64)>);
         let of_archive = |archive: &std::path::Path| -> Vec<Trace> {
             let mut r = MzPeakReader::new(archive).unwrap();
-            let chroms: Vec<_> = (0..r.len_chromatograms()).map(|i| r.get_chromatogram(i).unwrap()).collect();
+            let mut chroms: Vec<_> = (0..r.len_chromatograms()).map(|i| r.get_chromatogram(i).unwrap()).collect();
+            // An untyped trace is no chromatogram of the archive, but its proprietary member's.
+            chroms.extend(super::device_traces::read(archive).unwrap());
             value_arrays
                 .iter()
                 .map(|(id, value_type)| {
@@ -12421,9 +12565,11 @@ mod tests {
             .build(std::fs::File::create(&path).unwrap(), true);
         let _ = super::fixup_run_metadata(&mut writer, &dir);
         super::finish_chromatograms(&mut writer, &dir, &super::Ms1Chroms::default(), from_mzml(), false).expect("the mzPeak lane writes them");
-        writer.finish_parquet().unwrap().finish().unwrap();
+        finish_with_device_traces(writer, &dir);
         let mut r = MzPeakReader::new(&path).unwrap();
-        let back: Vec<_> = (0..r.len_chromatograms()).map(|i| r.get_chromatogram(i).unwrap()).collect();
+        let mut back: Vec<_> = (0..r.len_chromatograms()).map(|i| r.get_chromatogram(i).unwrap()).collect();
+        // The untyped traces, from their proprietary member.
+        back.extend(super::device_traces::read(&path).unwrap());
         let array = |id: &str, t: ArrayType| {
             let a = back.iter().find(|c| c.id() == id).unwrap_or_else(|| panic!("no chromatogram {id}")).arrays.get(&t).unwrap_or_else(|| panic!("{id}: no {t:?}"));
             (a.unit, a.to_f32().unwrap().to_vec())
@@ -12534,9 +12680,11 @@ mod tests {
             .build(std::fs::File::create(&path).unwrap(), true);
         let _ = super::fixup_run_metadata(&mut writer, &dir);
         super::finish_chromatograms(&mut writer, &dir, &super::Ms1Chroms::default(), source(), false).unwrap();
-        writer.finish_parquet().unwrap().finish().unwrap();
+        finish_with_device_traces(writer, &dir);
         let mut r = MzPeakReader::new(&path).unwrap();
-        let back: Vec<_> = (0..r.len_chromatograms()).map(|i| r.get_chromatogram(i).unwrap()).collect();
+        let mut back: Vec<_> = (0..r.len_chromatograms()).map(|i| r.get_chromatogram(i).unwrap()).collect();
+        // The untyped traces, from their proprietary member.
+        back.extend(super::device_traces::read(&path).unwrap());
         for (id, kind, unit) in [
             ("TIC", ArrayType::IntensityArray, Unit::DetectorCounts),
             ("Column Pressure (channel 1)", ArrayType::PressureArray, Unit::Pascal),
@@ -14299,7 +14447,11 @@ mod tests {
         let in_archive = {
             let mut r = mzpeak_prototyping::MzPeakReader::new(&archive).expect("open the archive");
             let n = r.count_chromatograms();
-            profile((0..n).filter_map(|i| r.get_chromatogram_by_index(i)).collect())
+            // mzdata's writer leaves the trace's type out of the source (and its reader the
+            // precursor list), so the archive keeps it as an untyped trace, in its proprietary member.
+            let mut chroms: Vec<_> = (0..n).filter_map(|i| r.get_chromatogram_by_index(i)).collect();
+            chroms.extend(super::device_traces::read(&archive).unwrap());
+            profile(chroms)
         };
         let (after_export, after_relay) = (of_mzml(&hop1), of_mzml(&hop2));
         let _ = fs::remove_dir_all(&dir);
