@@ -2156,6 +2156,8 @@ dependencies = [
  "mzpeak_prototyping",
  "mzpeaks",
  "netcorehost",
+ "num-traits",
+ "numpress-rs",
  "parquet",
  "quick-xml",
  "rayon",

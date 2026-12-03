@@ -117,12 +117,6 @@ pub fn refuse_signed<'a>(input: &Path, files: impl IntoIterator<Item = &'a FileE
     Ok(())
 }
 
-/// SHA-512 of `bytes`, lowercase hex: the index's member checksum.
-pub fn sha512_hex(bytes: &[u8]) -> String {
-    use sha2::Digest;
-    sha2::Sha512::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
-}
-
 /// The `other` members of an index (entity type `other`, or `sample-metadata`, the SDRF entity type
 /// this converter wrote through 0.19.2), one line each: name, data kind, and the format parameters.
 pub fn describe_other_members(index: &serde_json::Value) -> Vec<String> {

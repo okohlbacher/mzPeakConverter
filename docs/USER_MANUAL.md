@@ -20,6 +20,8 @@ It is a **single command**: give it an input and, optionally, an output.
   - [4.2 Filtering an existing archive](#42-filtering-an-existing-archive-mzpeak-input-with---rt---ms-level---drop-aux)
   - [4.3 Embedding sample metadata and images](#43-embedding-sample-metadata-and-images---sdrf---image)
   - [4.4 Embedding an mzQC quality-control file](#44-embedding-an-mzqc-quality-control-file---mzqc---extract-mzqc)
+  - [4.5 Archive members: keep, add, extract](#45-archive-members-keep-add-extract---keep-aux---add-file---extract)
+  - [4.6 Filtering by m/z](#46-filtering-by-mz---mz)
 - [5. Configuration file](#5-configuration-file)
 - [6. Supported formats & operating systems](#6-supported-formats--operating-systems)
 - [7. The mzPeak output](#7-the-mzpeak-output)
@@ -158,6 +160,11 @@ shortened; `tests/docs_drift.rs` fails when an option has no row here). `--help`
 | `--rt <MIN-MAX>` | — | mzPeak input only: keep spectra whose time is within MIN-MAX (unit matches the stored `spectrum.time`) (§4.2) |
 | `--ms-level <MS_LEVEL>` | — | mzPeak input only: keep spectra with these MS levels (repeatable or comma-list) (§4.2) |
 | `--drop-aux <DROP_AUX>` | — | mzPeak input only: drop archive members matching this glob (repeatable) (§4.2) |
+| `--keep-aux <GLOB>` | — | mzPeak input only: keep only the auxiliary (non-core) members matching this glob (repeatable); the spectrum and chromatogram facets always stay, and a member a `--drop-aux` glob names is dropped (§4.5) |
+| `--add-file <PATH[=NAME]>` | — | mzPeak input only: add a file verbatim as the member NAME (default: its base name, at the root), index entry `other`/`other` with its SHA-512 (repeatable). Refused on a signed archive, over a member that stays, and under a name the spec reserves (§4.5) |
+| `--extract <GLOB>` | — | `.mzpeak` input without `-o`: write the members matching this glob (repeatable) below `--extract-dir`, each checked against its SHA-512 in the index (§4.5) |
+| `--extract-dir <DIR>` | current directory | where `--extract` writes (§4.5) |
+| `--mz <[LEVEL:]MIN-MAX>` | — | mzPeak input only: keep only the points with MIN ≤ m/z ≤ MAX, of every spectrum (`MIN-MAX`) or of one MS level (`LEVEL:MIN-MAX`, which overrides the general range there); repeatable. Spectra stay, with zero points where none is in range (§4.6) |
 | `--tof-grid <off\|auto\|on>` | `off` on mzML lanes; native SCIEX `.wiff`: `auto` when the flag is absent | **Inputs read through mzdata only** (mzML incl. `--via-msconvert`, imzML, Thermo `.raw`, and a TDF read as f64 m/z under `--no-ims-compact` or the ims-compact fallback): compactify exact-lattice TOF profile data by DETECTING an integer flight-time grid in the decoded f64 m/z and storing each spectrum as a chunk-grid row (`MS:1003825` model `[c0, c1, 1]` + integer indices), recovering `m/z = (c0 + c1·k)²`. Bounded-lossy (reconstruction within `MZPC_TOF_GRID_PPM`). `auto` applies it when a strict fit passes; `on` requires the fit (errors otherwise); `off` keeps exact f64. An imaging run (§8) skips it, with a warning. The native vendor lanes other than SCIEX ignore it: the timsTOF ims-compact lanes and `--agilent-grid` store the integer grid of the vendor calibration (lossless), and the Bruker TSF/BAF, Agilent MHDAC, Waters and Shimadzu lanes store the m/z their reader returns (on MHDAC a warning names the alternatives: `--via-msconvert --tof-grid`, or `--agilent-grid` for the flight-time grid of a profile `.d`). **Since 0.10.1 a gridded spectrum keeps the representation its source declares**: a profile spectrum's `tof_index` is filed in `spectra_data` (point layout), a centroid spectrum's in `spectra_peaks`; both facets declare the axis beside an f64 `mz` that is NULL on gridded rows, so `number_of_data_points` / `number_of_peaks` describe the source (until 0.10.0 every gridded spectrum was forced to centroid to reach the one facet that knew the axis — §9). **Native SCIEX `.wiff` (Windows):** Clearcore2 hands over decoded f64 m/z only, so that lane also fits the grid statistically; there the default (flag absent) is `auto` — the per-spectrum fit, unchanged from earlier releases — `off` stores the exact f64 m/z the vendor library returned (the opt-out the fidelity invariant requires), and `on` errors when no run-wide digitizer clock can be fitted |
 | `--agilent-grid` | off | Agilent Q-TOF **profile** `.d` only: read the integer flight-time grid straight from `AcqData/MSProfile.bin` (pure Rust, no MHDAC/msconvert) and store the vendor's bin ordinals as chunk-grid rows, each scan under its own `MS:1003825` model (the MassHunter calibration drifts per scan) — in `spectra_data`, since it is profile data. The grid is the bare quadratic; MassHunter's polynomial refinement (up to ~7.5 ppm) rides verbatim in the `agilent_calibration` index block (§8). Far smaller than the msconvert lane (≈0.14×). Only applies when `MSProfile.bin` is non-empty (centroid-only `.d` fall through to the standard path) |
 | `--sample <N>` | — | SciEX `.wiff` only: convert sample `N` (1-based) of a multi-sample WIFF. Native lane and both `--via-msconvert` lanes, mzPeak and `--to mzml` (mapped to msconvert's `--runIndexSet N-1`). A multi-sample WIFF without it is refused: the native lane lists its samples, the msconvert lanes give their count once msconvert has written every run. `0`, and a number beyond the file's samples, are refused; on any other input it is inert and warned about. Config key `sample` |
@@ -181,7 +188,7 @@ are `dropped_flags_for` and `inert_flags_for` in `src/main.rs`:
 | Lane (how it is selected) | Refused (exit 1) | Warned; the run goes on |
 |---|---|---|
 | `.mzpeak` → `.mzpeak` filter (§4.2) | — | `--layout --no-numpress --keep-zero-runs --keep-contact --no-mz-lattice --chunk-size --no-ims-compact --representation --ims-chunked --no-ims-grid --bruker-sdk --no-tims-recalibration --no-chromatograms --aux --tof-grid --agilent-grid --via-msconvert --msconvert-path` (the filter re-packs Parquet members verbatim, so `--zstd-level 12` cannot change the output; an archive carries the contacts its index holds, or none). `--ims-grid` is NOT a filter: it rewrites the timsTOF peaks facet into the grid layout (`--zstd-level` and `--grid-encoding` apply to that facet) and copies everything else |
-| `.mzpeak` → mzML export (§4.1) | `--image --sdrf --aux --pixel-size` (an mzML has no transformations list to declare a supplied size in) | the filter lane's list without `--aux` |
+| `.mzpeak` → mzML export (§4.1) | `--image --sdrf --mzqc --aux --pixel-size --keep-aux --add-file --mz` (an mzML has no transformations list to declare a supplied size in, no members, and the export does not cut m/z) | the filter lane's list without `--aux` |
 | `--to mzml` / `-o x.mzML` from a raw or exchange format (§4.1) | `--image --sdrf --aux --bruker-sdk --pixel-size` (the export runs before the SDK backend is chosen, so it never uses it) | `--layout --no-numpress --keep-zero-runs --no-mz-lattice --chunk-size --zstd-level --no-ims-compact --ims-chunked --no-ims-chunked --no-ims-grid --ims-grid --grid-encoding --no-tims-recalibration --tof-grid --agilent-grid` |
 | `--agilent-grid` on a profile `.d` | `--image --sdrf --via-msconvert --keep-zero-runs --pixel-size` (the reader leaves the zero samples out itself, `agilent:drop-zero-samples`; a profile `.d` is no imaging run) | `--layout --no-numpress --chunk-size` |
 | `--via-msconvert` | `--aux` (the intermediate mzML is the source, so no vendor side-file of the original input can be embedded) and `--bruker-sdk --no-ims-compact --ims-chunked --no-ims-chunked --no-ims-grid --grid-encoding --no-tims-recalibration` (msconvert is chosen before any native backend); `--image` / `--sdrf` ARE embedded since 0.9.13 | — |
@@ -631,11 +638,129 @@ parameter (`run.mzQC (other; MS:1003160 mzQC format)`). `mzpeak-convert run.mzpe
 out.mzQC` writes the embedded file after checking it against the SHA-512 in the index (a mismatch
 writes nothing; an existing `out.mzQC` needs `--force`).
 
+### 4.5 Archive members: keep, add, extract (`--keep-aux`, `--add-file`, `--extract`)
+
+All three work on a `.mzpeak` input only; on a raw or exchange input they are refused like the
+§4.2 filters, and the archive → mzML export refuses `--keep-aux` and `--add-file` (an mzML has no
+members).
+
+**`--keep-aux <GLOB>`** (repeatable) is the counterpart of `--drop-aux`: of the archive's
+**auxiliary** members — every member but the core ones — only those a glob matches are kept. The
+core members are the ones `--drop-aux` refuses to drop: every spectrum and chromatogram facet that
+is not proprietary (metadata, scans, precursors, selected ions, products, data arrays, peaks) and
+the index, which is regenerated. The vendor files and the Thermo `vendor_*` facets, an SDRF, an
+mzQC, images, `--add-file` members, a provenance table and the wavelength (UV/PDA) facets are
+auxiliary. Globs are those of `--drop-aux` (`*` spans `/`, `?` one character, matched against the
+whole member name). **Precedence:** a member that both a `--keep-aux` and a `--drop-aux` glob name
+is dropped — `--drop-aux` is the narrower word; a `--keep-aux` glob that names a core member changes
+nothing, since the core members always stay. A `--keep-aux` glob that matches no auxiliary member is
+warned about. The members left out are listed in the `filter` block's `dropped_aux`, the globs in
+`kept_aux`, and every member kept is copied byte for byte. A provenance table is auxiliary too, and
+one whose signed members are no longer all there is left out with a warning, as under `--drop-aux`.
+
+```sh
+mzpeak-convert run.mzpeak -o slim.mzpeak --keep-aux 'vendor/analysis.tdf*'   # one vendor file, the rest go
+mzpeak-convert run.mzpeak -o slim.mzpeak --keep-aux 'vendor/*' --drop-aux 'vendor/*.tdf_bin'
+```
+
+**`--add-file <PATH[=NAME]>`** (repeatable) streams a file into the new archive byte for byte (it is
+never read into memory whole), stored uncompressed like every member, under NAME — by default the
+file's base name, at the archive root (`--add-file run.pdf`, or `--add-file run.pdf=docs/run.pdf`).
+A value that names an existing file is taken whole as the path, so a path may hold `=`; otherwise
+the value is split at its last `=`. Its index entry is
+
+```json
+{"name": "docs/run.pdf", "entity_type": "other", "data_kind": "other", "column_mapping": [],
+ "parameters": [], "checksum": "<SHA-512>"}
+```
+
+with no format parameter: no PSI-MS term names an image, a PDF or a table, and the converter does
+not guess one. An mzQC file belongs to `--mzqc` (§4.4) and an SDRF to `--sdrf` (§4.3), which give
+it the entry readers look for; `--add-file` warns when a name looks like one. **Refused**, before
+anything is written: a signed archive (a `provenance`/`signature` member: the new member would be
+one no signature covers, and this tool does not sign); a name another member holds — one of the
+archive's that stays (drop it in the same run with `--drop-aux NAME` to replace it), the `--sdrf` or
+`--mzqc` member, or another `--add-file`; `mzpeak_index.json`; any name a reader classifies as a
+core facet or the provenance table by its suffix (`spectra_data.parquet`, `…chromatograms_metadata.parquet`,
+`provenance.parquet`, …); and a name that is empty, absolute (`/x`, `C:/x`), holds a backslash,
+or has an empty, `.` or `..` segment. The `filter` block lists the names under `added_files` (and
+`injected_aux`).
+
+**`--extract <GLOB>`** (repeatable) with **`--extract-dir <DIR>`** (default: the current directory)
+writes the members a glob matches below DIR under their member names (`vendor/a.method.gz` →
+`DIR/vendor/a.method.gz`), creating the directories it needs; there is no `-o`. Each member is
+streamed into `<file>.tmp` while its SHA-512 is taken, and renamed into place only when the hash
+matches the `checksum` of its index entry: a member that fails the check is not written, and the
+run fails. A member the index does not list (`mzpeak_index.json` itself) is written with a warning
+that it was not checked. **Refused before anything is written:** a member name that would leave DIR
+(absolute, a `..` segment, a backslash: a "zip slip"), a target that exists (unless `--force`) or is a
+directory, and globs that match no member. A directory below DIR that is a symbolic link out of it
+stops the run. `--extract-mzqc FILE` (§4.4) is the one-member form for the embedded mzQC, and takes
+the same path; both can be given in one run.
+
+```sh
+mzpeak-convert run.mzpeak --extract 'vendor/*' --extract 'run.mzQC' --extract-dir run_files
+```
+
+### 4.6 Filtering by m/z (`--mz`)
+
+`--mz MIN-MAX` keeps, in every spectrum, only the points with MIN ≤ m/z ≤ MAX (inclusive at both
+ends); `--mz LEVEL:MIN-MAX` sets the range of the spectra of one MS level and **overrides** the
+general one there. Repeatable, one general range and one per level at most: `--mz 400-1200 --mz
+2:100-2000` keeps 400–1200 in MS1 (and every level without a range of its own) and 100–2000 in MS2;
+`--mz 2:150-` cuts MS2 only, from 150 up, and leaves every other spectrum whole. A bound left out
+is open (`-500` is 0–500). A `.mzpeak` input only, and it combines with `--rt`, `--ms-level` and the
+member options; the archive → mzML export refuses it.
+
+Both spectrum signal facets are cut, `spectra_data` (profile) and `spectra_peaks` (centroids), in
+either layout:
+
+- **point layout:** the points outside the range are left out (a point whose m/z the writer nulled
+  as a zero-run marker goes with its neighbours);
+- **chunked layout:** a chunk whose points all lie in the range is copied as it is and a chunk with
+  none is left out. Only a chunk the boundary crosses is decoded and encoded again, with its own
+  encoding: a `basic` or `delta` chunk keeps the stored values of its kept points (the first kept
+  point becomes the chunk start: delta decoding adds the same differences up from the same value, so
+  every kept m/z comes back bit for bit; a delta chunk with null markers goes through the writer's
+  own delta encoder and is decoded again to check it); a numpress-linear chunk is compressed again
+  **with its own fixed point**, so each kept m/z decodes to exactly the value it decoded to before
+  (checked; a mismatch stops the run); a grid chunk keeps its kept points' grid indices under the
+  row's model. Every per-point array beside the m/z — intensity, ion mobility (a list or a grid such
+  as the timsTOF mobility indices), any other — is cut to the same points, so the arrays stay in
+  lockstep. A chunk whose m/z axis is an integer TOF index, or an array behind a byte transform
+  other than numpress-linear m/z, is refused.
+
+What a spectrum lost is written back into `spectra_metadata` for **each spectrum the cut changed**
+(the others keep their row as it was): `number_of_data_points` (the points kept in `spectra_data`),
+`number_of_peaks` (in `spectra_peaks`, or of a centroid spectrum stored in `spectra_data`), and —
+from the kept points of the profile data where the spectrum has any, else of its peaks, the
+writer's rule — `total_ion_current`, `base_peak_mz` / `base_peak_intensity` and
+`lowest_observed_mz` / `highest_observed_mz`. A per-point auxiliary array of the metadata row is cut
+with the points (and its `items` count with it). A spectrum with no point left **stays**, with zero
+points, a total ion current of 0 and no base peak or observed range (`--ms-level` and `--rt` are the
+filters that remove spectra). The footers' point counts follow. Left as they are: precursors,
+selected ions and isolation windows, the scan windows, the wavelength spectra, the chromatograms
+(not recomputed: a TIC or base-peak chromatogram summed over the spectra **no longer matches** the
+filtered spectra, and the run warns), and an embedded mzQC, which still describes the spectra
+before the filter (the run warns; drop it, or replace it with `--mzqc`).
+
+The archive declares the step: `mz-range-filter` in `transformations` (§8) whenever a point was
+removed, the `filter` block's `mz` (`all_levels`, `levels`, and per signal facet the spectra changed
+and the points removed, the columns recomputed and what is left unchanged), and the ranges in the
+`data processing` entry's `filter options` (`mz=[400-1200, ms2=100-2000]`). As for a spectrum
+filter, the `fidelity` block — whose point counts and error bounds describe the archive read — and
+`metadata.imaging.mz_range` are left out and named in `dropped_index_blocks`. A range that covers
+every point changes no member but the index and declares no transformation.
+
+```sh
+mzpeak-convert run.mzpeak -o window.mzpeak --mz 400-1200 --mz 2:100-2000
+```
+
 ## 5. Configuration file
 
 `--config <file.yaml>` loads a configuration file that can set **any** option of §4 except the
-three that make no sense in a file — the positional `<INPUT>`, `--config` itself and
-`--extract-mzqc` (an action on one archive). Every key is
+ones that make no sense in a file — the positional `<INPUT>`, `--config` itself, and
+`--extract-mzqc`, `--extract` and `--extract-dir` (actions on one archive). Every key is
 optional; the key is the option's long name with `-` → `_`. Precedence is:
 
 > **explicit command-line flag → config-file value → built-in default**
@@ -683,6 +808,9 @@ rt: "10-20"                # .mzpeak input only, §4.2               (0.9.13)
 ms_level: [1, 2]           # .mzpeak input only                     (0.9.13)
 drop_aux:                  # .mzpeak input only                     (0.9.13)
   - "vendor/*.tdf_bin"
+keep_aux: ["vendor/*.method.gz"] # .mzpeak input only, §4.5          (Unreleased)
+add_file: ["notes.pdf=docs/notes.pdf"] # .mzpeak input only, §4.5    (Unreleased)
+mz: ["400-1200", "2:100-2000"] # .mzpeak input only, §4.6            (Unreleased)
 verbose: 0                 # 1 = -v, 2 = -vv                        (0.9.13)
 quiet: false               #                                        (0.9.13)
 sample: 2                  # SciEX .wiff with several samples, §4
@@ -697,8 +825,8 @@ mzpeak-convert run.d -c mzpeak-convert.yaml --zstd-level 3   # CLI overrides zst
 Unknown keys are rejected with a clear error. Two consequences of how the file is merged: a config
 value is a standing default, *not* something you "supplied" for the per-lane refusal table in §4 —
 a profile carrying `zstd_level:` or `sdrf:` makes neither the `.mzpeak` filter lane nor the
-ims-compact lane refuse (the value simply has no effect there) — whereas the three filter options
-`rt:` / `ms_level:` / `drop_aux:` are checked on the resolved settings and still fail on a raw
+ims-compact lane refuse (the value simply has no effect there) — whereas the filter options
+`rt:` / `ms_level:` / `drop_aux:` / `keep_aux:` / `add_file:` / `mz:` are checked on the resolved settings and still fail on a raw
 input (convert first, then filter), exactly as the flags do; and `verbose` / `quiet` from a file
 take effect because settings are resolved before logging is initialised.
 
@@ -1547,6 +1675,7 @@ The vocabulary:
 | `imaging:pixel-count-raised-to-positions` | a pixel count the input states does not bound the written positions (a position lies beyond it, it is not a whole number, or only the other axis states one); that `IMS:1000042/43` was set to the largest position on its axis (`pixel_count_source: observed_max`) | imzML, mzML with `IMS:1000050/51` |
 | `imaging:invalid-position-dropped` | at least one scan stated a position that is not a pixel index (x or y missing, not an integer, below 1 or above 2³² − 1); its position params (z included) were removed and every position column is null for it. The run's warning gives the count | imzML, mzML with `IMS:1000050/51` |
 | `imaging:invalid-position-z-dropped` | at least one scan stated pixel-index x and y but a z that is not one (not an integer, below 1 or above 2³² − 1); only its z param was removed, so `position_z` is null for it and x and y are kept. The run's warning gives the count | imzML, mzML with `IMS:1000052` |
+| `mz-range-filter` | the `.mzpeak` → `.mzpeak` lane's `--mz` removed at least one point from a spectrum: every point outside its spectrum's range (§4.6). The index's `filter.mz` block states the ranges and, per signal facet, the spectra changed and the points removed. A signal transformation | `.mzpeak` rewrite (§4.6) |
 | `vendor-centroids` | profile spectra carry the vendor's centroid list beside the profile (`--representation both`, the default): the profile in `spectra_data`, the centroids in `spectra_peaks`, both counts in the metadata row. The run's log gives the count | Thermo `.raw` |
 | `vendor-centroids:profile-dropped` | profile spectra are stored as the vendor's centroid list only (`--representation centroid`, on the levels `--representation-levels` names), labelled centroid; their profile is not in the archive. A signal transformation | Thermo `.raw` |
 | `thermo:target-only-isolation-window` | at least one precursor isolation window had no width its scan states (no positive `MS<n> Isolation Width` trailer, or an empty or inverted window) and was written target-only; thermorawfilereader computes a quarter-width or inverted window for them. The run's warning gives the count | Thermo `.raw` (`--to mzml` applies the same rule, with no list to declare it in) |

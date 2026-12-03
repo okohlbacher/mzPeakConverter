@@ -45,6 +45,27 @@ All notable changes to this project are documented here. The format follows
   PXD079445 `240617_SAR186_A1_EVs` was linked to spectrum 0 (validator `precursor_parent_fan_in`).
   The reference is now null, declared as `thermo:invalid-precursor-reference-dropped`; DDA links,
   which come from a missing trailer or a positive one, are unchanged.
+- The `.mzpeak` → `.mzpeak` lane (USER_MANUAL §4.5, §4.6):
+  - `--keep-aux GLOB` (repeatable) keeps only the auxiliary members a glob matches, the counterpart
+    of `--drop-aux`; the spectrum and chromatogram facets always stay, and a member both name is
+    dropped.
+  - `--add-file PATH[=NAME]` (repeatable) streams a file in as a stored member (default name: its
+    base name at the root), index entry `other`/`other` with its SHA-512 and no parameters. Refused
+    on a signed archive, over a member that stays (drop it in the same run to replace it), and
+    under the index's, a core facet's or the provenance table's name, or a name that is absolute,
+    holds `..`, a backslash or an empty segment.
+  - `--extract GLOB` (repeatable) with `--extract-dir DIR` (default `.`) writes matching members out,
+    each checked against its index SHA-512 through a temporary file, refusing names that leave DIR
+    (zip slip) and existing files without `--force`; `--extract-mzqc` takes the same path.
+  - `--mz MIN-MAX` / `--mz LEVEL:MIN-MAX` keeps only the points of each spectrum in its MS level's
+    m/z range, in `spectra_data` and `spectra_peaks`, point and chunked layouts. Chunks the range
+    crosses are re-encoded with their own encoding (numpress-linear with the chunk's own fixed
+    point): every kept m/z decodes bit for bit as before, every per-point array (intensity, ion
+    mobility) is cut in lockstep. The point counts, TIC, base peak and observed m/z range of each
+    changed spectrum are recomputed; spectra left without points stay. Declared as
+    `mz-range-filter` in `transformations` and in the `filter` block's `mz`; the `fidelity` block and
+    `imaging.mz_range` are left out, as for a spectrum filter. The chromatograms and an embedded
+    mzQC are kept as they are, with a warning that they describe the unfiltered spectra.
 
 ## [0.19.2] — 2026-12-02
 

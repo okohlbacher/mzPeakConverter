@@ -77,6 +77,7 @@ mod vendor;
 mod embed_aux;
 mod mzqc;
 mod filter;
+mod mz_cut;
 mod encoding_prescan;
 mod fidelity;
 mod intensity_precision;
@@ -596,6 +597,33 @@ struct Cli {
     #[arg(long = "drop-aux")]
     drop_aux: Vec<String>,
 
+    /// mzPeak input only: keep only the auxiliary members matching this glob (repeatable); the core
+    /// spectrum and chromatogram facets always stay. A member matching a --drop-aux glob is dropped.
+    #[arg(long = "keep-aux", value_name = "GLOB")]
+    keep_aux: Vec<String>,
+
+    /// mzPeak input only: add a file VERBATIM as an archive member (repeatable), listed in the index as
+    /// entity type and data kind `other` with its SHA-512. NAME defaults to the file's base name at the
+    /// archive root. A signed archive is refused.
+    #[arg(long = "add-file", value_name = "PATH[=NAME]")]
+    add_file: Vec<String>,
+
+    /// mzPeak input only: keep only the points of each spectrum with MIN <= m/z <= MAX, `MIN-MAX` for
+    /// every MS level and `LEVEL:MIN-MAX` for one (overriding the general range there). Repeatable.
+    /// Spectra stay, with zero points when none is in range; their point counts, TIC, base peak and
+    /// observed m/z range are recomputed.
+    #[arg(long, value_name = "[LEVEL:]MIN-MAX")]
+    mz: Vec<String>,
+
+    /// mzPeak input only, without `-o`: write the members matching this glob (repeatable) below
+    /// --extract-dir, each checked against the SHA-512 the index records. An existing file needs --force.
+    #[arg(long, value_name = "GLOB")]
+    extract: Vec<String>,
+
+    /// Where --extract writes (default: the current directory); created when missing.
+    #[arg(long, value_name = "DIR")]
+    extract_dir: Option<PathBuf>,
+
     /// **Inputs read through mzdata only** (mzML incl. `--via-msconvert`, imzML, Thermo `.raw`, and a
     /// TDF read as f64 m/z under `--no-ims-compact` or the ims-compact fallback): compactify
     /// exact-lattice TOF profile data by DETECTING an integer flight-time grid in the decoded f64 m/z
@@ -930,6 +958,9 @@ struct FileConfig {
     rt: Option<String>,
     ms_level: Option<Vec<u8>>,
     drop_aux: Option<Vec<String>>,
+    keep_aux: Option<Vec<String>>,
+    add_file: Option<Vec<String>>,
+    mz: Option<Vec<String>>,
     verbose: Option<u8>,
     quiet: Option<bool>,
     // Missing from 0.11.3, when `--sample` arrived, until this key: rejected as an unknown field.
@@ -1005,6 +1036,13 @@ struct Settings {
     rt: Option<String>,
     ms_level: Vec<u8>,
     drop_aux: Vec<String>,
+    /// `--keep-aux`, `--add-file` (unparsed `PATH[=NAME]`) and `--mz` (unparsed ranges): mzPeak input only.
+    keep_aux: Vec<String>,
+    add_file: Vec<String>,
+    mz: Vec<String>,
+    /// `--extract` / `--extract-dir`: members of a `.mzpeak` input to write out (no `-o`).
+    extract: Vec<String>,
+    extract_dir: Option<PathBuf>,
     verbose: u8,
     quiet: bool,
     /// `--sample`: which sample of a multi-sample SciEX `.wiff` (1-based), published as `SCIEX_SAMPLE`.
@@ -1074,6 +1112,9 @@ impl Settings {
         note(!cli.image.is_empty(), "--image");
         note(cli.sdrf.is_some(), "--sdrf");
         note(cli.mzqc.is_some(), "--mzqc");
+        note(!cli.keep_aux.is_empty(), "--keep-aux");
+        note(!cli.add_file.is_empty(), "--add-file");
+        note(!cli.mz.is_empty(), "--mz");
         note(cli.tof_grid.is_some(), "--tof-grid");
         note(cli.sample.is_some(), "--sample");
         note(cli.agilent_grid, "--agilent-grid");
@@ -1163,6 +1204,11 @@ impl Settings {
             rt: cli.rt.clone().or(fc.rt),
             ms_level: if cli.ms_level.is_empty() { fc.ms_level.unwrap_or_default() } else { cli.ms_level.clone() },
             drop_aux: if cli.drop_aux.is_empty() { fc.drop_aux.unwrap_or_default() } else { cli.drop_aux.clone() },
+            keep_aux: if cli.keep_aux.is_empty() { fc.keep_aux.unwrap_or_default() } else { cli.keep_aux.clone() },
+            add_file: if cli.add_file.is_empty() { fc.add_file.unwrap_or_default() } else { cli.add_file.clone() },
+            mz: if cli.mz.is_empty() { fc.mz.unwrap_or_default() } else { cli.mz.clone() },
+            extract: cli.extract.clone(),
+            extract_dir: cli.extract_dir.clone(),
             // `-v` is a count, so "given" is `> 0`; the config value fills in only when the command
             // line said nothing. `quiet` ORs like the other enable switches (clap already refuses
             // `-q -v` together; a config `quiet: true` under a command-line `-v` keeps quiet, which
@@ -1553,6 +1599,12 @@ fn run(cli: &Cli, cfg: &Settings) -> Result<i32> {
     if cfg.extract_mzqc.is_some() && (cfg.output.is_some() || !filter::is_mzpeak_input(&cli.input)) {
         bail!("--extract-mzqc reads the mzQC embedded in a .mzpeak input; give it a .mzpeak and no -o");
     }
+    if !cfg.extract.is_empty() && (cfg.output.is_some() || !filter::is_mzpeak_input(&cli.input)) {
+        bail!("--extract writes members of a .mzpeak input to --extract-dir; give it a .mzpeak and no -o");
+    }
+    if cfg.extract_dir.is_some() && cfg.extract.is_empty() {
+        bail!("--extract-dir is where --extract writes; give --extract GLOB too");
+    }
     if let Some(path) = &cfg.mzqc {
         if cfg.output.is_some() {
             mzqc::set(mzqc::load(path)?);
@@ -1575,6 +1627,10 @@ fn run(cli: &Cli, cfg: &Settings) -> Result<i32> {
     }
     if let Some(dest) = &cfg.extract_mzqc {
         filter::extract_mzqc(&cli.input, dest, cfg.force)?;
+    }
+    if !cfg.extract.is_empty() {
+        let dir = cfg.extract_dir.clone().unwrap_or_else(|| PathBuf::from("."));
+        filter::extract_members(&cli.input, &cfg.extract, &dir, cfg.force)?;
     }
     let Some(output) = cfg.output.clone() else {
         return Ok(exit::OK); // no --output: nothing written, just the report above
@@ -1670,6 +1726,9 @@ fn run(cli: &Cli, cfg: &Settings) -> Result<i32> {
             sdrf: cfg.sdrf.clone(),
             mzqc: mzqc::get().cloned(),
             pixel_size: cfg.pixel_size,
+            keep_aux: cfg.keep_aux.clone(),
+            add_files: cfg.add_file.iter().map(|a| filter::parse_add_file(a)).collect::<Result<_>>()?,
+            mz: mz_cut::MzRanges::parse(&cfg.mz)?,
         };
         // mzML output: read the `.mzpeak` with the sync reader (which decodes every buffer transform,
         // incl. the timsTOF tof→m/z) and write the RT / MS-level survivors to a real mzML — the "slice
@@ -1701,6 +1760,15 @@ fn run(cli: &Cli, cfg: &Settings) -> Result<i32> {
         }
         if !cfg.drop_aux.is_empty() {
             ignored.push("--drop-aux");
+        }
+        if !cfg.keep_aux.is_empty() {
+            ignored.push("--keep-aux");
+        }
+        if !cfg.add_file.is_empty() {
+            ignored.push("--add-file");
+        }
+        if !cfg.mz.is_empty() {
+            ignored.push("--mz");
         }
         if !ignored.is_empty() {
             bail!(
@@ -1999,7 +2067,7 @@ fn dropped_flags_for(lane: Lane) -> &'static [&'static str] {
         Lane::Filter => &[],
         // mzML cannot carry an embedded image/SDRF/aux member at all; `--pixel-size` writes an
         // archive's grid and its declaration, which an mzML has no transformations list for.
-        Lane::FilterToMzml => &["--image", "--sdrf", "--mzqc", "--aux", "--pixel-size"],
+        Lane::FilterToMzml => &["--image", "--sdrf", "--mzqc", "--aux", "--pixel-size", "--keep-aux", "--add-file", "--mz"],
         // The mzML dispatch runs before SDK selection, so `--bruker-sdk` picks a backend the export
         // never consults — that is a choice silently overridden, not an inert flag.
         Lane::MzmlExport => &["--image", "--sdrf", "--mzqc", "--aux", "--bruker-sdk", "--pixel-size"],

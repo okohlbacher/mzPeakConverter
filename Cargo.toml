@@ -25,6 +25,10 @@ mzdata = { version = "=0.68.0", features = ["imzml", "serde", "bruker_tdf", "the
 # through it. A caret requirement so it resolves to whatever 0.41 mzdata links, never a second copy.
 quick-xml = "0.41"
 mzpeaks = "=1.0.9"
+# `--mz` on an archive: a numpress-linear chunk the range cuts is compressed again with its own fixed
+# point, and a delta chunk decoded in its stored float type. Both already in the tree (mzpeak_prototyping).
+numpress-rs = "1.1.0"
+num-traits = "0.2"
 
 # Reference mzPeak writer, vendored locally (default-features=false drops the async/tokio/
 # object_store stack — local-file-only). This is also the seam we will extend for the native

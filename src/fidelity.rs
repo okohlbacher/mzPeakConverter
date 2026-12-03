@@ -95,7 +95,7 @@ const FACETS: [(&str, &str); 2] = [("spectra_data.parquet", "spectra_data"), ("s
 /// other entry describes metadata (a dropped reference, a pixel size, a position), a chromatogram
 /// or device trace, or a precursor window, and does not count. A NEW entry that touches spectrum
 /// signal belongs here, or in [`SIGNAL_TRANSFORMATION_PREFIXES`] when it carries a parameter.
-pub const SIGNAL_TRANSFORMATIONS: [&str; 22] = [
+pub const SIGNAL_TRANSFORMATIONS: [&str; 23] = [
     "zero-run-mask",
     "numpress-linear",
     DELTA_ULP,
@@ -118,6 +118,8 @@ pub const SIGNAL_TRANSFORMATIONS: [&str; 22] = [
     "bruker:mz-calibrant-omitted",
     "bruker:out-of-window-points-dropped",
     crate::thermo_centroids::VENDOR_CENTROIDS_ONLY,
+    // The `.mzpeak` rewrite's `--mz`: points outside a spectrum's m/z range removed.
+    crate::mz_cut::TRANSFORMATION,
 ];
 
 /// `transformations` entry: a 64-bit m/z facet holds delta chunks that are not exact by
