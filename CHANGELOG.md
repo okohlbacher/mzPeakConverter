@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.19.3] — 2026-12-03
 
 - Embedded vendor files are listed with entity type `proprietary` (entity-types.md) instead of
   `vendor`; embedded images with `other` instead of `image` (Draft 6 defines no image type). Archives
