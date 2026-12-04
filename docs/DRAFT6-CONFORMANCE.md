@@ -22,20 +22,20 @@ The dependency refresh uses the last fully tested candidate (`5f196cc`, 0.19.0-r
 | Reconcile historical examples and decisions | Identify unique tests, benchmarks, calibration observations and review notes in the separate converter checkout. Exercise the supplied examples and preserve their provenance, historical failures, corrections and scope. |
 | Verify independent implementations | Record the actual upstream revisions and releases for the validator, C++, Java, Python and .NET readers. Compare candidate outputs with the independent readers and with physical archive or instrument measurements where readers disagree. |
 
-Track unresolved draft conflicts explicitly. In particular the contact rules disagree on dedicated fields and duplicate parameters. Treat optional provenance and SDRF conventions separately from Core requirements. A full-compliance claim requires demonstrated closure of the applicable mandatory requirements.
+Track unresolved draft conflicts explicitly. The contact rules' disagreement on dedicated fields and duplicate parameters is resolved by the spec revision of 2026-11-29 (below). Treat optional provenance and SDRF conventions separately from Core requirements. A full-compliance claim requires demonstrated closure of the applicable mandatory requirements.
 
 ## Contact metadata
 
-The file description schema requires writers to use `contact_name` and
-`contact_affiliation` instead of MS:1000586 and MS:1000590 parameters. The
-Draft 6 `contact_must` rule requires both accessions in
-`contacts[].parameters[]`. Both requirements cannot be met for the same
-contact. With `--keep-contact`, the converter writes stated names and
-affiliations in the dedicated fields, carries the remaining parameters,
-and uses the dedicated fields to restore mzML contact CV terms on export.
-A validator applying `contact_must` to these archives may reject the contact.
-
-An upstream resolution would check the dedicated fields directly when a contact is present and specify whether a contact can omit affiliation. That would let one test case express the permitted representation and field cardinality. Until then the checker rejects the duplicate representation and reports the literal semantic-rule outcome separately. Migration retains advisory labels by accession. Conflicting name or affiliation values produce an error before an existing destination is replaced.
+Draft 6's file description schema asked writers to use `contact_name` and
+`contact_affiliation` instead of MS:1000586 and MS:1000590 parameters, while its
+`contact_must` rule required both accessions in `contacts[].parameters[]`; both could not be met
+for one contact, and 0.19.0–0.19.4 wrote the dedicated fields. The spec revision of 2026-11-29
+(`file_description.md`) resolves the conflict: a contact is `parameters` only, which MUST hold a
+descendant of MS:1000585 (contact attribute). With `--keep-contact` the converter now writes each
+contact's params as the mzML header states them, in order, and reads an older archive's dedicated
+fields back as their params (`src/mzml_contact.rs`); a filter rewrite migrates them. The offline
+checker no longer reports `contact_dedicated_fields`; it still reports the literal Draft 6
+`contact_must` outcome as a warning, since the pinned rule asks for name and affiliation both.
 
 ## What would close the outstanding findings
 

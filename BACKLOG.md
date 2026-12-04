@@ -534,14 +534,25 @@ merge verifier left open, none of it blocking the release:
   `chromatogram-intensity-widened` (test `a_summed_base_peak_chromatogram_fits_a_column_typed_from_32_bit_integers`).
   An Int64 column stays (a Float64 does not hold every source value); the summed points themselves
   stay 32-bit floats on every lane (2^31 − 1 sums to 2^31).
-- **Chromatogram placeholder row:** removing it (both footers 0) needs a vendored-writer change (the
+- ~~**Chromatogram placeholder row:** removing it (both footers 0) needs a vendored-writer change (the
   facet is emitted only with a row; the vendored reader returns two chromatograms when the member is
   absent) and a HUPO Python reader that indexes an empty frame — or the validator's
-  `chromatogram_count_agreement` moves. Marked in the archive since 0.17.0 (plan §11).
-- **Data-facet schema sampled from centroid spectra (symmetric to the 0.17.0 peak-facet fix):**
+  `chromatogram_count_agreement` moves. Marked in the archive since 0.17.0 (plan §11).~~ Done in
+  0.19.0 (audit #4, `tests/empty_chromatogram_facet.rs`): a run without a chromatogram has present,
+  empty chromatogram facets (0 rows, footers 0). Re-checked 2026-12-04 (`feat/dec-int`): both
+  validators (0.10.0 and the unreleased one) PASS with the facets empty and with them absent.
+  **Open: the HUPO Python reader (upstream `f8cdbd9`, `python/mzpeak/reader.py`) cannot open such an
+  archive** — `_read_spectra` (shared by `_read_chromatograms`) indexes `spectra.index[0]` of the
+  empty chromatogram frame (`IndexError`); with the chromatogram members absent (index entries
+  dropped) it opens and reports 0 chromatograms. Owner decision: leave the members out when a run
+  has no chromatogram (a writer change; the vendored reader already reads absent facets), or an
+  upstream Python fix (guard the empty frame before the `RangeIndex` shortcut), or both.
+- ~~**Data-facet schema sampled from centroid spectra (symmetric to the 0.17.0 peak-facet fix):**
   `spectra_data`'s schema is still sampled from every spectrum, so a centroid spectrum's intensity
   type or extra per-peak arrays can type or add data-facet columns the facet never fills; the same
-  skip-routed-spectra fix applies but changes the schemas of existing archives.
+  skip-routed-spectra fix applies but changes the schemas of existing archives.~~ Done (unreleased,
+  `feat/dec-int`): the data-facet sampler skips `SignalContinuity::Centroid` spectra, the routing
+  rule of `write_spectrum_data` (vendored `writer.rs`, `ArrayTypesSampler::visit_spectrum`).
 - ~~**timsTOF archive export fails XSD validation (pre-existing, identical in rc.2):** `componentList`
   writes `<analyzer>` where `mzML1.1.2_idx.xsd` expects `<source>` first; write a `<source>`
   component or an empty list.~~ Done (unreleased, `feat/backlog-dec`): an empty list is not valid
@@ -649,7 +660,11 @@ choices the copy does not take (precursor order and `02f49d9`'s reader visitor s
 derived CURIE columns); retire R-point-grid/ims-chunked once the corpus is rebuilt; move
 `$MZPC_ROW_GROUP_ROWS` out of the crate by setting `row_group_size` at every writer construction; and
 bring three spec keys in line with the 2026-11-29 spec (`source_file_ids`, auxiliary-array
-`data_processing_id`, contacts as parameters only), each an output change.
+`data_processing_id`, contacts as parameters only), each an output change — done (unreleased,
+`feat/dec-int`; the auxiliary-array column already was `data_processing_id`, only the struct moved).
+**Size policy (2026-12-04, `feat/dec-int`):** DataPage V1, 1 MiB chunk pages (256 KiB on dictionary
+columns), metadata index DELTA / float BSS, grid parameters BSS, metadata at zstd 9 — vendored, PR
+draft 24 of `docs/notes/vendor-delta-2026-12-04.md`.
 
 - **TDF MzCalibration ModelType 2 (2026-09-26).** Converter side fixed for 0.14.0 (quadratic +
   declared bound; mzdata lanes on the chord). Open: (a) upstream mzdata `MzCalibrationModel2::try_from`

@@ -6,6 +6,50 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- **Output change, lossless: smaller archives (size policy, owner decision 2026-12-04).** Every
+  decoded value and all metadata are as before; only Parquet's page layout, encodings and zstd level
+  move. On 16 corpus archives (3.92 GB) the archives are 4.1 % smaller (11 reconverted on the host:
+  2,049 → 1,957 MB, −4.5 %; the 5 Windows-lane archives modelled with the same layout: −3.6 %), for
+  +2 % conversion wall time over the 11 (imzML up to 2.8×, a few seconds). Per archive −0.15 %
+  (Waters Synapt at zstd 12) to −15 % (LA-ESI imzML), −18 % on the 3.7 MB Shimadzu run.
+  - Every table is written as Parquet format 1.0 (DataPage V1) instead of 2.0: a V2 page stores
+    repetition and definition levels uncompressed (about 1 MB per list column on a 50 MB centroid
+    run). Archives written before read as before.
+  - A chunk facet's data pages are 1 MiB (the spec's recommendation) instead of 256 KiB; a column
+    that keeps a dictionary stays at 256 KiB. Reading one spectrum decompresses the page that holds
+    it: 2–4× the time per random spectrum read (1.6–3.8 ms measured), full scans 0–15 % faster.
+  - Metadata tables: the integer index columns are delta-packed and the float columns byte-stream
+    split, both with the dictionary off (it held nearly distinct values a second time; the vendored
+    writer requested DELTA, which the global dictionary overrode). A grid's coefficients
+    (`<axis>_grid.parameters`) are byte-stream split; the Thermo trailer facets' `ordinal` is
+    delta-packed (`value_float` keeps its dictionary, smaller there).
+  - The default `--zstd-level` is 9 (was 3); lanes at 22 (timsTOF ims-compact) and an explicit
+    level or a config file's `zstd_level` (the corpus profiles at 12) keep theirs. The metadata
+    tables and the Thermo side tables, written at 3 whatever the level through 0.19.4, are written
+    at 9.
+  - The mzML, imzML and Thermo lanes decide the intensity column per file on the encoding sample:
+    byte-stream split (as before) or the dictionary, whichever the sample measures smaller; the
+    `encoding_prescan` block records both arms' bytes under `measured_bytes.intensity` and the choice
+    under `chosen.intensity` (also under `--no-numpress`, which used to skip the block). The two
+    imzML runs of the sample take the dictionary (ltpmsi-chilli −14 %, LA-ESI −15 % of the
+    archive, with the rest of this entry); every LC-MS run keeps byte-stream split.
+  - The filter lane lays a rewritten facet out by the same rules (format 1.0 whatever the source's,
+    1 MiB pages on chunk facets, 256 KiB on dictionary columns).
+- **Output change:** `spectra_data`'s schema is sampled only from spectra the writer routes to it
+  (profile and unknown continuity), symmetric to the 0.17.0 peak-facet fix: a centroid spectrum's
+  intensity type or extra per-peak arrays no longer type or add data-facet columns the facet never
+  fills. A centroid-only run's empty `spectra_data` gets the default chunk schema.
+- **Output change (spec revision of 2026-11-29, HUPO-PSI/mzPeak-specification `cf1db41`):**
+  - A scan settings entry names its source files under `source_file_ids` (Draft 6's
+    `source_file_references` through 0.19.4); archives with `source_file_references` or upstream's
+    `source_file_refs` read as before, and a filter rewrite migrates them.
+  - `--keep-contact`: a contact is stored as its `parameters` only, as the header states them;
+    0.19.0–0.19.4 wrote the name and affiliation in Draft 6's `contact_name` /
+    `contact_affiliation` fields, which read back (export, filter rewrite) as their `MS:1000586` /
+    `MS:1000590` params. Conflicting values no longer stop a filter rewrite: both are kept.
+  - The auxiliary-array struct of the vendored crate names its processing reference
+    `data_processing_id` (upstream's name); the archive column already was `data_processing_id`.
+
 - The vendored mzPeak reference implementation is refreshed from HUPO-PSI/mzPeak `d094bc2` to
   `f8cdbd9` (main, 2026-11-29; four commits). Upstream's spec renames change three things in every
   archive: the spectrum spacing-model column is `polynomial_delta_coordinate_interpolation_parameters`

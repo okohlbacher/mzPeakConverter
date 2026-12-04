@@ -137,7 +137,7 @@ shortened; `tests/docs_drift.rs` fails when an option has no row here). `--help`
 | `--lossless` | off | A bit-exact archive, or none (§9): every point of the input stored in the input's order, each m/z and intensity with exactly the value the input holds. Selects the point layout with zero runs kept and no numpress, m/z lattice or TOF grid; after writing, the conversion fails (exit 1, nothing written) unless no signal transformation is declared, every point is stored and no column is narrower than the input declares. **mzML and imzML inputs only**; refused on every other lane, and for a Thermo `.raw` or a TDF on the standard lane. Conflicts with `--layout chunked`, `--tof-grid auto\|on`, `--agilent-grid` and an mzML output, and is refused while `MZPC_MAX_SPECTRA` is set (§10) |
 | `--no-mz-lattice` | off | Keep exact f64 m/z for centroid lists that sit on a fixed-point **lattice** (Shimadzu `MassHigh`, the LabSolutions mzML export) instead of the reference implementation's fitted linear grid — on every lane, the native Shimadzu `.lcd` one included (`MZPC_NO_MZ_LATTICE=1` does the same from the environment). Use it when the centroid m/z must survive to the last bit rather than to 1e-6 Da (§9). Data that is not on a lattice is unaffected either way |
 | `--chunk-size <CHUNK_SIZE>` | `50` | m/z chunk width (Th) for the chunked layout |
-| `--zstd-level <ZSTD_LEVEL>` | `3` (timsTOF ims-compact lanes: `22`) | Zstd compression level (1–22). The ims-compact lanes default to 22: their archives are written once and read many times, and 22 is 1.4 % smaller than 5 on PXD059079's 2485.d. An explicit value applies to every lane (§9) |
+| `--zstd-level <ZSTD_LEVEL>` | `9` (timsTOF ims-compact lanes: `22`) | Zstd compression level (1–22) of the signal facets. The default was 3 through 0.19.4; 9 is 1.5–4 % smaller for 1.5–3× the encode CPU of 3, and decodes as fast (§9). The ims-compact lanes default to 22: their archives are written once and read many times, and 22 is 1.4 % smaller than 5 on PXD059079's 2485.d. An explicit value, or a config file's `zstd_level`, applies to every lane. The metadata tables and the Thermo side tables are written at 9 whatever the level (§9) |
 | `-f, --force` | off | Overwrite the output if it already exists; also converts an imzML whose `.ibd` begins with another UUID than the header states — refused otherwise, since the two files may not be the pair the imzML describes (§8, imaging; forced, the mismatch is warned about, declared as `imzml:ibd-uuid-mismatch` and recorded); with `--pixel-size`, also writes the supplied size over one the source states (the command-line flag alone: a config file's `force: true` overwrites outputs and does not write over a stated size) |
 | `--pixel-size <X[,Y]>` | — | **Imaging runs only:** the pixel size in micrometres, `X` for square pixels or `X,Y`, written into the grid (`IMS:1000046/47`, with `IMS:1000044/45` from the pixel counts) when the source settles none — an imzML or mzML whose header states no size or one the pixel-size rule drops (§8), a Bruker MALDI `.d` without a FlexImaging `.mis` raster step or a beam scan size, the missing axis of a Waters single row, or an existing `.mzpeak` archive (§4.2: the archive gains the size). A size the source does state is kept when it agrees (to 1e-6) and is an **error naming both values** when it differs — as is, on an axis that states no size, a stated max dimension (`IMS:1000044/45`) that is not pixel count × supplied size (the test the pixel-size rule settles a size by, §8); with `--force` (on the command line) the supplied size is written over it and a stated max dimension is recomputed from the counts, its stated value kept in the row. Declared `imaging:pixel-size-user-supplied`, recorded as a row of `imaging_pixel_size` (the stated values, whether written over, the max dimensions written) and in `metadata.imaging` as `pixel_size_source: user_supplied` and `provenance.pixel_size: user supplied (--pixel-size)`. Refused (exit 1) on an mzML output, on the two `--bruker-sdk` lanes and `--agilent-grid` (they write no pixel grid), on a run or archive that is not imaging, and when malformed (zero, negative, not a number, more than two values). Config key `pixel_size` (§5) |
 | `--no-ims-compact` | off | Bruker timsTOF (TDF) only: disable the default lossless ims-compact integer-TOF storage and write standard f64 m/z instead |
@@ -481,12 +481,15 @@ synthesized TIC/BPC in minutes under that seconds label, so `--rt` cuts those tw
 the times it names: rebuild it first. No published corpus archive has a seconds column. Parquet
 facets are not re-encoded from the signal: the per-spectrum and chromatogram facets a filter can
 change are read and written back (zstd level 5, every column in the encodings the source used, the
-source's Parquet format version, sort order and bloom filters, the page limits a conversion gives
-the facet, row groups bounded as a conversion's, §10 `MZPC_ROW_GROUP_MB`) and run-global facets
+converter's Parquet format version — 1.0, DataPage V1, whatever the source's, so an archive written
+through 0.19.4 comes out in the current format — the source's sort order and bloom filters, the page
+limits a conversion gives the facet, row groups bounded as a conversion's, §10 `MZPC_ROW_GROUP_MB`) and run-global facets
 are copied verbatim, so encoder options are inert here — warned about, not refused (see the table above).
 Keeping every spectrum of an archive this version wrote, a rewritten spectrum signal facet comes out
 between 1.9 % smaller and 0.3 % larger than its source, and a chunked timsTOF grid facet 4.2 %
-larger: the lane writes at zstd level 5, the converter at 3 (22 on that facet). A chunked archive
+larger: the lane writes at zstd level 5, the converter at 3 then (22 on that facet; 9 since the
+size policy of 2026-12-04, so a filter rewrite of a current archive comes out larger than its
+source). A chunked archive
 written by 0.16.0 or earlier holds its chunk bounds dictionary-encoded: those two columns are the
 one exception to following the source — the rewrite stores them byte-stream split with the
 dictionary off, as a conversion writes them (§9), because followed, every row group the byte cap
@@ -1409,7 +1412,13 @@ Bruker microTOF neg_01_Fistax run (delta would be 2.1× its size) and on the PXD
 no trial was needed; `measured_bytes.facets` on the TSF lane below, whose trial counts every column
 of the facets, since the point layout moves them all — never read as the m/z column's size),
 `delta_chunks_at_risk` in the sample, `chosen.mz` and `basis` (`every sampled m/z is a 32-bit value
-…`, `the smaller arm`, `a tie on bytes: the exact arm`, …). `transformations` and `fidelity` then
+…`, `the smaller arm`, `a tie on bytes: the exact arm`, …). The mzML, imzML and Thermo lanes decide
+the **intensity** column on the same sample too (size policy of 2026-12-04), also under
+`--no-numpress`: the sample is written with byte-stream split (the writer's rule) and with the
+dictionary, and the dictionary is kept only when smaller; the block then holds
+`measured_bytes.intensity` (both arms' bytes), `chosen.intensity` and `intensity_method`. Imaging
+runs, whose intensities repeat, take the dictionary (LA-ESI 0841 −15 % of the archive with zstd 9);
+every LC-MS run measured keeps byte-stream split (QC01: 1.75 MB against 1.97 MB on the sample). `transformations` and `fidelity` then
 name only what was written: `numpress-linear` with its bound where the codec was kept, `delta-ulp`
 with the ulp bound where delta chunks are at risk, nothing where delta is exact. `--no-numpress`
 and `--layout point` are the user's choice and skip the sample (no block) — on every lane but the
@@ -1493,8 +1502,10 @@ reads the rest back from the source text (`src/mzml_refs.rs`, `src/imaging.rs`):
   (owner decision D11, 2026-10-01): an archive is copied and published, and personal data would
   travel with every copy. `--keep-contact` (config `keep_contact`) carries every `<contact>` of
   the header, params as stated and in order, into the archive's `file_description.contacts` (the
-  spec's slot: `contact_name` from `MS:1000586`, `contact_affiliation` from `MS:1000590`,
-  `parameters` with every param) and into the direct export's `<fileDescription>`, as `<contact>`
+  spec's slot: each contact's `parameters`, every param; the spec revision of 2026-11-29 has no
+  dedicated name or affiliation field, which 0.19.0–0.19.4 wrote as Draft 6's `contact_name` and
+  `contact_affiliation` and which are read back as their `MS:1000586` / `MS:1000590` params) and
+  into the direct export's `<fileDescription>`, as `<contact>`
   elements after the source files, where the schema has them. The export of an archive writes the
   contacts its index holds, flag or not — the decision was taken when the archive was written.
   mzdata's model has no contact, so the header is read for them (`src/mzml_contact.rs`), as it
@@ -1958,9 +1969,26 @@ into dedicated `vendor_scan_trailers` (tall + wide) and `vendor_status_log` face
   default since its zero runs are kept and its 32-bit axis takes exact delta (continuous mode and
   *The default m/z encoding*, §8; `--no-numpress` changes nothing there) and 233 kB with
   `--lossless`.
-- **zstd** — applied inside Parquet, `--zstd-level` 1–22 (default 3; the timsTOF **ims-compact**
-  lanes default to **5**, the measured byte-plane plateau — an explicit `--zstd-level` applies to
-  both).
+- **zstd** — applied inside Parquet, `--zstd-level` 1–22 (default **9**, 3 through 0.19.4; the
+  timsTOF **ims-compact** lanes default to **22**). An explicit `--zstd-level`, or `zstd_level:` in a
+  config file, applies to every lane; the corpus profiles that carry 12 keep 12. The metadata tables
+  (spectrum, scan, precursor, selected-ion and chromatogram metadata) and the Thermo side tables
+  (`vendor_scan_trailers*`, `vendor_status_log`, device traces) are written at 9 whatever the level
+  (3 through 0.19.4). Level 9 against 3, same data: 1.5–4 % smaller archives, 1.5–3× the encode CPU
+  of the Parquet step (conversion wall time +2 % over 11 corpus archives; an imzML, whose conversion
+  is mostly encoding, up to 2.8×, a few seconds), decoding as fast.
+- **Parquet page layout** (size policy, 2026-12-04; lossless, values bit-identical) — every table
+  is written as Parquet format 1.0 (DataPage V1; 2.0 through 0.19.4: a V2 page stores repetition and
+  definition levels uncompressed, about 1 MB per list column on a 50 MB centroid run). A chunk
+  facet's data pages are 1 MiB (256 KiB through 0.19.4); a column that keeps a dictionary stays at
+  256 KiB, where its bit-packed indices compress better. A random read of one spectrum decompresses
+  the 1 MiB page holding it, 2–4× the time of a 256 KiB page (1.6–3.8 ms measured); a full scan is
+  0–15 % faster. Metadata tables: the integer index columns (`index`, `source_index`, `scan_index`,
+  `precursor_index`, `selected_ion_index`) are delta-packed and the float columns byte-stream split,
+  both without the dictionary (which held nearly distinct values a second time); a grid's
+  coefficients (`<axis>_grid.parameters`) are byte-stream split; the Thermo trailer facet's
+  `ordinal` is delta-packed. 16 corpus archives (3.92 GB): −1.98 % from the layout alone, −4.1 %
+  with zstd 9 and the intensity trial (§8).
 - **Fixed-point m/z lattice → fitted linear grid** *(automatic; `--no-mz-lattice` to disable)* — some
   vendors hand over m/z that are really integers over a power of ten: Shimadzu `MassHigh` at 1e-9 Da,
   its coarse `Mass` field at 1e-4 Da, and the LabSolutions **mzML export** of the same acquisition.
