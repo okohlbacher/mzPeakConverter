@@ -309,6 +309,17 @@ impl<'a> ArrayTypesSampler<'a> {
                 }
             }
         } else {
+            // DELIBERATE DEVIATION (not upstream), the data-facet twin of the rule above: a
+            // centroid spectrum is written to the peak facet alone (`write_spectrum_data` routes
+            // every `SignalContinuity::Centroid` spectrum there, raw arrays or peak set), so its
+            // arrays describe nothing of `spectra_data` and are left out of its sample. Upstream
+            // sampled them, so a centroid spectrum's intensity type or extra per-peak arrays typed
+            // or added data-facet columns the facet never fills (a centroid-only run's empty
+            // `spectra_data` took its whole schema from them).
+            if s.signal_continuity() == SignalContinuity::Centroid {
+                log::trace!("{} does not reach the data facet; not sampled for it", s.id());
+                return None;
+            }
             s.raw_arrays()
                 .and_then(|map| self.from_binary_array_map(map, BufferContext::Spectrum))
         }
