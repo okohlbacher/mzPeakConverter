@@ -25,6 +25,11 @@
 //! corpus: delta on QC01, SZB8102938 and PXD009465 t04176 (−14 to −22 % and exact), numpress on a
 //! Bruker microTOF profile run (delta +73 % there). A lane that stores m/z exactly (the Bruker TSF
 //! lane) measures delta against the point layout instead and keeps the smaller EXACT arm.
+//!
+//! **The intensity encoding** of those lanes (mzML, imzML, Thermo) is decided on the same sample
+//! ([`pick_intensity`], size policy of 2026-12-04): byte-stream split, the writer's rule, against the
+//! dictionary, the smaller kept. Imaging runs, whose intensities repeat, take the dictionary (−10 %
+//! of the archive on LA-ESI and ltpmsi-chilli); every LC-MS lane measured keeps byte-stream split.
 
 use mzdata::spectrum::{ArrayType, BinaryDataArrayType, DataArray, MultiLayerSpectrum};
 use mzpeak_prototyping::writer::{ColumnEncoding, DataColumnEncodings};
@@ -325,6 +330,54 @@ pub fn mz_block(sample_spectra: usize, sample_points: usize, trials: &[MzTrial],
     block
 }
 
+/// The intensity arm of the default rule (size policy, owner decision 2026-12-04): the dictionary
+/// where it measured smaller on the sample than byte-stream split (the writer's rule for an
+/// intensity column), else the writer's rule — a tie keeps it.
+pub fn pick_intensity(byte_stream_split: u64, dictionary: u64) -> ColumnEncoding {
+    if dictionary < byte_stream_split { ColumnEncoding::Dictionary } else { ColumnEncoding::Writer }
+}
+
+/// The label of an intensity encoding the default rule chose: the writer's rule for an intensity
+/// column is byte-stream split.
+pub fn intensity_encoding_label(e: ColumnEncoding) -> &'static str {
+    match e {
+        ColumnEncoding::Writer => encoding_label(ColumnEncoding::ByteStreamSplit),
+        e => encoding_label(e),
+    }
+}
+
+/// Add the default rule's intensity decision to its `encoding_prescan` block (or start one, where
+/// the m/z arm was not open to the rule): both arms' bytes under `measured_bytes.intensity`, the
+/// choice under `chosen.intensity`, the method under `intensity_method`.
+pub fn add_intensity(
+    block: Option<serde_json::Value>,
+    sample_spectra: usize,
+    sample_points: usize,
+    byte_stream_split: u64,
+    dictionary: u64,
+    chosen: ColumnEncoding,
+) -> serde_json::Value {
+    let mut block = block.unwrap_or_else(|| {
+        serde_json::json!({
+            "sample": { "spectra": sample_spectra, "points": sample_points },
+            "chosen": {},
+        })
+    });
+    if !block["measured_bytes"].is_object() {
+        block["measured_bytes"] = serde_json::json!({});
+    }
+    block["measured_bytes"]["intensity"] = serde_json::json!({
+        encoding_label(ColumnEncoding::ByteStreamSplit): byte_stream_split,
+        encoding_label(ColumnEncoding::Dictionary): dictionary,
+    });
+    block["chosen"]["intensity"] = intensity_encoding_label(chosen).into();
+    block["intensity_method"] = "the sample written once per intensity arm through the archive writer, on the chosen \
+        m/z arm; the intensity columns' compressed bytes summed over the spectrum data and peak facets; the \
+        dictionary kept only when smaller (a tie keeps byte-stream split)"
+        .into();
+    block
+}
+
 /// A readable label for an arm, as the index block and the log print it.
 pub fn encoding_label(e: ColumnEncoding) -> &'static str {
     match e {
@@ -503,5 +556,27 @@ mod tests {
         let block = mz_block(12, 3456, &[delta(779, 2), point(512)], MzArm::Point, Basis::OnlyExact, true);
         assert_eq!(block["measured_bytes"], serde_json::json!({"facets": {"delta": 779, "point": 512}}), "{block}");
         assert!(block["method"].as_str().unwrap().contains("every column"), "{block}");
+    }
+
+    /// The intensity arm of the default rule: the dictionary only when strictly smaller; the block
+    /// files both arms' bytes beside the m/z arm's, or starts a block of its own.
+    #[test]
+    fn the_intensity_rule_keeps_byte_stream_split_unless_the_dictionary_is_smaller() {
+        use ColumnEncoding::{Dictionary, Writer};
+        assert_eq!(pick_intensity(100, 90), Dictionary);
+        assert_eq!(pick_intensity(100, 100), Writer, "a tie keeps the writer's rule");
+        assert_eq!(pick_intensity(90, 100), Writer);
+        assert_eq!(intensity_encoding_label(Writer), "byte-stream split");
+
+        let delta = MzTrial { arm: MzArm::Delta(Writer), bytes: 80, delta_chunks_at_risk: 0 };
+        let mz = mz_block(12, 3456, &[delta], MzArm::Delta(Writer), Basis::Smaller, false);
+        let block = add_intensity(Some(mz), 12, 3456, 500, 450, Dictionary);
+        assert_eq!(block["measured_bytes"]["mz"], serde_json::json!({"delta": 80}), "{block}");
+        assert_eq!(block["measured_bytes"]["intensity"], serde_json::json!({"byte-stream split": 500, "dictionary": 450}));
+        assert_eq!((&block["chosen"]["mz"], &block["chosen"]["intensity"]), (&serde_json::json!("delta"), &serde_json::json!("dictionary")));
+        // `--no-numpress`: the m/z arm was not open, the intensity arm still is.
+        let block = add_intensity(None, 12, 3456, 500, 600, Writer);
+        assert!(block["chosen"].get("mz").is_none() && block["chosen"]["intensity"] == "byte-stream split", "{block}");
+        assert_eq!(block["sample"]["spectra"], 12);
     }
 }

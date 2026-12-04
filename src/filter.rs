@@ -3453,15 +3453,16 @@ fn is_float_chunk_bound(column: &parquet::schema::types::ColumnDescriptor) -> bo
         && matches!(column.physical_type(), parquet::basic::Type::DOUBLE | parquet::basic::Type::FLOAT)
 }
 
-/// Lay the facet out as its source was. From the source's footer: its Parquet format version (the
-/// writer version: data page v2, and v2's fallback encodings, on every facet the converter writes),
-/// its sorting columns, and a bloom filter on each column that had one (no converter facet has one:
-/// the vendored writer names the index column by a dotted string, which parquet takes as a single
-/// path segment). A footer does not record page limits, so those are the converter's (vendor
-/// `writer/base.rs`): a spectrum signal facet's pages end at 1,048,576 rows in the point layout
-/// and at a quarter of parquet's 1 MiB page in the chunk layout (`spectrum_data_writer_props`), a
-/// signal facet with an ion-mobility column has twice parquet's dictionary page, and every other
-/// facet parquet's limits.
+/// Lay the facet out as the converter writes it. From the source's footer: its sorting columns,
+/// and a bloom filter on each column that had one (no converter facet has one: the vendored writer
+/// names the index column by a dotted string, which parquet takes as a single path segment). The
+/// Parquet format version is the writer's ([`mzpeak_prototyping::writer::DATA_PAGE_WRITER_VERSION`],
+/// format 1.0 since the size policy), not the source's: an archive written through 0.19.x (format
+/// 2.0) is re-laid out like a new conversion. A footer does not record page limits, so those are the
+/// converter's (vendor `writer/base.rs`): a spectrum signal facet's pages end at 1,048,576 rows in
+/// the point layout and at parquet's 1 MiB page in the chunk layout, a quarter of it on a column that
+/// keeps a dictionary (`spectrum_data_writer_props`), a signal facet with an ion-mobility column has
+/// twice parquet's dictionary page, and every other facet parquet's limits.
 ///
 /// With parquet's defaults instead — format 1.0, pages of at most 20,000 rows, no sort order — a
 /// filter keeping every spectrum grew QC01's point peak facet by 16.2 % and a Thermo point profile
@@ -3489,9 +3490,10 @@ fn apply_layout(
     source: &ParquetMetaData,
     mode: &CountMode,
 ) -> parquet::file::properties::WriterPropertiesBuilder {
-    use parquet::file::properties::{DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT, DEFAULT_PAGE_SIZE, WriterVersion};
-    let version = if source.file_metadata().version() >= 2 { WriterVersion::PARQUET_2_0 } else { WriterVersion::PARQUET_1_0 };
-    props = props.set_writer_version(version);
+    use parquet::file::properties::{DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT, DEFAULT_PAGE_SIZE};
+    // The converter's format, whatever the source's: an archive written through 0.19.x (format 2.0,
+    // DataPage V2) comes out in the writer's format 1.0 like a new conversion (size policy).
+    props = props.set_writer_version(mzpeak_prototyping::writer::DATA_PAGE_WRITER_VERSION);
     // Every row group of a converter facet declares the same order. A filter keeps the rows in order
     // and renumbers an index in its own order, so the declaration still holds.
     if let Some(sorted) = source.row_groups().first().and_then(|rg| rg.sorting_columns()) {
@@ -3508,7 +3510,18 @@ fn apply_layout(
         props = props.set_dictionary_page_size_limit(DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT * 2);
     }
     match mode {
-        CountMode::SpectrumData(field) if field == "chunk" => props.set_data_page_size_limit(DEFAULT_PAGE_SIZE / 4),
+        // The vendored writer's chunk-facet rule: whole 1 MiB pages, a quarter page on a column that
+        // keeps its dictionary ([`apply_encodings`] decided that per column, from the source).
+        CountMode::SpectrumData(field) if field == "chunk" => {
+            props = props.set_data_page_size_limit(DEFAULT_PAGE_SIZE);
+            let decided = props.clone().build();
+            for column in columns.iter() {
+                if decided.dictionary_enabled(column.path()) {
+                    props = props.set_column_data_page_size_limit(column.path().clone(), DEFAULT_PAGE_SIZE / 4);
+                }
+            }
+            props
+        }
         // The converter passes parquet's page size, 1,048,576, as the row count.
         CountMode::SpectrumData(_) => props.set_data_page_row_count_limit(DEFAULT_PAGE_SIZE),
         _ => props,

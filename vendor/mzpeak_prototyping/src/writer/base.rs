@@ -40,6 +40,21 @@ use crate::{
     },
 };
 
+/// The Parquet format version every table of this writer is written in.
+///
+/// DELIBERATE DEVIATION (mzPeakConverter, size policy): format 1.0 (DataPage V1), parquet's default,
+/// where upstream writes 2.0. A V2 page stores its repetition and definition levels uncompressed,
+/// a V1 page compresses them with the values: on list columns with short lists (centroid peaks)
+/// that is about 1 MB per column on a 50 MB run (LTQ XL −1.9 % of the archive). The spec names no
+/// page version; V1 is the most widely read one, and decoding is as fast.
+pub const DATA_PAGE_WRITER_VERSION: WriterVersion = WriterVersion::PARQUET_1_0;
+
+/// The zstd level of the metadata tables (spectrum, scan, precursor, selected-ion and chromatogram
+/// metadata), whatever level the signal facets are written at.
+///
+/// DELIBERATE DEVIATION (mzPeakConverter, size policy): 9, where upstream writes 3.
+pub const METADATA_ZSTD_LEVEL: i32 = 9;
+
 pub(crate) fn wire_run_metadata(
     metadata: &FileMetadataConfig,
     vocabularies: &[ControlledVocabularyEntry],
@@ -1239,7 +1254,7 @@ pub trait AbstractMzPeakWriter {
     /// Generate the [`WriterProperties`] for the the spectrum metadata file, based upon
     /// the provided schema.
     ///
-    /// This currently uses a constant Zstd compression level.
+    /// This currently uses a constant Zstd compression level ([`METADATA_ZSTD_LEVEL`]).
     fn spectrum_metadata_writer_props(
         metadata_fields: &SchemaRef,
         encryption_properties: Option<Arc<FileEncryptionProperties>>,
@@ -1266,18 +1281,44 @@ pub trait AbstractMzPeakWriter {
 
         let mut builder = WriterProperties::builder()
             .set_compression(parquet::basic::Compression::ZSTD(
-                ZstdLevel::try_new(3).unwrap(),
+                ZstdLevel::try_new(METADATA_ZSTD_LEVEL).unwrap(),
             ))
             .set_dictionary_enabled(true)
             .set_sorting_columns(Some(sorted))
             .set_column_bloom_filter_enabled("spectrum.id".into(), true)
-            .set_writer_version(WriterVersion::PARQUET_2_0)
+            .set_writer_version(DATA_PAGE_WRITER_VERSION)
             .set_statistics_enabled(EnabledStatistics::Page);
 
         for c in parquet_schema.columns().iter() {
-            if c.name().ends_with("index") {
+            let integer = matches!(
+                c.physical_type(),
+                parquet::basic::Type::INT32 | parquet::basic::Type::INT64
+            );
+            if c.name().ends_with("index") && integer {
+                // DELIBERATE DEVIATION (mzPeakConverter, size policy): the global dictionary takes
+                // precedence over a column encoding (the same precedence the data facets' `_index`
+                // rule works around), so upstream's DELTA_BINARY_PACKED request was only the
+                // fallback and every index column shipped as a dictionary of nearly all-distinct
+                // values (60-400 kB per column; delta-packed about 250 B).
+                builder = builder
+                    .set_column_dictionary_enabled(c.path().clone(), false)
+                    .set_column_encoding(c.path().clone(), Encoding::DELTA_BINARY_PACKED);
+            } else if c.name().ends_with("index") {
                 builder =
                     builder.set_column_encoding(c.path().clone(), Encoding::DELTA_BINARY_PACKED);
+            }
+            if matches!(
+                c.physical_type(),
+                parquet::basic::Type::DOUBLE | parquet::basic::Type::FLOAT
+            ) {
+                // DELIBERATE DEVIATION (mzPeakConverter, size policy): a metadata float (time,
+                // observed m/z bounds, base peak, TIC, selected-ion m/z, isolation target) is nearly
+                // always distinct per row, so a dictionary stores the values a second time.
+                // Byte-stream split without the dictionary is 30-55 % smaller on those columns
+                // (values identical).
+                builder = builder
+                    .set_column_dictionary_enabled(c.path().clone(), false)
+                    .set_column_encoding(c.path().clone(), Encoding::BYTE_STREAM_SPLIT);
             }
         }
 
@@ -1326,7 +1367,7 @@ pub trait AbstractMzPeakWriter {
             .set_sorting_columns(Some(sorted))
             .set_column_encoding(index_path.clone().into(), Encoding::DELTA_BINARY_PACKED)
             .set_column_bloom_filter_enabled(index_path.clone().into(), true)
-            .set_writer_version(WriterVersion::PARQUET_2_0)
+            .set_writer_version(DATA_PAGE_WRITER_VERSION)
             .set_statistics_enabled(EnabledStatistics::Page);
 
         if use_chunked_encoding.is_some() {
@@ -1494,14 +1535,21 @@ pub trait AbstractMzPeakWriter {
             .set_sorting_columns(Some(sorted))
             .set_column_encoding(index_path.clone().into(), Encoding::DELTA_BINARY_PACKED)
             .set_column_bloom_filter_enabled(index_path.clone().into(), true)
-            .set_writer_version(WriterVersion::PARQUET_2_0)
+            .set_writer_version(DATA_PAGE_WRITER_VERSION)
             .set_statistics_enabled(EnabledStatistics::Page)
             .set_write_batch_size(write_batch_size);
 
         if use_chunked_encoding.is_some() {
+            // DELIBERATE DEVIATION (mzPeakConverter, size policy): a chunk facet's pages are the
+            // whole page size (parquet's 1 MiB unless the caller sets one), not a quarter of it —
+            // the spec's own recommendation, and 0.3-5.7 % smaller on the facets measured at zstd 3
+            // (fewer pages, each compressing better). Columns that keep a dictionary are the
+            // exception and stay at a quarter page (set after the column rules below): on
+            // bit-packed dictionary indices a 1 MiB page compresses worse than 256 KiB (imzML delta
+            // m/z +2.5 % of the archive).
             data_props = data_props
                 .set_max_row_group_row_count(Some(max_row_group_size))
-                .set_data_page_size_limit(data_page_size / 4);
+                .set_data_page_size_limit(data_page_size);
         } else {
             data_props = data_props
                 .set_max_row_group_row_count(Some(max_row_group_size))
@@ -1627,6 +1675,20 @@ pub trait AbstractMzPeakWriter {
                     .set_column_dictionary_enabled(c.path().clone(), false)
                     .set_column_encoding(c.path().clone(), Encoding::BYTE_STREAM_SPLIT);
             }
+            if colpath.contains("_grid.parameters")
+                && matches!(
+                    c.physical_type(),
+                    parquet::basic::Type::DOUBLE | parquet::basic::Type::FLOAT
+                )
+            {
+                // DELIBERATE DEVIATION (mzPeakConverter, size policy): a grid's coefficients
+                // (`<axis>_grid.parameters`) are f64 values that differ per chunk, so the global
+                // dictionary holds them a second time (SWATH: 981 kB of dictionary pages in a
+                // 1.25 MB column). Byte-stream split without the dictionary.
+                data_props = data_props
+                    .set_column_dictionary_enabled(c.path().clone(), false)
+                    .set_column_encoding(c.path().clone(), Encoding::BYTE_STREAM_SPLIT);
+            }
             if colpath.ends_with("_index") {
                 log::debug!("{}: delta binary packing", c.path());
                 // Dictionary encoding is enabled globally and TAKES PRECEDENCE over an explicit
@@ -1640,7 +1702,10 @@ pub trait AbstractMzPeakWriter {
             }
             // The caller's per-role overrides win over every rule above.
             let overrides = write_batch_config.data_encodings;
-            let role = if c.name() == "intensity" || colpath.ends_with("intensity.list.item") {
+            let role = if colpath.contains("_grid.parameters") {
+                // A grid's coefficients are not the role's values (size policy, above).
+                ColumnEncoding::Writer
+            } else if c.name() == "intensity" || colpath.ends_with("intensity.list.item") {
                 overrides.intensity
             } else if colpath.contains("ion_mobility") {
                 overrides.ion_mobility
@@ -1658,6 +1723,19 @@ pub trait AbstractMzPeakWriter {
             data_props = data_props
                 .set_column_dictionary_enabled(c.path().clone(), dictionary)
                 .set_column_encoding(c.path().clone(), encoding);
+        }
+
+        // DELIBERATE DEVIATION (mzPeakConverter, size policy): on a chunk facet, a column that kept
+        // its dictionary after every rule and override above keeps the quarter page (see the page
+        // size rule above).
+        if use_chunked_encoding.is_some() {
+            let decided = data_props.clone().build();
+            for c in parquet_schema.columns().iter() {
+                if decided.dictionary_enabled(c.path()) {
+                    data_props = data_props
+                        .set_column_data_page_size_limit(c.path().clone(), data_page_size / 4);
+                }
+            }
         }
 
         if let Some(encryption_props) = encryption_properties {

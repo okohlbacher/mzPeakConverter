@@ -336,7 +336,7 @@ pub fn cut(bytes: &[u8], window: (f64, f64)) -> Result<Vec<u8>> {
 }
 
 fn write(schema: Arc<Schema>, batches: &[RecordBatch]) -> Result<Vec<u8>> {
-    let mut props = WriterProperties::builder().set_compression(Compression::ZSTD(ZstdLevel::try_new(3).unwrap()));
+    let mut props = WriterProperties::builder().set_compression(Compression::ZSTD(ZstdLevel::try_new(mzpeak_prototyping::writer::METADATA_ZSTD_LEVEL).unwrap()));
     for column in ["time", "value"] {
         let path = parquet::schema::types::ColumnPath::from(column);
         props = props.set_column_dictionary_enabled(path.clone(), false).set_column_encoding(path, Encoding::BYTE_STREAM_SPLIT);

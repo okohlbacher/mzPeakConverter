@@ -59,8 +59,14 @@ pub fn build_trailer_facet(handle: &RawFileReader) -> Result<Option<Vec<u8>>> {
         ],
     )?;
 
+    // `ordinal` is monotone and repeats per label: delta-packed without the dictionary (which takes
+    // precedence over a column encoding) it is a few hundred bytes. `value_float` keeps the
+    // dictionary, smaller than byte-stream split there (+28 … +120 kB measured). Size policy.
+    let ordinal = parquet::schema::types::ColumnPath::from("ordinal");
     let props = WriterProperties::builder()
-        .set_compression(Compression::ZSTD(ZstdLevel::try_new(3).unwrap()))
+        .set_compression(Compression::ZSTD(ZstdLevel::try_new(mzpeak_prototyping::writer::METADATA_ZSTD_LEVEL).unwrap()))
+        .set_column_dictionary_enabled(ordinal.clone(), false)
+        .set_column_encoding(ordinal, parquet::basic::Encoding::DELTA_BINARY_PACKED)
         .build();
     let mut buf = Vec::new();
     {

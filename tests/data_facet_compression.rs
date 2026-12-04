@@ -116,7 +116,8 @@ fn data_facet_intensity_is_zstd_for_both_chunk_encodings() {
 /// intensity's `array_name` and is never written. A nonstandard array NAMED "intensity array" carries
 /// a different accession (MS:1000786), so schema-time coalescing keeps it — the shape a sampled
 /// precision twin had before coalescing existed. The finished facet must lose that column (the
-/// rewrite ran) and keep ZSTD and PARQUET_2_0 (it was re-encoded with the facet's own properties).
+/// rewrite ran) and keep ZSTD, its sort order and BYTE_STREAM_SPLIT (it was re-encoded with the facet's
+/// own properties).
 #[test]
 fn pruned_peak_facet_keeps_its_writer_properties() {
     let out = std::env::temp_dir().join(format!("mzpc-zstd-{}-pruned.mzpeak", std::process::id()));
@@ -174,10 +175,13 @@ fn pruned_peak_facet_keeps_its_writer_properties() {
         !columns.contains(&twin_column),
         "{twin_column} survived: the prune never ran, so nothing here reaches its rewrite ({columns:?})"
     );
-    assert_eq!(
-        md.file_metadata().version(),
-        2,
-        "the rewritten peak facet is PARQUET_1_0 — re-encoded with default WriterProperties"
+    // The writer's format is 1.0 since the size policy (DataPage V1), parquet's default too, so the
+    // version no longer tells the facet's own properties from defaults; the declared sort order does
+    // (defaults declare none).
+    assert_eq!(md.file_metadata().version(), 1, "the converter writes format 1.0 (DataPage V1) facets");
+    assert!(
+        md.row_group(0).sorting_columns().is_some_and(|s| !s.is_empty()),
+        "the rewritten peak facet declares no sort order — re-encoded with default WriterProperties"
     );
     for rg in md.row_groups() {
         for c in rg.columns() {

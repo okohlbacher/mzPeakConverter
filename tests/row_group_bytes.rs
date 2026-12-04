@@ -442,9 +442,9 @@ fn largest_pages(archive: &Path, member: &str) -> BTreeMap<String, (u32, usize)>
 /// columns and bloom filters (the converter writes none: the index column it asks one for is named
 /// by a dotted string, which parquet takes as one path segment), and the page limits of the
 /// converter's spectrum signal facets — a point facet's pages up to 1,048,576 rows (the 1 MiB page
-/// still applies), a chunk facet's up to a quarter of parquet's 1 MiB page. With parquet's defaults
-/// (format 1.0, pages of at most 20,000 rows, no sort order) a keep-everything filter grew the point
-/// peak facet of QC01 by 16 %.
+/// still applies), a chunk facet's up to parquet's 1 MiB page, a quarter of it on a column that keeps
+/// a dictionary. With parquet's defaults (pages of at most 20,000 rows, no sort order) a
+/// keep-everything filter grew the point peak facet of QC01 by 16 %.
 #[test]
 fn filter_lane_keeps_the_source_layout() {
     let dir = std::env::temp_dir();
@@ -479,7 +479,7 @@ fn filter_lane_keeps_the_source_layout() {
             assert_eq!(footer_layout(&facet_metadata(&out, member)), want, "{layout} {member}: format version, sort order, bloom filters");
         }
         let peaks = facet_metadata(&src, "spectra_peaks.parquet");
-        assert_eq!(peaks.file_metadata().version(), 2, "the converter writes format 2 facets");
+        assert_eq!(peaks.file_metadata().version(), 1, "the converter writes format 1.0 (DataPage V1) facets");
         assert!(!footer_layout(&peaks).1.is_empty(), "the peak facet declares no sort order");
 
         let (src_pages, out_pages) = (largest_pages(&src, "spectra_peaks.parquet"), largest_pages(&out, "spectra_peaks.parquet"));
@@ -493,11 +493,23 @@ fn filter_lane_keeps_the_source_layout() {
                 assert!(out_pages[column].0 > 20_000, "{column}: the filtered facet's pages end at 20,000 rows ({out_pages:?})");
             }
         } else {
-            // A page ends once a write batch takes it past the limit, so it may overshoot by one batch.
-            let limit = quarter_page + 32 * 1024;
+            // A chunk facet's pages end at parquet's 1 MiB page, a column that keeps a dictionary at
+            // a quarter of it. A page ends once a write batch takes it past the limit, so it may
+            // overshoot by one batch.
+            let full_page = parquet::file::properties::DEFAULT_PAGE_SIZE;
             assert!(src_pages.values().any(|p| p.1 > quarter_page / 2), "the source's pages are too small to tell: {src_pages:?}");
+            let dictionary: BTreeSet<String> = data_page_encodings(&out, "spectra_peaks.parquet")
+                .into_iter()
+                .filter(|(_, e)| e.iter().any(|e| e.contains("DICTIONARY")))
+                .map(|(c, _)| c)
+                .collect();
             for (column, page) in &out_pages {
-                assert!(page.1 <= limit, "{column}: a filtered chunk page of {} bytes, the source's limit is {quarter_page}", page.1);
+                let limit = if dictionary.contains(column) { quarter_page } else { full_page };
+                assert!(page.1 <= limit + 32 * 1024, "{column}: a filtered chunk page of {} bytes, the limit is {limit}", page.1);
+            }
+            for (column, page) in &src_pages {
+                let limit = if dictionary.contains(column) { quarter_page } else { full_page };
+                assert!(page.1 <= limit + 32 * 1024, "{column}: a converted chunk page of {} bytes, the limit is {limit}", page.1);
             }
         }
         let _ = std::fs::remove_file(&src);

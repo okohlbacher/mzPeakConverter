@@ -440,8 +440,9 @@ struct Cli {
     #[arg(long)]
     chunk_size: Option<f64>,
 
-    /// Zstd compression level (1–22) [default: 3; the timsTOF ims-compact lanes: 5, the measured
-    /// byte-plane plateau]. An explicit value applies to every lane.
+    /// Zstd compression level (1–22) of the signal facets [default: 9; the timsTOF ims-compact
+    /// lanes: 22]. An explicit value applies to every lane. The metadata tables are written at 9
+    /// whatever the level.
     #[arg(long)]
     zstd_level: Option<i32>,
 
@@ -1180,7 +1181,10 @@ impl Settings {
             lossless,
             no_mz_lattice: lossless || cli.no_mz_lattice || fc.no_mz_lattice.unwrap_or(false),
             chunk_size: cli.chunk_size.or(fc.chunk_size).unwrap_or(50.0),
-            zstd_level: cli.zstd_level.or(fc.zstd_level).unwrap_or(3),
+            // 9, not 3 (size policy, owner decision 2026-12-04): 1.5-4 % smaller archives for 1.5-3×
+            // the encode CPU of level 3; decoding is as fast. A config file's `zstd_level` (the
+            // corpus profiles at 12) or `--zstd-level` still wins, on every lane.
+            zstd_level: cli.zstd_level.or(fc.zstd_level).unwrap_or(9),
             // 22, not 5: the chunked timsTOF layout is written once and read many times, and the
             // measured gain over level 5 (1.4% on 2485.d) is worth the encode time on a corpus that
             // is distributed. `--zstd-level` still overrides it for every lane.
@@ -6191,11 +6195,11 @@ fn convert_file(
     // the choice). An explicit `--no-numpress` or `--layout point` is left alone. The trial writes
     // its sample with the mask this run writes with (`mask_off`: `--keep-zero-runs`, or a
     // continuous-mode imzML), so the bytes it weighs are the bytes the archive gets.
-    let (chunk, mz_block) = {
+    let (chunk, mz_block, intensity_encoding) = {
         let n = reader.len();
         let sample_len = max_spectra().map_or(n, |m| m.min(n));
         let mut by_index = |i: usize| reader.get_spectrum_by_index(i).ok_or_else(|| anyhow!("spectrum {i} could not be read"));
-        let decided = choose_mz_encoding(chunk, &probes, sample_len, &mut by_index, level, mask_off, output, false)?;
+        let decided = choose_mz_encoding(chunk, &probes, sample_len, &mut by_index, level, mask_off, output, false, true)?;
         reader.reset();
         decided
     };
@@ -6245,6 +6249,9 @@ fn convert_file(
         .chromatogram_chunked_encoding(None)
         .buffer_size(buffer_spectra())
         .compression(Compression::ZSTD(level))
+        // The intensity encoding the sample trial chose (`choose_mz_encoding`): the writer's rule
+        // unless the dictionary measured smaller.
+        .data_column_encodings(DataColumnEncodings { intensity: intensity_encoding, ..DataColumnEncodings::default() })
         // Float m/z of a point facet (`--layout point`, the lattice's f64 fallback):
         // BYTE_STREAM_SPLIT, no dictionary. Chunk facets are unaffected.
         .shuffle_mz(true);
@@ -10250,7 +10257,7 @@ fn convert_vendor_reader_tallied<S: Into<VendorSpectrum>>(
             prescan = Some((chosen, encoding_prescan::best_float_intensity(&results), block));
         }
     } else if no_grid {
-        let (chosen, block) = choose_mz_encoding(chunk, &probes, len, &mut spectrum, level, keep_zero_runs, output, exact_mz)?;
+        let (chosen, block, _) = choose_mz_encoding(chunk, &probes, len, &mut spectrum, level, keep_zero_runs, output, exact_mz, false)?;
         chunk = chosen;
         mz_block = block;
     }
@@ -10595,9 +10602,17 @@ fn sample_mz_values<'a>(spectra: impl IntoIterator<Item = &'a MultiLayerSpectrum
 /// user's choice and `--layout point` has no chunk — except on a lane that stores m/z exactly
 /// (`exact`, the Bruker TSF lane), which never writes numpress and weighs delta against the point
 /// layout whether numpress or delta was requested (`--no-numpress` is inert there, and says so).
-/// Returns the strategy to write with and the `encoding_prescan` block that says why, or `None`
-/// where nothing was decided. The sample is [`prescan_sample`]'s (up to four stretches of 64
-/// spectra or 2 M points); the trials are [`prescan_trial`]'s, through the archive writer.
+///
+/// With `intensity` (the mzML, imzML and Thermo lanes of [`convert_file`]; size policy, owner
+/// decision 2026-12-04) the intensity column is decided on the same sample too, on any chunk
+/// layout: byte-stream split (the writer's rule) against the dictionary, by measured bytes, a tie
+/// keeping the writer's rule ([`encoding_prescan::pick_intensity`]). The dictionary wins on imzML
+/// runs (−10 % of the archive on two of them) and loses everywhere else measured.
+///
+/// Returns the strategy to write with, the `encoding_prescan` block that says why (`None` where
+/// nothing was decided), and the intensity encoding to write with ([`ColumnEncoding::Writer`] unless
+/// the dictionary won). The sample is [`prescan_sample`]'s (up to four stretches of 64 spectra or
+/// 2 M points); the trials are [`prescan_trial`]'s, through the archive writer.
 /// `MZPC_ENCODING_PRESCAN=0` skips the rule: numpress as requested, or on an exact lane the point
 /// layout without a trial — the one layout exact on any data, so the lane's archive is exact on
 /// every path and dropping the vendor's binary copy of the signal (`run`) stays sound.
@@ -10611,13 +10626,16 @@ fn choose_mz_encoding<S: Into<VendorSpectrum>>(
     keep_zero_runs: bool,
     output: &Path,
     exact: bool,
-) -> Result<(Option<ChunkingStrategy>, Option<serde_json::Value>)> {
+    intensity: bool,
+) -> Result<(Option<ChunkingStrategy>, Option<serde_json::Value>, mzpeak_prototyping::writer::ColumnEncoding)> {
     use encoding_prescan::{Basis, MzArm, MzTrial};
     use mzpeak_prototyping::writer::ColumnEncoding;
-    let width = match chunk {
-        Some(ChunkingStrategy::NumpressLinear { chunk_size }) => chunk_size,
-        Some(ChunkingStrategy::Delta { chunk_size }) if exact => chunk_size,
-        _ => return Ok((chunk, None)),
+    let intensity = intensity && !exact;
+    let (width, mz_open) = match chunk {
+        Some(ChunkingStrategy::NumpressLinear { chunk_size }) => (chunk_size, true),
+        Some(ChunkingStrategy::Delta { chunk_size }) if exact => (chunk_size, true),
+        Some(ChunkingStrategy::Delta { chunk_size }) if intensity => (chunk_size, false),
+        _ => return Ok((chunk, None, ColumnEncoding::Writer)),
     };
     let delta = Some(ChunkingStrategy::Delta { chunk_size: width });
     if exact && matches!(chunk, Some(ChunkingStrategy::Delta { .. })) {
@@ -10628,48 +10646,85 @@ fn choose_mz_encoding<S: Into<VendorSpectrum>>(
         );
     }
     // No trial: numpress as requested, or on an exact lane the point layout (exact on any data).
-    let untested = if exact { None } else { chunk };
+    let untested = if exact { None } else { chunk.clone() };
     if !env_flag("MZPC_ENCODING_PRESCAN").unwrap_or(true) {
-        return Ok((untested, None));
+        return Ok((untested, None, ColumnEncoding::Writer));
     }
     let sample = prescan_sample(len, spectrum);
     if sample.is_empty() {
-        return Ok((untested, None));
+        return Ok((untested, None, ColumnEncoding::Writer));
     }
     let points: usize = sample.iter().map(point_count).sum();
-    if encoding_prescan::all_32bit(sample_mz_values(sample.iter().chain(probes))) {
+    let started = std::time::Instant::now();
+    let trial_of = |mz: MzArm, intensity: ColumnEncoding| encoding_prescan::Trial {
+        mz,
+        intensity: encoding_prescan::IntensityArm { int32: false, encoding: intensity },
+        ion_mobility: ColumnEncoding::Writer,
+    };
+    // The m/z arm: the delta a `--no-numpress` asked for, delta without a trial on 32-bit values,
+    // else measured. Each trial's intensity bytes (the writer's rule) are kept for the intensity arm.
+    let mut writer_intensity: Option<u64> = None;
+    let mut k = 0;
+    let (chosen_chunk, mut block, chosen_mz) = if !mz_open {
+        (delta, None, MzArm::Delta(ColumnEncoding::Writer))
+    } else if encoding_prescan::all_32bit(sample_mz_values(sample.iter().chain(probes))) {
         log::info!(
             "m/z encoding: every sampled m/z ({} spectra, {points} points) is a 32-bit value; delta chunks, which return \
              them exactly and are smaller than numpress-linear on such data",
             sample.len()
         );
-        return Ok((delta, Some(encoding_prescan::mz_block(sample.len(), points, &[], MzArm::Delta(ColumnEncoding::Writer), Basis::ThirtyTwoBit, exact))));
+        let arm = MzArm::Delta(ColumnEncoding::Writer);
+        (delta, Some(encoding_prescan::mz_block(sample.len(), points, &[], arm, Basis::ThirtyTwoBit, exact)), arm)
+    } else {
+        let arms = if exact { [MzArm::Delta(ColumnEncoding::Writer), MzArm::Point] } else { [MzArm::Delta(ColumnEncoding::Writer), MzArm::Numpress] };
+        let mut trials = Vec::new();
+        let mut intensity_bytes = Vec::new();
+        for arm in arms {
+            let (measured, at_risk) = prescan_trial(&sample, probes, trial_of(arm, ColumnEncoding::Writer), width, level, keep_zero_runs, output, k)
+                .with_context(|| format!("m/z encoding trial {k} ({})", encoding_prescan::mz_label(arm)))?;
+            k += 1;
+            // Against numpress only the m/z columns move; against the point layout every column does.
+            let bytes = if exact { measured.mz + measured.intensity + measured.ion_mobility } else { measured.mz };
+            trials.push(MzTrial { arm, bytes, delta_chunks_at_risk: at_risk });
+            intensity_bytes.push(measured.intensity);
+        }
+        let (chosen, basis) = encoding_prescan::pick_mz(&trials, exact);
+        writer_intensity = trials.iter().position(|t| t.arm == chosen).map(|i| intensity_bytes[i]);
+        log::info!(
+            "m/z encoding ({} spectra, {points} points, {:.1} s): {}; {} — {}",
+            sample.len(),
+            started.elapsed().as_secs_f64(),
+            trials.iter().map(|t| format!("{} {} B{}", encoding_prescan::mz_label(t.arm), t.bytes, if t.delta_chunks_at_risk > 0 { format!(" ({} chunks at risk)", t.delta_chunks_at_risk) } else { String::new() })).collect::<Vec<_>>().join(", "),
+            encoding_prescan::mz_label(chosen),
+            basis.label()
+        );
+        (prescan_chunk(chosen, width), Some(encoding_prescan::mz_block(sample.len(), points, &trials, chosen, basis, exact)), chosen)
+    };
+    if !intensity {
+        return Ok((chosen_chunk, block, ColumnEncoding::Writer));
     }
-    let started = std::time::Instant::now();
-    let arms = if exact { [MzArm::Delta(ColumnEncoding::Writer), MzArm::Point] } else { [MzArm::Delta(ColumnEncoding::Writer), MzArm::Numpress] };
-    let mut trials = Vec::new();
-    for (k, arm) in arms.into_iter().enumerate() {
-        let trial = encoding_prescan::Trial {
-            mz: arm,
-            intensity: encoding_prescan::IntensityArm { int32: false, encoding: ColumnEncoding::Writer },
-            ion_mobility: ColumnEncoding::Writer,
-        };
-        let (measured, at_risk) = prescan_trial(&sample, probes, trial, width, level, keep_zero_runs, output, k)
-            .with_context(|| format!("m/z encoding trial {k} ({})", encoding_prescan::mz_label(arm)))?;
-        // Against numpress only the m/z columns move; against the point layout every column does.
-        let bytes = if exact { measured.mz + measured.intensity + measured.ion_mobility } else { measured.mz };
-        trials.push(MzTrial { arm, bytes, delta_chunks_at_risk: at_risk });
-    }
-    let (chosen, basis) = encoding_prescan::pick_mz(&trials, exact);
+    // The intensity arm, on the chosen m/z arm: the writer's rule (measured above, or now) against
+    // the dictionary. Columns compress independently, so the m/z arm does not move these bytes.
+    let writer_bytes = match writer_intensity {
+        Some(b) => b,
+        None => {
+            let (m, _) = prescan_trial(&sample, probes, trial_of(chosen_mz, ColumnEncoding::Writer), width, level, keep_zero_runs, output, k)
+                .with_context(|| format!("intensity encoding trial {k} (byte-stream split)"))?;
+            k += 1;
+            m.intensity
+        }
+    };
+    let (m, _) = prescan_trial(&sample, probes, trial_of(chosen_mz, ColumnEncoding::Dictionary), width, level, keep_zero_runs, output, k)
+        .with_context(|| format!("intensity encoding trial {k} (dictionary)"))?;
+    let chosen_intensity = encoding_prescan::pick_intensity(writer_bytes, m.intensity);
     log::info!(
-        "m/z encoding ({} spectra, {points} points, {:.1} s): {}; {} — {}",
+        "intensity encoding ({} spectra, {points} points): byte-stream split {writer_bytes} B, dictionary {} B — {}",
         sample.len(),
-        started.elapsed().as_secs_f64(),
-        trials.iter().map(|t| format!("{} {} B{}", encoding_prescan::mz_label(t.arm), t.bytes, if t.delta_chunks_at_risk > 0 { format!(" ({} chunks at risk)", t.delta_chunks_at_risk) } else { String::new() })).collect::<Vec<_>>().join(", "),
-        encoding_prescan::mz_label(chosen),
-        basis.label()
+        m.intensity,
+        encoding_prescan::intensity_encoding_label(chosen_intensity)
     );
-    Ok((prescan_chunk(chosen, width), Some(encoding_prescan::mz_block(sample.len(), points, &trials, chosen, basis, exact))))
+    let block = encoding_prescan::add_intensity(block.take(), sample.len(), points, writer_bytes, m.intensity, chosen_intensity);
+    Ok((chosen_chunk, Some(block), chosen_intensity))
 }
 
 /// Compressed bytes of the spectrum data and peak facets of an archive, by column group.

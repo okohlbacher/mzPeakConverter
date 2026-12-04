@@ -32,7 +32,7 @@ use thermorawfilereader::RawFileReader;
 /// distinct numbers overflows the dictionary and falls back to PLAIN; delta packing (a monotone
 /// integer) or byte-stream split (floats) is smaller and exact.
 fn write_parquet(schema: Arc<Schema>, batch: RecordBatch, ctx: &'static str, encodings: &[(&str, Encoding)]) -> Result<Vec<u8>> {
-    let mut props = WriterProperties::builder().set_compression(Compression::ZSTD(ZstdLevel::try_new(3).unwrap()));
+    let mut props = WriterProperties::builder().set_compression(Compression::ZSTD(ZstdLevel::try_new(mzpeak_prototyping::writer::METADATA_ZSTD_LEVEL).unwrap()));
     for (column, encoding) in encodings {
         let path = parquet::schema::types::ColumnPath::from(*column);
         props = props.set_column_dictionary_enabled(path.clone(), false).set_column_encoding(path, *encoding);
@@ -241,7 +241,8 @@ pub fn build_trailer_wide_facet(handle: &RawFileReader) -> Result<Option<Vec<u8>
         schema,
         batch,
         "creating vendor_scan_trailers_wide writer",
-        &[],
+        // One row per spectrum: the ordinal is 0..n, delta-packed to a few bytes (size policy).
+        &[("ordinal", Encoding::DELTA_BINARY_PACKED)],
     )?))
 }
 

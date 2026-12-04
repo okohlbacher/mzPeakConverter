@@ -98,7 +98,7 @@ pub use array_buffer::{
     ArrayBufferWriter, ArrayBufferWriterVariants, ArrayBuffersBuilder, ChunkBuffers, PointBuffers,
     SignalTally,
 };
-pub use base::AbstractMzPeakWriter;
+pub use base::{AbstractMzPeakWriter, DATA_PAGE_WRITER_VERSION, METADATA_ZSTD_LEVEL};
 pub use builder::{ArrayConversionHelper, ColumnEncoding, DataColumnEncodings, MzPeakWriterBuilder, WriteBatchConfig};
 pub use row_group::{
     DEFAULT_ROW_GROUP_BYTES, RowGroupCut, RowGroupCutter, batch_bytes, row_group_max_bytes,
