@@ -1764,10 +1764,17 @@ impl<
                 }
             }
 
-            // VENDORED PATCH (mzPeakConverter audit #4): the chromatogram facets are written even when
-            // no chromatogram was: a run without one gets them present and empty (zero rows), never a
-            // placeholder row, and the index metadata below is finalized either way.
-            {
+            // VENDORED PATCH (mzPeakConverter): a run without a chromatogram gets no chromatogram
+            // facets at all (owner decision 2026-12-04; 0.19.0-0.19.4 wrote them present and empty,
+            // which the HUPO Python reader cannot open, and through 0.18.x a placeholder row). The
+            // spec makes them optional; the run metadata goes to the index either way.
+            if self.chromatogram_counter() == 0 {
+                for (key, value) in base::wire_run_metadata(&self.mz_metadata, &self.controlled_vocabularies) {
+                    writer.add_index_metadata(&key, &value).map_err(io::Error::from)?;
+                }
+                writer.add_index_metadata(crate::constants::VERSION_KEY, &crate::constants::MZPEAK_VERSION).map_err(io::Error::from)?;
+                writer.flush()?;
+            } else {
                 // ----------------------------------------------
 
                 writer.start_chromatogram_metadata().map_err(io::Error::from)?;

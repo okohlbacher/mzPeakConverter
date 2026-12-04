@@ -947,10 +947,12 @@ Contents:
   whose spectra state no scan start time (`MS:1000016`) gets no synthesized pair: mzdata reads an
   unstated time as 0, and every point of the trace would sit at time 0 (two corpus imaging runs held
   1,196 and 34,840 such points). Where only some MS1 spectra state one, the pair has a point for each
-  of those, at the spectrum's `time`; a spectrum without a time has none (through 0.19 it sat at 0). If the run has no stored or synthesized chromatograms, both
-  chromatogram Parquet members contain zero rows and declare a count of zero.
-  Version 0.18.0 and earlier could use a single id-less placeholder row. The
-  converter recognizes that historical row during inspection and mzML export. A value that is not an
+  of those, at the spectrum's `time`; a spectrum without a time has none (through 0.19 it sat at 0). If the run has no stored or synthesized chromatograms, the archive
+  has no chromatogram member at all (`chromatograms_data`, `chromatograms_metadata` and their
+  secondary facets, and their index entries; inspection says `chromatograms: 0 (no chromatogram
+  facet)`). 0.19.0–0.19.4 wrote the members with zero rows and a count of zero; version 0.18.0 and
+  earlier a single id-less placeholder row. The converter reads both shapes as no chromatogram, in
+  inspection, the filter lane (which keeps an input's empty members as they are) and mzML export. A value that is not an
   intensity, such as a device trace's pressure, flow rate, temperature or solvent percentage,
   has no column of its own: it is stored in that chromatogram's `auxiliary_arrays` in
   `chromatograms_metadata`, under its name and in its unit, and the trace's `intensity` values in

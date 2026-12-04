@@ -544,9 +544,11 @@ merge verifier left open, none of it blocking the release:
   **Open: the HUPO Python reader (upstream `f8cdbd9`, `python/mzpeak/reader.py`) cannot open such an
   archive** — `_read_spectra` (shared by `_read_chromatograms`) indexes `spectra.index[0]` of the
   empty chromatogram frame (`IndexError`); with the chromatogram members absent (index entries
-  dropped) it opens and reports 0 chromatograms. Owner decision: leave the members out when a run
-  has no chromatogram (a writer change; the vendored reader already reads absent facets), or an
-  upstream Python fix (guard the empty frame before the `RangeIndex` shortcut), or both.
+  dropped) it opens and reports 0 chromatograms. **Decided 2026-12-04 and done (`feat/dec-int`):**
+  a run without a chromatogram has no chromatogram members (vendored `finish_parquet_inner`);
+  0.19.x archives with empty facets still read; the filter lane keeps such an input's empty facets.
+  Upstream Python fix to file (owner): `python/mzpeak/reader.py:569`
+  `if len(spectra.index) and (np.diff(spectra.index) == 1).all():` (verified: opens an empty facet).
 - ~~**Data-facet schema sampled from centroid spectra (symmetric to the 0.17.0 peak-facet fix):**
   `spectra_data`'s schema is still sampled from every spectrum, so a centroid spectrum's intensity
   type or extra per-peak arrays can type or add data-facet columns the facet never fills; the same

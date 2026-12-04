@@ -37,6 +37,12 @@ All notable changes to this project are documented here. The format follows
     1 MiB pages on chunk facets, 256 KiB on dictionary columns) and writes it at the converter's
     zstd level (9 by default; a fixed 5 through 0.19.4); `--zstd-level` (or a config file's
     `zstd_level`) applies there and is no longer reported as inert.
+- **Output change (owner decision 2026-12-04):** a run without a chromatogram has no chromatogram
+  members at all (`chromatograms_data`, `chromatograms_metadata` and their secondary facets, and
+  their index entries); 0.19.0–0.19.4 wrote them present with zero rows, which the HUPO Python
+  reader (upstream `f8cdbd9`) cannot open. Both validators pass either shape; archives with empty
+  facets still read (inspection, mzML export, `--rt`, `--mz`), and the filter lane keeps an input's
+  empty facets as they are.
 - **Output change:** `spectra_data`'s schema is sampled only from spectra the writer routes to it
   (profile and unknown continuity), symmetric to the 0.17.0 peak-facet fix: a centroid spectrum's
   intensity type or extra per-peak arrays no longer type or add data-facet columns the facet never

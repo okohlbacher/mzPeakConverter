@@ -259,6 +259,9 @@ pub fn report_inspect(input: &Path) -> Result<()> {
         } else {
             println!("chromatograms: {rows}");
         }
+    } else {
+        // Since 2026-12-04 a run without a chromatogram has no chromatogram facet at all.
+        println!("chromatograms: 0 (no chromatogram facet)");
     }
     Ok(())
 }
