@@ -616,7 +616,8 @@ impl<'a> MzSpectrumVisitor<'a> {
                     | "auxiliary_arrays"
                     | "number_of_auxiliary_arrays"
                     | "mz_delta_model"
-                    | "polynomial_delta_coordinate_interpolation" => {}
+                    | "polynomial_delta_coordinate_interpolation"
+                    | "polynomial_delta_coordinate_interpolation_parameters" => {}
                     "polarity" | "scan_polarity" => self.visit_polarity(spec_arr, index),
                     "spectrum_type" => self.visit_spectrum_type(spec_arr, index),
                     "mz_signal_continuity" | "spectrum_representation" => self.visit_mz_signal_continuity(spec_arr, index),
@@ -628,7 +629,7 @@ impl<'a> MzSpectrumVisitor<'a> {
                     "base_peak_intensity" => self.visit_base_peak_intensity(
                         spec_arr,
                         index,
-                        &MetadataColumn::named("", Unit::DetectorCounts)
+                        &MetadataColumn::named("", Unit::DetectorCounts),
                     ),
                     "total_ion_current" => {
                         self.visit_total_ion_current(
@@ -1538,6 +1539,7 @@ impl<'a> VisitorBuilderBase<'a, Indexed<ScanEvent>> for MzScanVisitor<'a> {
     }
 }
 
+// TODO: add IM ramp splitting
 #[derive(Debug, Clone, Copy, Default)]
 struct ScanWindowSchema {
     lower_limit: Option<usize>,
@@ -2316,6 +2318,7 @@ impl<'a> MzPrecursorVisitor<'a> {
     pub fn visit(&mut self, spec_arr: &StructArray) {
         let names = spec_arr.column_names();
         let mut visited = vec![false; spec_arr.num_columns()];
+
         // Must visit the index first, to infer null spacing
         if let Some(i) = names.iter().position(|v| *v == "source_index") {
             self.visit_source_index(spec_arr, i);

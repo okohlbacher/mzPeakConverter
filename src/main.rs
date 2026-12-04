@@ -807,6 +807,16 @@ fn mzml_sink(output: &Path, cv: impl IntoIterator<Item = mzml_header::Cv>, run: 
     Ok(Box::new(mzml_isolation::TargetOnlyWindows::new(sink)))
 }
 
+/// The local acquisition clock of an archive: the `acquisition_time` block's `wall_clock`, or a
+/// zone-less `run.start_time` an archive before 0.19.0 stored (the shape the vendored crate's
+/// `normalize_wire_metadata` moves into that block on a rewrite).
+fn acquisition_wall_clock(index: &mzpeak_prototyping::archive::FileIndex) -> Option<&str> {
+    index.metadata.get("acquisition_time").and_then(|block| block.get("wall_clock")).and_then(serde_json::Value::as_str).or_else(|| {
+        let clock = index.metadata.get("run")?.get("start_time")?.as_str()?;
+        chrono::NaiveDateTime::parse_from_str(clock, "%Y-%m-%dT%H:%M:%S%.f").ok().map(|_| clock)
+    })
+}
+
 /// The `<contact>` elements of an mzML or imzML header ([`mzml_contact`]) for the lanes that can
 /// carry them: read and handed over under `--keep-contact`; otherwise none, with one note when the
 /// header states some (the default drops them, owner decision D11). `scan_lane`: the input is an
@@ -3515,7 +3525,7 @@ fn filter_mzpeak_to_mzml(input: &Path, output: &Path, opts: &filter::FilterOpts)
     // version holds none that dangles, one written before 0.17.0 from such a source does.
     let mut index_refs = mzml_refs::DanglingRefs::check_metadata(&mut w, None);
     // A clock the vendor states without a zone is kept in the `acquisition_time` block.
-    let wall_clock = reader.file_index().acquisition_wall_clock().map(str::to_owned);
+    let wall_clock = acquisition_wall_clock(reader.file_index()).map(str::to_owned);
     prepare_mzml_header(&mut w, input, wall_clock, &run);
     run.borrow_mut().as_mut().unwrap().parameters =
         mzml_run_params::from_index(reader.file_index().metadata.get("run"));
@@ -8310,8 +8320,8 @@ where
             .create_type_overrides(grid);
         for (from, to) in overrides.iter() {
             builder = builder
-                .add_spectrum_array_override(from.clone(), to.clone())
-                .add_spectrum_peak_array_override(from.clone(), to.clone());
+                .add_spectrum_array_mapping(from.clone(), to.clone())
+                .add_spectrum_peak_array_mapping(from.clone(), to.clone());
         }
     }
     builder = builder

@@ -348,7 +348,10 @@ impl ReaderMetadata {
     }
 
     pub fn peak_array_indices(&self) -> Option<&ArrayIndex> {
-        self.spectra.peak_indices.as_ref().map(|v| v.array_indices.as_ref())
+        self.spectra
+            .peak_indices
+            .as_ref()
+            .map(|v| v.array_indices.as_ref())
     }
 
     pub fn spectrum_array_indices(&self) -> &ArrayIndex {
@@ -2018,7 +2021,7 @@ impl<'a> PeakInfoDecoder<'a> {
                     .iter()
                     .zip(["mz_delta_model"])
                     .all(|(a, b)| a == b)
-                || parts.first().is_some_and(|name| name == "polynomial_delta_coordinate_interpolation")
+                || parts.first().is_some_and(|name| name.starts_with("polynomial_delta_coordinate_interpolation"))
                 || spacing_model_col.is_some_and(|c| parts.starts_with(&c.path))
             {
                 median_i = Some(i);
@@ -2130,7 +2133,8 @@ impl<'a> PeakInfoDecoder<'a> {
                     if let Some(col) = col.as_primitive_opt::<$dtype>() {
                         for (val, i) in col.iter().zip(index_array.iter()) {
                             if let Some(i) = i {
-                                self.data_point_counts[i as usize] = (val.unwrap_or_default() as u64);
+                                self.data_point_counts[i as usize] =
+                                    (val.unwrap_or_default() as u64);
                             }
                         }
                         true

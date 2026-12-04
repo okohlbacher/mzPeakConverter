@@ -1,6 +1,7 @@
 use std::{collections::HashMap, fs, io, sync::Arc};
 
 use arrow::{
+    array::Array,
     datatypes::{Schema, SchemaRef},
 };
 use mzdata::{
@@ -237,9 +238,8 @@ impl GenericDataArrayWriter {
                 )?;
 
                 if let Some(chunks) = chunks {
-                    let size = n_pts;
                     let (fields, arrays, _nulls) = chunks.into_parts();
-                    buffer.add_arrays(fields, arrays, size, is_profile);
+                    buffer.add_arrays(fields, arrays, n_pts, is_profile);
                 }
 
                 (auxiliary_arrays, n_pts)
@@ -299,9 +299,8 @@ impl GenericDataArrayWriter {
                 buffer_ref.grid_policies(),
             )?;
             if let Some(chunks) = chunks {
-                let size = n_pts;
                 let (fields, arrays, _nulls) = chunks.into_parts();
-                buffer_ref.add_arrays(fields, arrays, size, false);
+                buffer_ref.add_arrays(fields, arrays, n_pts, false);
             }
             Ok(EntryMetadataDerivedFromData::new(
                 None,
@@ -496,13 +495,13 @@ pub trait AbstractMzPeakWriter {
         let buffers: ArrayBufferWriterVariants = ArrayBuffersBuilder::default()
             .add_default_fields_for_context(BufferContext::WavelengthSpectrum)
             .with_context(BufferContext::WavelengthSpectrum)
-            .add_override(
+            .add_mapping(
                 WAVELENGTH_ARRAY
                     .clone()
                     .with_dtype(mzdata::spectrum::BinaryDataArrayType::Float64),
                 WAVELENGTH_ARRAY.clone(),
             )
-            .add_override(
+            .add_mapping(
                 INTENSITY_ARRAY
                     .clone()
                     .with_context(BufferContext::WavelengthSpectrum)
@@ -577,9 +576,8 @@ pub trait AbstractMzPeakWriter {
                 )?;
 
                 if let Some(chunks) = chunks {
-                    let size = n_pts;
                     let (fields, arrays, _nulls) = chunks.into_parts();
-                    buffer_ref.add_arrays(fields, arrays, size, true);
+                    buffer_ref.add_arrays(fields, arrays, n_pts, true);
                 }
 
                 (Some(auxiliary_arrays), n_pts)
@@ -785,9 +783,8 @@ pub trait AbstractMzPeakWriter {
             )?;
 
             if let Some(chunks) = chunks {
-                let size = n_pts;
                 let (fields, arrays, _nulls) = chunks.into_parts();
-                buffer_ref.add_arrays(fields, arrays, size, is_profile);
+                buffer_ref.add_arrays(fields, arrays, n_pts, is_profile);
             }
             // VENDORED PATCH (mzPeakConverter D15): the zero-run mask is the only step here that
             // shortens a profile (a missing main axis stores 0 points and is not a mask), so a
@@ -870,9 +867,8 @@ pub trait AbstractMzPeakWriter {
             )?;
 
             if let Some(chunks) = chunks {
-                let size = n_pts;
                 let (fields, arrays, _nulls) = chunks.into_parts();
-                buffer_ref.add_arrays(fields, arrays, size, false);
+                buffer_ref.add_arrays(fields, arrays, n_pts, false);
             }
             Ok(EntryMetadataDerivedFromData::new(
                 None,
@@ -908,7 +904,7 @@ pub trait AbstractMzPeakWriter {
             log::warn!("Initializing default spectrum peak writer");
             let peak_buffer_file = tempfile::tempfile()?;
             let builder = ArrayBuffersBuilder::default()
-                .extend_overrides(
+                .extend_mappings(
                     self.spectrum_data_buffer_mut()
                         .overrides()
                         .iter()
@@ -928,7 +924,6 @@ pub trait AbstractMzPeakWriter {
                 self.encryption_properties(),
             )?;
             self.set_spectrum_peak_writer(writer);
-
         }
         self.spectrum_peak_writer()
             .ok_or_else(|| io::Error::other("Cannot create peak writer"))

@@ -112,8 +112,8 @@ pub fn preserve_float_width(mut builder: MzPeakWriterBuilder) -> MzPeakWriterBui
         .with_unit(unit);
         let destination = source.clone().with_dtype(BinaryDataArrayType::Float64);
         builder = builder
-            .add_spectrum_array_override(source.clone(), destination.clone())
-            .add_spectrum_peak_array_override(source, destination);
+            .add_spectrum_array_mapping(source.clone(), destination.clone())
+            .add_spectrum_peak_array_mapping(source, destination);
     }
     builder
 }

@@ -36,7 +36,9 @@ fn stored_reference(archive: &Path) -> Option<String> {
             .iter()
             .any(|p| { p["name"] == mzpeak_prototyping::param::INSTRUMENT_SCAN_SETTINGS_REF })
     );
-    config["scan_settings_reference"]
+    // The spec's key (upstream f8cdbd9); written as `scan_settings_reference` before that refresh.
+    assert!(config.get("scan_settings_reference").is_none(), "{config}");
+    config["scan_settings_id"]
         .as_str()
         .map(str::to_owned)
 }

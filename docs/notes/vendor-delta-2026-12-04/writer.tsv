@@ -1,0 +1,223 @@
+file	hunk_start_line_in_ours	added	removed	category	change_id	output_affecting(yes/no/unknown)	note
+src/writer.rs	7	1	1	c	W-proc-default	no	BooleanArray import for omit_default_entity_processing.
+src/writer.rs	15	2	1	c	W-rowgroup-cap	no	Imports WriterProperties/KeyValue for prune+row-group code; drops DEFAULT_MAX_ROW_GROUP_SIZE (parquet 60 rename).
+src/writer.rs	39	1	1	b	W-centroid-extra-arrays	no	Import of centroid_arrays_beyond_peaks.
+src/writer.rs	50	44	2	c	W-proc-default	yes	nullable_entity_processing_schema/omit_default_entity_processing; also module exports (row_group, SignalTally, DataColumnEncodings, NO_INSTRUMENT_CONFIGURATION).
+src/writer.rs	130	14	0	b	W-wavelength-sample	yes	is_wavelength_spectrum: non-MS wavelength spectra kept out of the MS facet schema sample (spilled intensity to auxiliary_arrays).
+src/writer.rs	189	1	0	d	W-ims-chunked	no	Extra mz_boundary=None arg to ArrowArrayChunk::from_arrays (gated timsTOF --ims-chunked signature).
+src/writer.rs	264	27	0	b	W-peak-sample-profile	yes	Peak-facet sampler skips profile spectra without peak sets (f64 peak column for f32 data); routes centroid+extra raw arrays (W-centroid-extra-arrays).
+src/writer.rs	414	7	1	e	E-comments	no	Doc comment only (describes sampler fallback of hunk @450).
+src/writer.rs	450	38	2	b	W-sample-fallback	yes	When all control-point spectra are empty (IMS), scan forward for spectra with data; else chunk schema defaults, arrays spill to auxiliary.
+src/writer.rs	498	163	0	b	W-prune-null-twin	yes	Post-hoc rewrite of spectra_peaks dropping all-null twin columns sharing an array_name; fixes array index too.
+src/writer.rs	687	7	1	e	E-comments	no	Doc comment only on builder sampler method.
+src/writer.rs	718	45	0	c	W-sample-iter	yes	sample_array_types_from_spectra / _for_peaks_from_spectra: schema sampling from an iterator (non-random-access vendor readers), chunk-aware.
+src/writer.rs	854	9	0	c	W-rowgroup-cap	no	Struct fields spectrum_data_row_groups + chromatogram_array_processing; carries a stale orphan doc comment about a metadata temp spool.
+src/writer.rs	886	2	0	c	W-cv-scope	no	cv_usage field for cv_list completeness tracking.
+src/writer.rs	897	5	0	c	W-cv-scope	no	append_key_value_metadata records CV prefixes found in footer JSON.
+src/writer.rs	931	8	6	c	W-flush-mem	unknown	Data flush also on 4M buffered points or FLUSH_MEM_BYTES ($MZPC_FLUSH_MEM_MB); batch sizes can shift 16MB in-progress closes.
+src/writer.rs	1065	32	0	b	W-try-new	no	try_new returning ParquetError; new() wraps with expect.
+src/writer.rs	1137	1	1	b	W-try-new	no	start_spectrum_data unwrap -> error.
+src/writer.rs	1154	2	1	b	W-try-new	no	tempfile expect -> ?; secondary: passes data-facet prefix (W-layout-family).
+src/writer.rs	1166	10	5	b	W-peak-writer-fail	yes	Peak writer open error propagated (base logged+swallowed, fell back to wrong default writer); also row-group cutter + unbounded_rows props.
+src/writer.rs	1204	9	1	d	W-obsolete-preview	no	wire_metadata_preview for converter's obsolete-term transformation declaration; also cv_usage init and Ok(this) (W-try-new).
+src/writer.rs	1227	7	1	c	W-chrom-array-proc	yes	set_chromatogram_array_processing: per-array processing references in chromatogram array index.
+src/writer.rs	1259	16	20	c	W-rowgroup-cap	yes	flush_data_arrays via RowGroupCutter (byte cap, entry-aligned, 16MB est.); base used 512MB chunked-only. Stale orphan doc comment added.
+src/writer.rs	1285	49	0	d	W-signal-tally	no	spectrum/chromatogram/wavelength signal tally + facet schema accessors for converter D15 transformation/fidelity declarations.
+src/writer.rs	1345	21	13	c	W-proc-default	yes	write_entity_metadata nulls run-default processing ids; secondary: chromatogram flush via RowGroupCutter.
+src/writer.rs	1414	25	8	b	W-facet-counts	yes	Data-facet spectrum_count=entry_count, point count data-only (f8cdbd9 covers point part only); plus ordinal omit, native-id, cv reconcile, null-twin prune calls.
+src/writer.rs	1458	1	1	b	W-try-new	no	unwrap -> error.
+src/writer.rs	1475	1	1	c	W-proc-default	yes	Spectrum metadata written through write_entity_metadata.
+src/writer.rs	1488	1	2	b	W-try-new	no	unwrap -> error (reformatted).
+src/writer.rs	1508	2	4	d	W-secondary-nocount	yes	Drops spectrum_count from scans facet footer (converter issue #1 decision D2).
+src/writer.rs	1518	1	2	b	W-try-new	no	unwrap -> error.
+src/writer.rs	1539	2	4	d	W-secondary-nocount	yes	Drops spectrum_count from precursors facet footer (decision D2).
+src/writer.rs	1549	1	2	b	W-try-new	no	unwrap -> error.
+src/writer.rs	1570	16	4	c	W-products	yes	Writes spectra_metadata_products facet when any product exists; also drops selected-ions spectrum_count (D2).
+src/writer.rs	1612	2	0	e	W-wavelength-count	no	Captures index_counter before drain; equals spectrum.len() at that point in base order.
+src/writer.rs	1627	2	2	e	W-wavelength-count	no	Uses the captured count (same value as base len()).
+src/writer.rs	1659	0	5	b	W-wavelength-count	yes	Removes WAVELENGTH_SPECTRUM_COUNT on scans facet, which base wrote as 0 (builder already drained).
+src/writer.rs	1704	16	1	b	W-facet-counts	yes	Wavelength data facet gets per-facet wavelength_spectrum_count; plus RowGroupCutter for that facet.
+src/writer.rs	1746	6	3	b	W-empty-chrom-facets	yes	Chromatogram facets written empty when no chromatograms; base then also skipped copy_metadata_to_index (index lacked run metadata). Wavelength cutter.
+src/writer.rs	1776	1	1	c	W-proc-default	yes	Chromatogram metadata via write_entity_metadata.
+src/writer.rs	1798	1	1	b	W-try-new	no	unwrap -> error.
+src/writer.rs	1809	2	4	d	W-secondary-nocount	yes	Drops chromatogram_count from chromatogram precursors footer (D2).
+src/writer.rs	1824	1	1	b	W-try-new	no	unwrap -> error.
+src/writer.rs	1836	45	18	c	W-products	yes	Chromatogram products facet; also chrom row-group cutter, per-facet chromatogram_count, index-copy error propagated, cv usage note.
+src/writer.rs	1913	79	0	c	W-cv-scope	yes	reconcile_cv_scope (cv_list completion or refuse); also state_native_id_format (W-native-id-format, Draft 6 SHOULD).
+src/writer.rs	1999	1	2	e	E-comments	no	Doc comment on finish_parquet only.
+src/writer.rs	2009	1	1	b	W-try-new	no	writer.finish().unwrap -> error.
+src/writer.rs	2026	1	0	b	W-drop-panicking	yes	Drop skips finish() while panicking (no half-written archive, no double panic).
+src/writer.rs	2412	6	5	e	E-tests	no	Test-only: asserts single sorting_rank=1 entry is chunked m/z.
+src/writer.rs	2439	2	2	e	E-rename-override	no	Test uses retained *_override builder names.
+src/writer/array_buffer.rs	10	107	2	b	A-one-column-per-array	yes	logical_array_key/priority/holding_field merge for twin columns; also FLUSH_MEM_BYTES (W-flush-mem), import rustfmt.
+src/writer/array_buffer.rs	251	1	1	b	A-index-dtype	yes	Array-index entry for the series index declared UInt64 (column is UInt64; base said Int64).
+src/writer/array_buffer.rs	334	93	0	d	W-signal-tally	no	SignalTally + delta_chunks_at_risk (converter D15/fidelity); also entry_count trait, EntryCounter, series_index_of (W-facet-counts).
+src/writer/array_buffer.rs	445	2	0	b	W-facet-counts	no	PointBuffers entries + tally fields.
+src/writer/array_buffer.rs	460	10	0	c	W-flush-mem	no	PointBuffers::memory_size.
+src/writer/array_buffer.rs	500	41	0	b	A-route-variant	yes	fallback_field/route_unexpected: unseen BufferName (unit drift) routed+cast to canonical column instead of panic.
+src/writer/array_buffer.rs	554	7	5	b	A-route-variant	yes	add(): route unexpected field instead of panic.
+src/writer/array_buffer.rs	575	2	0	a	W-point-count	no	point_count += n_pts in add() = f8cdbd9; entries.note line belongs to W-facet-counts.
+src/writer/array_buffer.rs	584	2	1	b	W-facet-counts	no	series_index_of for entry count; size param unused -> _size.
+src/writer/array_buffer.rs	616	9	9	b	A-route-variant	yes	add_arrays(): route unexpected field instead of panic.
+src/writer/array_buffer.rs	640	6	1	a	W-null-fill-n	yes	new_null_array(t, n) identical to f8cdbd9.
+src/writer/array_buffer.rs	654	22	0	b	A-one-column-per-array	no	Debug-only invariant assert; point_count += n (=f8cdbd9) and entries.note also here.
+src/writer/array_buffer.rs	731	2	8	a	W-point-count	no	Removes trait-impl point_count += size, as f8cdbd9 does; rest rustfmt.
+src/writer/array_buffer.rs	778	4	0	b	W-facet-counts	no	PointBuffers::entry_count.
+src/writer/array_buffer.rs	806	4	0	d	W-ims-chunked	no	ChunkBuffers mz_boundary field; also entries/tally fields.
+src/writer/array_buffer.rs	827	1	0	d	W-ims-chunked	no	mz_boundary constructor param.
+src/writer/array_buffer.rs	842	49	0	d	W-ims-chunked	yes	add_raw_mz_boundary: TOF-axis chunking on m/z bins (gated --ims-chunked).
+src/writer/array_buffer.rs	900	5	0	c	W-flush-mem	no	ChunkBuffers::memory_size.
+src/writer/array_buffer.rs	923	16	7	d	W-signal-tally	no	Numpress/delta-at-risk tallies; entries.note; rustfmt signature.
+src/writer/array_buffer.rs	1017	4	0	b	W-facet-counts	no	ChunkBuffers::entry_count.
+src/writer/array_buffer.rs	1047	8	0	c	W-flush-mem	no	Variants memory_size.
+src/writer/array_buffer.rs	1070	33	0	d	W-ims-chunked	no	Variants add_raw_mz_boundary; also tally/tally_mut (W-signal-tally).
+src/writer/array_buffer.rs	1253	7	0	b	W-facet-counts	no	Variants entry_count.
+src/writer/array_buffer.rs	1289	3	0	d	W-ims-chunked	no	Builder mz_boundary field.
+src/writer/array_buffer.rs	1306	1	0	d	W-ims-chunked	no	Builder mz_boundary default None.
+src/writer/array_buffer.rs	1385	20	1	d	W-ims-chunked	no	mz_boundary setter; use_chunked_encoding moved up, has_chunking added; add_mapping->add_override rename.
+src/writer/array_buffer.rs	1420	4	4	e	E-rename-override	no	extend_mappings->extend_overrides, array_mappings->overrides (retains pre-bb0f307 API names).
+src/writer/array_buffer.rs	1441	25	1	b	A-one-column-per-array	yes	add_field dedups by (accession, format[, chrom unit]) keeping priority/holding dtype (int32-max truncation, null twins).
+src/writer/array_buffer.rs	1547	15	0	c	A-chrom-intensity-unit	yes	Chromatogram detector-counts intensity made primary over e.g. counts/s column (Draft 6 unit-separate arrays).
+src/writer/array_buffer.rs	1569	6	6	b	A-merge-field-meta	yes	mark_primary_arrays merges metadata instead of replacing (custom field metadata survived).
+src/writer/array_buffer.rs	1598	2	2	b	A-null-zero-scope	yes	Null-zero transform on m/z only when coordinates are sparse (delta).
+src/writer/array_buffer.rs	1668	0	4	e	E-move	no	use_chunked_encoding removed here (moved to hunk @1385).
+src/writer/array_buffer.rs	1676	29	1	b	A-empty-chunk-schema	yes	Empty chunked facet gets chunk columns from a one-point sample instead of point-shaped defaults.
+src/writer/array_buffer.rs	1717	6	2	b	A-null-zero-scope	yes	null_zeros only when masking on and delta (non-TOF) or grid chunking.
+src/writer/array_buffer.rs	1752	1	0	d	W-ims-chunked	no	Pass mz_boundary to ChunkBuffers::new.
+src/writer/array_buffer.rs	1780	1	1	b	A-null-zero-scope	no	Point layout passes mark_coordinates=true (unchanged behaviour).
+src/writer/array_buffer.rs	1822	2	0	b	W-facet-counts	no	PointBuffers entries/tally init.
+src/writer/array_buffer.rs	1951	1	1	e	E-rename-override	no	Test uses overrides() name.
+src/writer/base.rs	1	0	1	e	E-fmt	no	Unused import removed.
+src/writer/base.rs	14	1	1	c	W-rowgroup-cap	no	DEFAULT_MAX_ROW_GROUP_SIZE import dropped (no longer used; parquet 60 renamed it).
+src/writer/base.rs	34	38	76	c	B-wire-metadata	yes	wire_run_metadata: one normalized Draft 6 run-metadata serializer (sorted instruments, run keys, cv_list per footer).
+src/writer/base.rs	120	2	3	c	W-rowgroup-cap	no	GenericDataArrayWriter drops WriteBatchConfig (cutter passed in).
+src/writer/base.rs	160	29	3	d	B-grid-axis	yes	Wavelength/generic writer sorts on a grid-index axis when no m/z (Shimadzu grid lane).
+src/writer/base.rs	199	3	2	d	W-signal-tally	no	Resort tallied; sort by resolved axis (B-grid-axis).
+src/writer/base.rs	237	1	1	a	W-point-count	yes	size = n_pts; f8cdbd9 passes n_pts to add_arrays.
+src/writer/base.rs	299	1	1	a	W-point-count	yes	size = n_pts; f8cdbd9 identical effect.
+src/writer/base.rs	324	5	0	b	W-facet-counts	no	GenericDataArrayWriter::entry_count.
+src/writer/base.rs	341	73	17	b	W-centroid-extra-arrays	yes	centroid_arrays_beyond_peaks (per-peak IM dropped); also peaks_carry_ion_mobility (V-im-frame) and drain_into cutter.
+src/writer/base.rs	455	3	53	c	B-wire-metadata	yes	copy_metadata_to_index uses wire_run_metadata.
+src/writer/base.rs	496	2	2	e	E-rename-override	no	add_mapping -> add_override.
+src/writer/base.rs	517	1	1	c	W-rowgroup-cap	no	GenericDataArrayWriter::new(buffers).
+src/writer/base.rs	551	2	0	d	W-signal-tally	no	Chromatogram resort tallied.
+src/writer/base.rs	577	1	1	a	W-point-count	yes	size = n_pts; f8cdbd9 identical effect.
+src/writer/base.rs	649	1	1	b	B-stated-time	yes	Wavelength time from stated scan times, null when none (not 0).
+src/writer/base.rs	714	10	2	d	B-grid-axis	yes	Point count from widest array when no m/z (grid tof_index spectra).
+src/writer/base.rs	740	2	0	d	W-signal-tally	no	Spectrum resort tallied.
+src/writer/base.rs	774	12	2	b	B-zero-mask-flag	yes	Chunked zero-run mask honours mask flag (base masked every profile); size=n_pts (=f8cdbd9); tally.
+src/writer/base.rs	826	4	0	d	W-signal-tally	no	Zero-run mask tallied on point path.
+src/writer/base.rs	870	1	1	a	W-point-count	yes	size = n_pts; f8cdbd9 identical effect.
+src/writer/base.rs	908	3	1	d	W-layout-family	no	Pass data-facet prefix to make_peaks_writer (warning only); extend_overrides rename.
+src/writer/base.rs	928	1	0	e	E-fmt	no	Blank line.
+src/writer/base.rs	1033	8	1	b	W-centroid-extra-arrays	yes	Write path uses raw arrays when they carry more than the peak set; stated_start_time (B-stated-time).
+src/writer/base.rs	1071	9	1	b	B-unknown-profile	yes	Unknown continuity raw arrays routed to data facet like profile (metadata already assumed profile).
+src/writer/base.rs	1090	1	1	b	B-unknown-profile	yes	Centroid arm no longer catches Unknown.
+src/writer/base.rs	1122	2	1	c	W-parallel-encode	no	make_peaks_writer 'static bound (threads) + prefix param.
+src/writer/base.rs	1146	75	8	c	W-parallel-encode	yes	Parallel peak encoder (MZPC_PARALLEL_ENCODE); layout-family warning; BSS default for peak m/z values; byte cap.
+src/writer/base.rs	1335	1	1	e	E-parquet60	no	set_max_row_group_size -> set_max_row_group_row_count (arrow/parquet 57->60 API).
+src/writer/base.rs	1369	31	2	c	B-encodings	yes	Generic facet: BSS no-dict for intensity/tof; dictionary off so DELTA applies on _index.
+src/writer/base.rs	1477	9	1	d	W-rowgroup-rows-env	yes	$MZPC_ROW_GROUP_ROWS row cap fallback; DEFAULT_MAX_ROW_GROUP_ROW_COUNT rename.
+src/writer/base.rs	1505	131	25	c	B-encodings	yes	Data facet encodings: BSS m/z point, chunk bounds, grid values/indices, intensity; dict off for _index; DataColumnEncodings overrides.
+src/writer/builder.rs	32	33	1	c	B-col-encodings	no	ColumnEncoding/DataColumnEncodings + WriteBatchConfig fields (also row_group_bytes, W-rowgroup-cap).
+src/writer/builder.rs	87	1	1	e	E-fmt	no	Field order swap.
+src/writer/builder.rs	113	1	1	e	E-fmt	no	Initializer order swap.
+src/writer/builder.rs	194	4	4	e	E-rename-override	no	add_spectrum_*_array_mapping kept under old *_override names (converter calls these).
+src/writer/builder.rs	237	22	2	d	B-peaks-apart	yes	store_peaks_and_profiles_apart retained for ims-compact/TOF-grid custom peak schema; chromatogram rename.
+src/writer/builder.rs	304	14	0	c	W-rowgroup-cap	no	row_group_bytes + data_column_encodings builder setters.
+src/writer/builder.rs	392	12	1	b	W-try-new	no	try_build; also resets thread-local obsolete rewrites (W-obsolete-preview).
+src/writer/builder.rs	427	3	3	e	E-rename-override	no	overrides() name.
+src/writer/mini_peak.rs	1	102	13	c	W-parallel-encode	no	Backend enum, new_parallel, props retained (for prune), cutter.
+src/writer/mini_peak.rs	156	5	2	c	W-parallel-encode	no	KV metadata dispatch per backend.
+src/writer/mini_peak.rs	188	38	1	d	W-ims-chunked	yes	Raw TOF m/z-bin path; also Missing->empty entry (was unimplemented! panic) and unsorted raw m/z re-sort.
+src/writer/mini_peak.rs	243	25	6	d	W-custom-peak-axis	yes	Non-m/z main-axis point count fallback; also chunk point count uses n_pts (upstream head still chunks.len()).
+src/writer/mini_peak.rs	299	29	9	c	W-parallel-encode	yes	Flush via RowGroupCutter both backends; footer spectrum_count = entry_count (W-facet-counts).
+src/writer/mini_peak.rs	347	327	0	c	W-parallel-encode	no	ParallelPeakEncoder (row groups encoded across cores, ordered append; byte-identical to serial).
+src/writer/split.rs	15	3	9	e	E-fmt	no	use-list rustfmt collapse; adds omit_default_entity_processing import (needed by W-proc-default).
+src/writer/split.rs	98	6	1	c	W-flush-mem	unknown	Unpacked writer flush on point ceiling / FLUSH_MEM_BYTES.
+src/writer/split.rs	169	2	7	e	E-fmt	no	rustfmt.
+src/writer/split.rs	187	1	3	e	E-fmt	no	rustfmt.
+src/writer/split.rs	236	13	14	e	E-fmt	no	rustfmt.
+src/writer/split.rs	268	1	0	d	W-layout-family	no	Prefix arg for layout-family warning.
+src/writer/split.rs	277	7	2	b	W-peak-writer-fail	yes	Peak writer open failure panics instead of silent wrong fallback writer.
+src/writer/split.rs	320	1	4	e	E-fmt	no	rustfmt.
+src/writer/split.rs	378	5	0	c	W-proc-default	yes	Unpacked spectrum metadata omits run-default processing ids.
+src/writer/split.rs	392	5	0	c	W-proc-default	yes	Unpacked chromatogram metadata omits run-default processing ids.
+src/writer/split.rs	412	15	7	b	W-facet-counts	yes	Data facet own spectrum counts; chromatogram metadata always written (W-empty-chrom-facets); rustfmt.
+src/writer/split.rs	443	1	2	e	E-fmt	no	rustfmt.
+src/writer/split.rs	481	1	2	e	E-fmt	no	rustfmt.
+src/writer/row_group.rs	1	268	0	c	W-rowgroup-cap	yes	New RowGroupCutter: byte cap (48MiB/$MZPC_ROW_GROUP_MB) + row cap, entry-aligned row groups, batch_bytes.
+src/writer/visitor.rs	25	7	1	c	V-entity-proc-ref	yes	append_processing_reference: per-entity data_processing_id from ENTITY_PROCESSING_PARAM; imports MZP IM window terms.
+src/writer/visitor.rs	178	1	1	b	V-curie-display	yes	inflect_cv_term_to_column_name avoids mzdata Display panic on Unknown-CV CURIE.
+src/writer/visitor.rs	197	7	0	c	V-imaging-position	yes	imaging_position helper: position_x/y/z column names per imaging profile.
+src/writer/visitor.rs	647	1	1	d	V-term-marker	yes	Drops upstream 02f49d9 term_marker=true on derived CURIE columns (visitor retained pre-refresh); spec permits it; likely adopt upstream.
+src/writer/visitor.rs	722	4	1	b	V-curie-display	yes	CURIEBuilder uses curie_to_string (Display panics on Unknown CV).
+src/writer/visitor.rs	754	1	1	e	E-comments	no	Doc comment only.
+src/writer/visitor.rs	811	0	1	b	V-param-list-json	yes	Removes todo!() panic on Value::Buffer.
+src/writer/visitor.rs	825	3	3	b	V-param-list-json	yes	List/Buffer params written as Draft 6 literal JSON via value_ref_to_serde_json_value.
+src/writer/visitor.rs	910	53	3	c	V-param-terms	yes	Obsolete terms replaced/demoted, current CV names, literal-CV decode (converter encoding), ProductParameter visitor.
+src/writer/visitor.rs	1181	7	0	d	V-dangling-ic	no	NO_INSTRUMENT_CONFIGURATION sentinel the converter sets for dangling mzML refs.
+src/writer/visitor.rs	1206	12	0	c	V-wavelength-scan	yes	Wavelength scan table omits ion-mobility/spectrum_reference columns (Draft 6 wavelength-spectra.md).
+src/writer/visitor.rs	1243	3	0	c	V-wavelength-scan	yes	Field list filter for wavelength scans.
+src/writer/visitor.rs	1314	33	7	b	V-absent-null	yes	Scan: injection time 0 and NaN mobility -> null, stated time; FAIMS ramp normalization; dangling IC -> null.
+src/writer/visitor.rs	1377	3	0	c	V-col-param-dedup	yes	Mobility term stored in column is not repeated in parameters.
+src/writer/visitor.rs	1412	5	0	c	V-wavelength-scan	yes	Remove MS-only arrays in finish.
+src/writer/visitor.rs	1437	5	0	c	V-wavelength-scan	yes	Remove MS-only arrays in finish_cloned.
+src/writer/visitor.rs	1489	14	3	d	V-iso-window-params	yes	append_with_parameters; window's own params() no longer written (only smuggled/derived ones) - verify.
+src/writer/visitor.rs	1516	18	8	b	V-absent-null	yes	Target-only isolation window: offsets null, not +/-target.
+src/writer/visitor.rs	1684	27	0	c	V-activation-root	yes	classify_unstated_method: MS:1000044 root when no dissociation method stated (Draft 6 MUST).
+src/writer/visitor.rs	1753	10	1	b	V-absent-null	yes	Activation energy 0.0 default written as null.
+src/writer/visitor.rs	1776	3	1	d	V-iso-window-params	yes	Filters converter-smuggled window params out of activation parameters.
+src/writer/visitor.rs	1837	20	0	c	V-precursor-ms-level	yes	Spectrum precursor ms_level column (Draft 6 spectra.md).
+src/writer/visitor.rs	1883	4	0	c	V-precursor-ms-level	yes	finish ms_level.
+src/writer/visitor.rs	1901	4	0	c	V-precursor-ms-level	yes	finish_cloned ms_level.
+src/writer/visitor.rs	1912	75	1	d	V-iso-window-params	yes	Bruker MZP IM window bounds -> MS:1004014-16 window params; restores smuggled window params.
+src/writer/visitor.rs	2007	3	0	c	V-precursor-ms-level	yes	ms_level field in schema.
+src/writer/visitor.rs	2018	3	0	c	V-precursor-ms-level	yes	append_null ms_level.
+src/writer/visitor.rs	2033	3	0	c	V-precursor-ms-level	yes	ms_level metadata column mapping.
+src/writer/visitor.rs	2043	5	1	b	V-sel-ion-index	yes	Unique per-ion selected_ion_index (base reused precursor counter); precursor_ordinal fields (V-precursor-ordinal).
+src/writer/visitor.rs	2060	12	0	d	V-precursor-ordinal	yes	for_spectra + omit_unused_precursor_ordinal (opt_mzpeakconverter_precursor_ordinal column).
+src/writer/visitor.rs	2091	0	1	b	V-sel-ion-index	yes	selected_ion_index removed from old position.
+src/writer/visitor.rs	2099	4	0	b	V-sel-ion-index	yes	Appends ion index (and ordinal) after parameters.
+src/writer/visitor.rs	2114	0	1	b	V-sel-ion-index	yes	Same for finish_cloned.
+src/writer/visitor.rs	2122	4	0	b	V-sel-ion-index	yes	Same for finish_cloned.
+src/writer/visitor.rs	2134	34	7	b	V-absent-null	yes	Selected-ion m/z<=0 and default +0.0 intensity -> null; 3-tuple impl; ordinals; FAIMS ramp mobility.
+src/writer/visitor.rs	2204	0	1	b	V-sel-ion-index	yes	Schema: selected_ion_index moved.
+src/writer/visitor.rs	2211	4	0	b	V-sel-ion-index	yes	Schema: selected_ion_index after params + ordinal column.
+src/writer/visitor.rs	2223	4	1	b	V-sel-ion-index	yes	append_null for new columns.
+src/writer/visitor.rs	2245	10	3	b	V-sel-ion-index	yes	Metacol indices shifted; ordinal mapping. Keeps name intensity (f8cdbd9 renamed to peak intensity).
+src/writer/visitor.rs	2277	2	2	c	V-aux-schema	yes	Auxiliary items Int64; data_processing_id->ref Rust rename (follows spectrum.rs).
+src/writer/visitor.rs	2297	1	1	e	E-aux-rename	no	Rust field rename only, column name unchanged.
+src/writer/visitor.rs	2307	6	5	c	V-aux-schema	yes	Auxiliary array struct fields non-nullable, items Int64.
+src/writer/visitor.rs	2327	6	6	c	V-aux-schema	yes	append_null writes placeholder values (non-nullable fields).
+src/writer/visitor.rs	2349	3	3	c	V-aux-schema	yes	items written as i64; field rename.
+src/writer/visitor.rs	2376	1	1	e	E-aux-rename	no	Rust field rename only.
+src/writer/visitor.rs	2393	1	1	e	E-aux-rename	no	Rust field rename only.
+src/writer/visitor.rs	2465	2	0	e	E-spacing-const	no	Const for column name (same string); f8cdbd9 renames column to ..._parameters.
+src/writer/visitor.rs	2536	1	1	e	E-spacing-const	no	Uses the const; same column name.
+src/writer/visitor.rs	2577	3	0	c	V-time-metacol	yes	Adds scan start time column mapping with minute unit.
+src/writer/visitor.rs	2625	1	5	e	E-spacing-const	no	Metacol by const instead of fields[18]; same output. Upstream f8cdbd9 renamed it.
+src/writer/visitor.rs	2707	50	0	d	V-mzless-summary	yes	TIC/base peak from MS:1000285/504/505 when arrays carry signal without m/z (grid/ims lanes).
+src/writer/visitor.rs	2780	2	1	b	B-stated-time	yes	Spectrum time null when no scan states one.
+src/writer/visitor.rs	2789	37	4	b	V-absent-null	yes	Observed m/z range: +inf/0 -> null, fallback to MS:1000528/527; Unknown continuity -> MS:1000128.
+src/writer/visitor.rs	2860	1	1	c	V-entity-proc-ref	yes	Spectrum data_processing_id from entity param.
+src/writer/visitor.rs	2902	15	2	c	V-im-frame	yes	Adds MS:1003440 frame representation for IM-centroid peaks; masks spectrum type and processing param from parameters.
+src/writer/visitor.rs	2997	74	2	c	V-precursor-chain	yes	Precursor chain replication state (own_precursors, ancestors); products fields; Default impl.
+src/writer/visitor.rs	3091	5	0	c	V-native-id-format	no	spectrum_ids accessor for nativeID format inference.
+src/writer/visitor.rs	3128	29	0	c	W-products	yes	Spectrum products accessors and append_product.
+src/writer/visitor.rs	3166	17	13	c	V-imaging-position	yes	position_x/position_y names; add_imaging_position_z_visitor.
+src/writer/visitor.rs	3208	58	6	c	V-precursor-chain	yes	Replicates MSn selection chain; ordinals; unstated activation root; unlinked precursor ms_level.
+src/writer/visitor.rs	3498	39	7	b	V-chrom-type	yes	SIM/SRM chromatogram CURIEs fixed (mzdata gave instrument terms); parent->null/param type; polarity 0->null.
+src/writer/visitor.rs	3565	1	1	c	V-entity-proc-ref	yes	Processing param kept out of chromatogram parameters.
+src/writer/visitor.rs	3678	118	0	c	W-products	yes	ProductBuilder for products facets.
+src/writer/visitor.rs	3805	2	1	c	W-products	yes	ChromatogramBuilder product fields; selected-ion counter removed (V-sel-ion-index).
+src/writer/visitor.rs	3858	12	0	c	W-products	yes	Chromatogram product accessors.
+src/writer/visitor.rs	3892	16	0	c	W-products	yes	Chromatogram products appended per chromatogram.
+src/writer/visitor.rs	3922	1	2	b	V-sel-ion-index	yes	Chromatogram selected ions no longer reuse precursor counter as index.
+src/writer/visitor.rs	4100	30	0	d	V-mzless-summary	yes	Wavelength TIC/base peak fallback when no wavelength array.
+src/writer/visitor.rs	4141	9	4	c	V-wl-range	yes	Stated MS:1000619/618 wavelength range wins over computed; tic fallback.
+src/writer/visitor.rs	4184	6	1	c	V-col-param-dedup	yes	Wavelength type and range terms masked from parameters; processing param filtered.
+src/writer/visitor.rs	4381	1	1	c	V-wavelength-scan	no	Drop derive(Default) for custom impl.
+src/writer/visitor.rs	4390	12	0	c	V-wavelength-scan	yes	Default uses ScanBuilder::for_wavelength_spectra.
+src/writer/visitor.rs	4668	19	0	b	V-param-list-json	no	Test-only: literal JSON for list params.
+src/writer/visitor.rs	4762	251	0	d	V-mzless-summary	no	Test-only: m/z-less summary fallback regressions.

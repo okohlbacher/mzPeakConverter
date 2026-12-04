@@ -539,12 +539,16 @@ converge on the upstream code — mzdata and mzpeak_prototyping — to the exten
 exists, take upstream's layout, cutter, encodings and API; a deviation must be measured, minimal, and named
 as such (a candidate for an upstream proposal, not a permanent fork). Evidence and the full catalogue live
 in `~/Claude/mzPeak/output/vendor-audit-2026-09-23/` (`VENDOR-AUDIT-mzpeak_prototyping.md`,
-`upstream-grid-writer-assessment.md`, `delta-categorization.md`). State: base `589d6e3`, 18 commits behind
-upstream `eb08ba0`, ~4,830 lines / 268 hunks of local delta in 23 of 30 files; 61 distinct changes
-(31 bug fixes, 14 upstreamable features, 15 converter-specific, 9 already superseded, 4 churn groups).
-**Merging upstream HEAD is not viable** — the residual would be 516 hunks, larger than the delta — so the
-route is: adopt a clean `eb08ba0` (needs mzdata 0.67.1 + `cv`), re-apply only what is not superseded or
-churn, in this order. Each item below is explored and decided one at a time.
+`upstream-grid-writer-assessment.md`, `delta-categorization.md`). The September audit's state (base `589d6e3`, 18 commits behind `eb08ba0`,
+~4,830 lines / 268 hunks; "merging upstream HEAD is not viable") is history: the copy was re-vendored on
+`40c6552` in 0.19.0, refreshed to `d094bc2` on 2026-11-28, and to `f8cdbd9` (upstream main) on 2026-12-04.
+**State (2026-12-04): base `f8cdbd9`, 0 commits behind; local delta 35 files, 571 hunks, +10,730/−3,517
+lines** (`docs/notes/vendor-delta-2026-12-04.md`, per-hunk TSVs beside it). By category: (a) superseded 0
+(28 dropped in this refresh); (b) bug fixes upstream lacks 216 hunks / 89 change ids; (c) upstreamable
+features 198 / 67; (d) converter-specific 122 / 34; (e) churn 29, nearly all the reader visitor split
+(`02f49d9`) the copy does not take. The (b)/(c) changes are bundled into 23 upstream PR drafts in that note
+— the route out is to land those, then retire the (d) legacy decoders after the corpus rebuild. Each item
+below is explored and decided one at a time.
 
 1. **Point-layout grid → upstream chunk-layout grid** (~1,150 lines; the hard residual). SciEX and
    Agilent-via-msconvert sqrt grids, the Shimadzu Int64 lattice and the 0.12.x timsTOF path write an
@@ -595,6 +599,15 @@ churn, in this order. Each item below is explored and decided one at a time.
 hunks of `delta-categorization.md` (D+E vanish), corpus as the semantic oracle; (c) integrate item 1 on
 top; (d) commit, push, tag — an output-changing release (Shimadzu/Agilent/SciEX archives change layout,
 SHA512 file-index checksums and term markers arrive with upstream) → corpus rebuild after.
+**Done:** (a) as R-page-index-missing; (b) superseded by the 0.19.0 re-vendor on `40c6552` and the
+refreshes to `d094bc2` and `f8cdbd9`; (c) done in 0.14.0. **What remains (2026-12-04):** send the 23 PR
+drafts of `docs/notes/vendor-delta-2026-12-04.md` upstream, largest first (row groups + encoding hooks,
+reader fixes, Draft 6 metadata, products facets); decide with Joshua the two output-changing upstream
+choices the copy does not take (precursor order and `02f49d9`'s reader visitor split; `term_marker` on
+derived CURIE columns); retire R-point-grid/ims-chunked once the corpus is rebuilt; move
+`$MZPC_ROW_GROUP_ROWS` out of the crate by setting `row_group_size` at every writer construction; and
+bring three spec keys in line with the 2026-11-29 spec (`source_file_ids`, auxiliary-array
+`data_processing_id`, contacts as parameters only), each an output change.
 
 - **TDF MzCalibration ModelType 2 (2026-09-26).** Converter side fixed for 0.14.0 (quadratic +
   declared bound; mzdata lanes on the chord). Open: (a) upstream mzdata `MzCalibrationModel2::try_from`

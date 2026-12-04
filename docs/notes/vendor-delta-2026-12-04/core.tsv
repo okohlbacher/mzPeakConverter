@@ -1,0 +1,215 @@
+file	hunk_start_line_in_ours	added	removed	category	change_id	output_affecting(yes/no/unknown)	note
+Cargo.toml	2	1	0	c	CARGO-msrv	no	rust-version 1.88: let-chains used by base and ours already need it
+Cargo.toml	62	9	6	d	DEP-workspace-pins	yes	arrow/parquet 57->60, mzdata =0.68.0 exact pin, rayon (mini_peak parallel), zip 4.6.1; sha2/hex/timsrust lines moved (churn)
+Cargo.toml	105	9	7	d	DEP-workspace-pins	no	[patch.crates-io] mzdata=../mzdata, serde_arrow 0.15/arrow-60, release debug dropped; rest blank-line/spacing churn. Patch ignored in workspace builds
+src/lib.rs	1	1	0	c	CV-scope	yes	pub mod cv_scope
+src/filter.rs	662	11	23	b	F-all-zero-profile	yes	all-zero profile kept first/last point instead of 0 points; also deletes skip_zero_runs (moved to C-zero-run-typed)
+src/spectrum.rs	1	1	1	c	S-aux-array-wire	no	drop ByteArrayView import, no longer needed after items computed from byte length
+src/spectrum.rs	26	2	2	c	S-aux-array-wire	yes	items usize->i64 (spec int64). data_processing_id->_ref rename contradicts current spec/base (data_processing_id): revert that part
+src/spectrum.rs	86	1	0	c	S-aux-dp-carry	yes	AuxiliaryArray->DataArray restores data processing reference (mzdata 0.68 API)
+src/spectrum.rs	100	2	1	c	S-aux-dp-carry	yes	items = bytes/size_of (no decode error); carries DataArray processing reference into aux array
+src/spectrum.rs	128	1	1	c	S-aux-dp-carry	yes	struct init with carried data_processing_ref
+src/spectrum.rs	187	2	2	b	S-observed-im-accessions	yes	lowest/highest observed ion mobility MS:1003437/38; upstream uses frame terms MS:1003439/40
+src/spectrum.rs	335	20	0	d	S-unstated-time	yes	stated_start_time/stated_scan_time: NaN (converter convention for unstated) -> null; used by writer visitor, no seam
+src/validation.rs	104	4	3	b	V-hash-partial-write	no	hash only bytes actually written on short write; digest could diverge from file
+src/validation.rs	187	1	1	b	V-truncated-segment	no	truncated provenance segment is an error, not a silently short digest
+src/validation.rs	251	2	0	b	V-unsigned-no-panic	no	new VerificationError::UnsignedSegment
+src/validation.rs	267	1	1	e	V-typo	no	error message typo issueing->issuing
+src/validation.rs	310	1	1	b	V-unsigned-no-panic	no	verify on unsigned segment returns error instead of panic
+src/validation.rs	419	3	0	c	V-reexport	no	re-export VerificationError/Status under verification feature (example uses it)
+src/validation.rs	611	1	1	b	V-truncated-segment	no	async twin of truncated-segment error
+src/peak_series.rs	1	2	2	b	PS-saturating-cast	no	AsArray import for cast_saturating; import reflow
+src/peak_series.rs	39	36	0	b	PS-saturating-cast	yes	i64->i32 column saturates instead of wrapping; cast_saturating avoids arrow cast nulls (lost intensities)
+src/peak_series.rs	121	52	24	b	PS-schema-match	yes	uneven arrays->auxiliary not unimplemented!; dtype coercion; chromatogram unit-aware column match; primary-name match (tof main axis, d); then_some churn
+src/archive/file_index.rs	13	1	1	d	R-legacy-run-read	no	imports for legacy run parsing
+src/archive/file_index.rs	147	3	0	c	A-spectrum-products	yes	map spectrum products facet (Draft 6 SRM/MRM Q3 windows)
+src/archive/file_index.rs	165	3	0	b	A-chrom-products-map	no	chromatogram products facet missing from forward mapping though enum/reverse map exist
+src/archive/file_index.rs	177	3	1	b	A-provenance-map	no	provenance signature missing from forward mapping (warned, typed Other); also anti-rustfmt else split
+src/archive/file_index.rs	238	1	0	c	A-spectrum-products	yes	entity/kind->type: spectrum products
+src/archive/file_index.rs	246	1	0	b	A-chrom-products-map	no	entity/kind->type: chromatogram products
+src/archive/file_index.rs	321	1	0	c	A-spectrum-products	yes	type->FileEntry: spectrum products
+src/archive/file_index.rs	389	8	0	d	R-legacy-wall-clock	no	FileIndex::acquisition_wall_clock reads converter acquisition_time block; pure fn on pub metadata: clean seam, small
+src/archive/file_index.rs	446	11	1	d	R-legacy-run-read	yes	pre-Draft6 wall-clock start_time->null; drop duplicate default_instrument_id (alias clash, c)
+src/archive/file_index.rs	511	1	1	e	EOF-newline	no	trailing newline removed
+src/archive/sync.rs	1	1	1	b	A-dir-member-guard	no	Path import for directory member guard
+src/archive/sync.rs	23	4	4	c	A-spectrum-products	no	import SPECTRUM_METADATA_PRODUCTS_NAME; rest reorder churn
+src/archive/sync.rs	145	4	1	c	CV-scope	yes	cv_usage field; archive_writer->Option (A-zip-finish)
+src/archive/sync.rs	163	9	4	b	A-zip-finish	no	zip_mut helper; Option writer so finish() can finish/flush and surface errors (base relies on Drop)
+src/archive/sync.rs	199	1	1	b	A-zip-finish	no	mechanical zip_mut
+src/archive/sync.rs	210	1	1	b	A-zip-finish	no	mechanical zip_mut
+src/archive/sync.rs	221	1	1	b	A-zip-finish	no	mechanical zip_mut
+src/archive/sync.rs	233	1	1	b	A-zip-finish	no	mechanical zip_mut
+src/archive/sync.rs	242	1	1	b	A-zip-finish	no	mechanical zip_mut
+src/archive/sync.rs	290	26	2	c	CV-scope	yes	note_cv_usage + cv_list reconcile gate in write_index (refuses undeclarable prefixes)
+src/archive/sync.rs	327	44	0	d	A-finish-preserving-index	yes	finish_preserving_index for converter rewrite/mzqc lanes (legacy metadata_mapping/term_marker); finish() flush is A-zip-finish (b). Needs private state: no clean seam
+src/archive/sync.rs	408	1	0	c	A-spectrum-products	yes	SpectrumMetadataProducts variant
+src/archive/sync.rs	443	7	2	c	A-spectrum-products	yes	products file name; two arms rustfmt-wrapped (churn)
+src/archive/sync.rs	470	2	0	c	A-spectrum-products	no	classify products by suffix
+src/archive/sync.rs	745	1	1	c	A-index-required	no	file index mandatory
+src/archive/sync.rs	808	2	9	c	A-index-required	no	missing/invalid mzpeak_index.json is an error instead of empty default
+src/archive/sync.rs	868	1	1	c	A-unpacked-dir-source	no	archive_offset Option for directory-backed splitting source
+src/archive/sync.rs	876	18	4	c	A-unpacked-dir-source	no	SplittingZipArchiveSource opens unpacked directory archives
+src/archive/sync.rs	921	1	0	c	A-spectrum-products	no	members slot for spectrum products
+src/archive/sync.rs	952	1	0	c	A-spectrum-products	no	find_entry_for products
+src/archive/sync.rs	1003	3	0	c	A-spectrum-products	no	register products entry
+src/archive/sync.rs	1085	4	1	c	DEP-arrow60	no	PageIndexPolicy::Optional keeps parquet-57 leniency under parquet 60 (pyarrow files without page index)
+src/archive/sync.rs	1161	28	23	b	A-dir-member-guard	no	DirectorySource: members from index only; path traversal/symlink escape guard; index required
+src/archive/sync.rs	1249	5	21	c	A-roles-from-manifest	no	member roles from manifest only; unlisted/proprietary skipped, no suffix fallback
+src/archive/sync.rs	1335	30	0	c	A-spectrum-products	no	spectra/chromatograms_metadata_products accessors (latter absent upstream too)
+src/archive/sync.rs	1554	4	0	c	A-has-entry	no	has_entry used by reader to treat absent chromatogram metadata as optional
+src/archive/object_store_async.rs	47	1	1	c	DEP-arrow60	no	PageIndexPolicy::Optional (parquet 60)
+src/archive/object_store_async.rs	156	1	1	c	DEP-arrow60	no	PageIndexPolicy::Optional (parquet 60)
+src/archive/object_store_async.rs	373	17	17	c	A-roles-from-manifest	no	async twin: roles from manifest only, error message keeps cause
+src/archive/object_store_async.rs	698	84	11	c	A-roles-from-manifest	no	test for manifest-only roles; miniserve test gets free port + kill-on-drop (test infra)
+src/archive/object_store_async.rs	806	0	1	e	TEST-miniserve	no	cmd.kill removed; tied to Drop guard in previous hunk
+examples/convert.rs	1	6	2	a	EX-convert-stale	no	stale example (pre bb0f307); imports reflowed; upstream version builds after *_override->*_mapping builder rename
+examples/convert.rs	19	1	1	a	EX-convert-stale	no	Display import dropped with ChunkingStrategyOrNone
+examples/convert.rs	53	1	0	e	EX-convert-stale	no	blank line
+examples/convert.rs	67	0	4	a	EX-convert-stale	no	no 'grid' chunk encoding option
+examples/convert.rs	80	0	42	a	EX-convert-stale	no	no ChunkingStrategyOrNone / peak encoding parser
+examples/convert.rs	218	0	8	a	EX-convert-stale	no	no --peak-encoding
+examples/convert.rs	251	0	9	a	EX-convert-stale	no	no quadratic/ion-mobility grid flags
+examples/convert.rs	266	2	33	a	EX-convert-stale	no	type overrides helper older; or_else churn
+examples/convert.rs	303	0	1	a	EX-convert-stale	no	no peaks_chunked_encoding
+examples/convert.rs	334	6	6	a	EX-convert-stale	no	adds own DataProcessing instead of appending method to each
+examples/convert.rs	371	0	4	a	EX-convert-stale	no	TDF consolidate/export-models setting moved
+examples/convert.rs	382	1	0	e	EX-convert-stale	no	blank line
+examples/convert.rs	399	8	69	a	EX-convert-stale	no	add_*_array_override names, no grid policies; formatting churn
+examples/convert.rs	430	1	3	e	EX-convert-stale	no	formatting
+examples/convert.rs	445	4	1	a	EX-convert-stale	no	TDF set_consolidate_peaks inside reader thread
+examples/convert.rs	495	4	16	e	EX-convert-stale	no	log formatting
+examples/convert.rs	529	12	0	e	EX-convert-stale	no	commented-out test module
+examples/convert_thermo.rs	213	1	1	b	EX-thermo-build	no	series time f64: base example no longer matches PeakSeries::to_arrays (thermo feature build break)
+examples/convert_thermo.rs	226	1	1	b	EX-thermo-build	no	Float64Array for f64 time
+examples/convert_thermo.rs	357	2	2	a	EX-convert-stale	no	*_override builder names (ours builder keeps pre-bb0f307 names)
+examples/read_spectrum.rs	15	1	3	a	EX-read-spectrum-stale	no	stale: base only picks peaks when absent
+examples/read_spectrum.rs	23	6	7	a	EX-read-spectrum-stale	no	stale: base guards missing raw arrays instead of unwrap
+examples/verify_signatures.rs	22	10	4	b	EX-verify-errors	no	propagate batch/verification errors; flatten() silently dropped bad batches, assert panicked
+examples/compare_paths.rs	1	265	0	d	EX-converter-tools	no	native vs msconvert path comparison tool; public API only: clean seam (move to converter tools)
+examples/peek_peaks.rs	1	31	0	d	EX-converter-tools	no	ad-hoc debug of tof_c0/c1 params; public API only: clean seam or delete
+src/cv_scope.rs	1	295	0	c	CV-scope	yes	cv_list must declare every CURIE prefix used (members+index); MZP/GO/PATO pins are converter-specific; called by writer.rs, sync.rs, param.rs
+src/grid.rs	137	2	1	b	G-degenerate-fit	yes	fit_uniform returns None for non-finite/non-positive step
+src/grid.rs	290	74	0	d	C-main-grid-verify	yes	legacy_square_root_producer/scale recover converter<=0.18 archives (d); grid_bound_agrees/query margin generic (c)
+src/grid.rs	515	9	1	d	G-sqrt-scale-form	yes	writes [b,a] when scale==1 (byte-stable with old output), base always [b,a,c]
+src/grid.rs	556	7	1	c	G-bruker-grid-accessions	yes	TimsTofMzGrid2 uses assigned MS:1004031; MS:9999002 read-only legacy
+src/grid.rs	656	1	1	c	G-bruker-grid-accessions	no	accept legacy accession
+src/grid.rs	703	6	1	c	G-bruker-grid-accessions	yes	TimsTofTimsLinearGrid2 uses assigned MS:1004030; MS:9999001 legacy
+src/grid.rs	754	1	1	c	G-bruker-grid-accessions	no	accept legacy accession
+src/grid.rs	845	4	2	c	G-bruker-grid-accessions	no	from_param dispatch accepts legacy
+src/grid.rs	878	2	2	c	G-bruker-grid-accessions	no	from_parameters dispatch accepts legacy
+src/grid.rs	969	4	1	b	G-empty-array	yes	empty array gets no model instead of unwrap panic
+src/grid.rs	1021	18	0	b	G-fit-error-magnitude	yes	max_fit_error uses |error| with encoder rounding; base took max of signed error
+src/grid.rs	1050	1	12	b	G-fit-error-magnitude	yes	use max_fit_error
+src/grid.rs	1061	1	1	b	G-degenerate-fit	yes	fallback recursion guarded against scale<=0/NaN
+src/grid.rs	1083	1	12	b	G-fit-error-magnitude	yes	use max_fit_error (uniform)
+src/grid.rs	1118	0	1	e	C-null-marking-semantics	no	has_grid_for removed (dead after nullify rewrite)
+src/grid.rs	1126	0	8	e	C-null-marking-semantics	no	has_grid_for impls removed (dead)
+src/grid.rs	1145	13	0	b	G-fit-error-magnitude	no	test
+src/buffer_descriptors.rs	512	62	0	c	B-default-units	yes	default_unit_curie (spec: unit required); also SqrtMzFromTof/LinearMz point-grid transforms + legacy CURIEs (d B-point-grid-transforms)
+src/buffer_descriptors.rs	589	7	1	d	B-point-grid-transforms	no	from_curie for point-layout sqrt/linear transforms incl. legacy MS:100390x/MZP
+src/buffer_descriptors.rs	607	5	1	d	B-point-grid-transforms	no	transforms do not rename column
+src/buffer_descriptors.rs	634	3	1	d	B-point-grid-transforms	yes	curie() for new transforms
+src/buffer_descriptors.rs	797	1	0	c	B-default-units	yes	field metadata unit falls back to default
+src/buffer_descriptors.rs	822	1	1	d	P-mzp-cv	no	transform rendered via curie_to_string (MZP-safe); same text for MS terms
+src/buffer_descriptors.rs	850	1	1	c	P-unit-accession-padding	no	unit parse tolerant of accession zero padding
+src/buffer_descriptors.rs	935	2	0	c	C-sorting-rank-none	yes	chunk bound fields carry no sorting_rank
+src/buffer_descriptors.rs	965	3	0	b	B-index-name	unknown	Index-format buffers always display as context index name (base: only Primary priority); low confidence
+src/buffer_descriptors.rs	1005	8	1	b	B-grid-column-name	yes	grid struct column always <array>_grid; one indentation churn line
+src/buffer_descriptors.rs	1135	2	1	c	B-array-index-lenient	no	array index unit optional on read
+src/buffer_descriptors.rs	1147	6	0	c	B-buffer-priority-omit	yes	buffer_priority omitted when None (schema enum has no null); transform_params field (d)
+src/buffer_descriptors.rs	1161	4	1	c	B-array-index-lenient	no	Binary/Utf8 as ASCII, UInt8 as Unknown on read
+src/buffer_descriptors.rs	1185	1	1	b	B-uint64-index	no	UInt64 columns no longer hit todo! panic
+src/buffer_descriptors.rs	1195	2	1	c	B-default-units	yes	serialized entry unit default; transform_params passthrough (d)
+src/buffer_descriptors.rs	1214	6	1	c	B-array-index-lenient	no	unknown/non-standard array accession keeps array_name
+src/buffer_descriptors.rs	1229	6	0	b	B-uint64-index	no	index columns read as UInt64
+src/buffer_descriptors.rs	1242	1	1	d	B-point-grid-transforms	no	mut entry for transform_params
+src/buffer_descriptors.rs	1254	3	1	d	B-point-grid-transforms	no	transform_params passthrough
+src/buffer_descriptors.rs	1282	2	0	d	B-point-grid-transforms	no	transform_params field
+src/buffer_descriptors.rs	1321	1	0	d	B-point-grid-transforms	no	transform_params init
+src/buffer_descriptors.rs	1347	7	0	d	B-point-grid-transforms	no	transform_params from field metadata mzpeak:transform_params
+src/buffer_descriptors.rs	1363	1	0	d	B-point-grid-transforms	no	transform_params init
+src/buffer_descriptors.rs	1388	2	1	b	B-field-name-leaf	no	field_name returned path root, not leaf
+src/buffer_descriptors.rs	1417	1	0	d	C-main-grid-verify	no	legacy_square_root flag on ArrayIndex
+src/buffer_descriptors.rs	1425	8	5	b	B-index-entry-lookup	yes	get() prefers signal column over same-type index column; get_all includes Index; legacy flag init (d)
+src/buffer_descriptors.rs	1471	10	1	c	B-array-processing-refs	yes	with_processing_references for constant per-array processing ids; drops a doc comment (e)
+src/buffer_descriptors.rs	1529	1	0	d	C-main-grid-verify	no	legacy flag init
+src/chunk_series.rs	1	1	0	d	C-main-grid-verify	no	use std::io for decode_main_grid
+src/chunk_series.rs	12	1	1	d	C-ims-chunked	no	Int32Type/Int64Type imports (also used by C-zero-run-typed)
+src/chunk_series.rs	27	2	2	b	C-zero-run-typed	no	import generic zero-run helpers
+src/chunk_series.rs	42	15	0	d	C-ims-chunked	yes	delta_decode_int for integer tof main axis
+src/chunk_series.rs	165	2	3	c	C-sorting-rank-none	yes	chunk transform fields drop sorting_rank
+src/chunk_series.rs	187	1	1	c	C-sorting-rank-none	yes	grid transform field drops sorting_rank
+src/chunk_series.rs	283	2	1	e	C-chunk-bounds-encode	no	doc comment only
+src/chunk_series.rs	293	25	7	b	C-chunk-bounds-encode	yes	single-value chunk end was 0.0 (shared iterator); independent first/last
+src/chunk_series.rs	328	28	15	b	C-chunk-bounds-exact	yes	bounds = decoded endpoints for delta/numpress/grid; numpress null assert and scaling guard
+src/chunk_series.rs	388	12	2	b	C-zero-coordinate-chunk	yes	decode no longer drops real chunk at coordinate 0 (start=end=0); inverted-bounds error log
+src/chunk_series.rs	479	6	0	d	C-ims-chunked	no	Int32 delta decode arm
+src/chunk_series.rs	494	18	22	b	C-numpress-zero-nulls	yes	numpress decode keeps real zeros; zero-as-null fill only interior with model (legacy writers)
+src/chunk_series.rs	656	4	3	d	B-point-grid-transforms	no	no encoder for SqrtMzFromTof/LinearMz
+src/chunk_series.rs	948	87	44	d	C-main-grid-verify	yes	decode_main_grid: model vs stored bounds, converter<=0.18 SCIEX scale recovery; grid_parts_at null-safe (b)
+src/chunk_series.rs	1133	18	1	b	C-secondary-grid-rows	yes	secondary grid column decodes every non-null row, not row 0 only
+src/chunk_series.rs	1175	4	3	d	B-point-grid-transforms	no	no decoder for SqrtMzFromTof/LinearMz
+src/chunk_series.rs	1203	100	0	d	C-ims-chunked	yes	TofMzBoundary/mz_boundary_steps/int32_chunk_delta; signal-array guard (c C-signal-guard)
+src/chunk_series.rs	1319	40	4	d	C-ims-chunked	no	build_with_axis wrapper (main-axis override, tof m/z boundary)
+src/chunk_series.rs	1449	13	21	c	C-bounds-axis-dtype	yes	chunk bounds typed as main axis (Float32/Int32) per spec; chunk_values empty list not null for numpress/grid
+src/chunk_series.rs	1495	1	1	c	C-chunk-values-nonnull	yes	list append(true) for every chunk
+src/chunk_series.rs	1605	2	3	c	C-bounds-axis-dtype	yes	bounds fields keep axis dtype (not forced Float64); chunk_encoding meta drops sorting_rank
+src/chunk_series.rs	1660	0	27	b	C-chunk-encode-fallbacks	yes	main_axis_encode removed (grid w/o model fell back to delta; now basic, see hunk 1955)
+src/chunk_series.rs	1675	1	0	d	C-ims-chunked	no	mz_boundary parameter
+src/chunk_series.rs	1699	28	13	b	C-field-alias	yes	schema aliases over dtype/unit so parallel arrays are not spilled/lost; data_len for empty main axis
+src/chunk_series.rs	1745	4	0	b	C-uneven-arrays	yes	array of different length goes to auxiliary instead of misaligned chunk
+src/chunk_series.rs	1770	1	0	c	C-signal-guard	no	debug guard against spilling signal arrays
+src/chunk_series.rs	1787	27	2	b	C-zero-run-typed	yes	zero-run mask by declared dtype; unsupported type is an error, not unimplemented!
+src/chunk_series.rs	1825	40	11	b	C-null-marking-semantics	yes	null-marking only with drop+nullify, delta m/z or grid; all-zero trace keeps coordinates
+src/chunk_series.rs	1883	61	1	d	C-ims-chunked	yes	ims-chunked TOF path (opt-in --ims-chunked)
+src/chunk_series.rs	1955	41	12	b	C-chunk-encode-fallbacks	yes	singleton numpress->basic; numpress gap reversal->basic; grid without model->basic
+src/chunk_series.rs	2029	1	1	b	C-chunk-encode-fallbacks	yes	stores the encoding actually used
+src/chunk_series.rs	2051	86	0	d	C-main-grid-verify	no	tests legacy grid recovery/fitted sqrt scale; signal classifier tests (c)
+src/chunk_series.rs	2149	114	0	d	C-ims-chunked	no	tests ims-chunked bounds; chunk_end-never-zero and numpress-null tests (b)
+src/chunk_series.rs	2310	1	0	d	C-ims-chunked	no	test call extra None
+src/chunk_series.rs	2331	2	2	c	C-bounds-axis-dtype	no	test expects Float32 bounds
+src/chunk_series.rs	2398	1	0	d	C-ims-chunked	no	test call extra None
+src/chunk_series.rs	2535	1	0	d	C-ims-chunked	no	test call extra None
+src/chunk_series.rs	2588	1	0	d	C-ims-chunked	no	test call extra None
+src/chunk_series.rs	2615	2	2	c	C-bounds-axis-dtype	no	test expects Float32 bounds
+src/chunk_series.rs	2629	1	1	c	C-bounds-axis-dtype	no	test casts f32 bounds
+src/chunk_series.rs	2656	1	0	d	C-ims-chunked	no	test call extra None
+src/chunk_series.rs	2673	2	2	c	C-bounds-axis-dtype	no	test expects Float32 bounds
+src/chunk_series.rs	2754	1	0	d	C-ims-chunked	no	test call extra None
+src/chunk_series.rs	2898	1	0	d	C-ims-chunked	no	test call extra None
+src/param.rs	17	14	0	c	P-processing-id-strings	unknown	accept dictionary/Utf8View/LargeUtf8 processing-id columns (foreign/pyarrow writers)
+src/param.rs	45	138	0	d	P-mzp-cv	yes	MZP CV/curie_to_string/parse_curie (d); also known_unit_from_accession, BTO/NCIT/PRIDE parse (c), dissociation set (c), FAIMS mzdata fix (b)
+src/param.rs	194	1	1	d	P-mzp-cv	yes	opt_curie_serialize via curie_to_string (MZP-safe; MS text unchanged)
+src/param.rs	214	1	3	d	P-mzp-cv	yes	PathOrCURIE serialize via curie_to_string
+src/param.rs	239	3	3	d	P-mzp-cv	unknown	PathOrCURIE parse via parse_curie; unparseable -> None instead of error
+src/param.rs	272	1	1	d	P-mzp-cv	yes	curie_serialize via curie_to_string
+src/param.rs	296	3	3	d	P-mzp-cv	unknown	opt CURIE parse lenient (unknown prefix -> None)
+src/param.rs	327	2	2	d	P-mzp-cv	no	CURIE parse via parse_curie
+src/param.rs	343	274	14	d	P-param-wire-policies	yes	WireMetaParam/LiteralCvParam lossless (c); obsolete-term demotion, current CV names, nativeID format, precursor window bridge (d)
+src/param.rs	683	39	6	b	P-ms-cv-version	yes	MS cv_list version from embedded vocab (min 4.2.18), resolvable URI; base hard-codes 4.1.249
+src/param.rs	773	22	14	b	P-value-json-panics	yes	NaN/Inf, Buffer, nested List no longer panic/unimplemented; IMS URI pinned to commit (c); Unknown->MZP entry not todo! (d)
+src/param.rs	842	19	0	c	P-mandatory-cv-terms	yes	ensure_cv_term helper
+src/param.rs	927	63	3	c	P-scan-settings-wire	yes	targets as objects + legacy bare-list read; key source_file_references (current spec: source_file_ids). Head Target{id} overlaps
+src/param.rs	1008	3	1	c	P-scan-settings-wire	yes	build ScanTarget; head builds Target with index id
+src/param.rs	1030	1	1	a	P-scan-settings-wire	no	identical to head f8cdbd9 line (v.parameters)
+src/param.rs	1054	0	3	d	P-contacts-converter-owned	no	typed FileDescription drops contacts; converter writes contacts JSON itself (filter.rs). Base wrote none
+src/param.rs	1067	122	2	c	P-software-name-rule	yes	software single-name rule (custom software MS:1000799), normalize_legacy_software; filecontent default MS:1000294 (c P-mandatory-cv-terms)
+src/param.rs	1225	32	1	c	P-software-name-rule	yes	Software From adds/completes custom software name
+src/param.rs	1268	1	0	a	P-software-id-key	no	serde software_id: head renames field software_id; alias software_reference for <0.19 archives still needed (c)
+src/param.rs	1285	2	1	e	P-refactor	no	let-binding refactor, no behaviour change
+src/param.rs	1301	0	8	d	P-renumber-moved	unknown	renumber_methods removed; normalize_wire_metadata sorts by order then renumbers 1..n
+src/param.rs	1312	2	4	d	P-renumber-moved	unknown	no renumber in From
+src/param.rs	1364	11	10	e	P-refactor	no	Component From refactor; adds INSTRUMENT_SCAN_SETTINGS_REF const (d P-instrument-scan-settings-ref)
+src/param.rs	1386	9	11	d	P-instrument-scan-settings-ref	yes	scan_settings_reference bridged via mzdata param, skip if None; head writes spec key scan_settings_id; software_id rename superseded by head
+src/param.rs	1412	14	6	d	P-instrument-scan-settings-ref	yes	extract scan settings ref from mzdata param; head sets None; renumber removed
+src/param.rs	1462	1	1	e	P-drop-hash	no	Hash derive dropped (MetaParam no longer Hash)
+src/param.rs	1478	1	0	c	P-run-params	no	run.parameters serde default (legacy runs without it)
+src/param.rs	1504	2	1	b	P-run-params	unknown	run parameters kept when converting to mzdata (new_with_parameters, mzdata 0.68)
+src/param.rs	1523	1	1	b	P-run-params	yes	run parameters kept from mzdata instead of Default
+src/param.rs	1783	2	1	c	P-mzpeaknet-compat	no	column mapping accession optional
+src/param.rs	1795	11	1	c	P-mzpeaknet-compat	no	term_marker null (mzPeak.NET) reads as false
+src/param.rs	2211	14	0	c	P-mzpeaknet-compat	no	test null term_marker
+src/param.rs	2291	4	3	e	P-test-by-name	no	test looks up columns by name (column order differs)
+src/param.rs	2363	231	5	d	P-wire-normalize	yes	normalize_wire_metadata (placeholders, categories, order, legacy keys, cv reconcile) called by writer/base.rs; mzdata bridge consts; MZP test
+examples/grid_enc_error_bruker_tdf.rs	0	0	78	a	EX-upstream-not-vendored	no	upstream example never vendored; restore upstream copy if it builds
+examples/grid_enc_error_check.rs	0	0	120	a	EX-upstream-not-vendored	no	upstream example never vendored; restore upstream copy if it builds

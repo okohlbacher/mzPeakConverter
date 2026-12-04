@@ -1,16 +1,12 @@
 use clap::Parser;
 use mzdata::{
-    self,
-    io::MZReaderType,
-    meta::{DataProcessing, ProcessingMethod, Software},
-    params::Param,
-    prelude::*,
-    spectrum::bindata::BinaryArrayMap3D,
+    self, io::MZReaderType, meta::{ProcessingMethod, Software}, params::Param, prelude::*, spectrum::{ArrayType, bindata::BinaryArrayMap3D},
 };
 use mzpeak_prototyping::{
     archive::make_common_encryption_properties,
     buffer_descriptors::BufferOverrideTable,
     chunk_series::ChunkingStrategy,
+    grid::GridPolicy,
     writer::{AbstractMzPeakWriter, ArrayBufferWriter, MzPeakWriterType},
 };
 use mzpeaks::{CentroidPeak, DeconvolutedPeak};
@@ -19,7 +15,7 @@ use parquet::{
     encryption::encrypt::FileEncryptionProperties,
 };
 use std::{
-    fmt::Debug,
+    fmt::{Debug, Display},
     fs, io,
     panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
@@ -53,7 +49,6 @@ fn main() -> io::Result<()> {
             std::process::exit(1)
         }
     }
-
 }
 
 // ============================================================================
@@ -67,6 +62,10 @@ fn chunk_encoding_parser(method_str: &str) -> Result<ChunkingStrategy, String> {
             "delta" => ChunkingStrategy::Delta { chunk_size },
             "basic" | "plain" => ChunkingStrategy::Basic { chunk_size },
             "numpress" => ChunkingStrategy::NumpressLinear { chunk_size },
+            "grid" => ChunkingStrategy::Grid {
+                chunk_size,
+                grid: None,
+            },
             _ => {
                 log::warn!("Failed to parse {method}, defaulting to delta encoding");
                 ChunkingStrategy::Delta { chunk_size }
@@ -77,6 +76,48 @@ fn chunk_encoding_parser(method_str: &str) -> Result<ChunkingStrategy, String> {
         Ok(ChunkingStrategy::Delta { chunk_size: 50.0 })
     } else {
         Err(format!("Failed to parse {method_str}"))
+    }
+}
+
+/// A [`ChunkingStrategy`] or not.
+///
+/// Because clap::value_parser does not like `Result<Option<T>, _>`.
+#[derive(Debug, Default, Clone)]
+pub enum ChunkingStrategyOrNone {
+    ChunkingStrategy(ChunkingStrategy),
+    #[default]
+    NotChunked,
+}
+
+impl ChunkingStrategyOrNone {
+    pub fn as_opt(&self) -> Option<ChunkingStrategy> {
+        self.clone().into()
+    }
+}
+
+impl From<ChunkingStrategyOrNone> for Option<ChunkingStrategy> {
+    fn from(value: ChunkingStrategyOrNone) -> Self {
+        match value {
+            ChunkingStrategyOrNone::NotChunked => None,
+            ChunkingStrategyOrNone::ChunkingStrategy(value) => Some(value),
+        }
+    }
+}
+
+impl Display for ChunkingStrategyOrNone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(format!("{self:?}").as_str())
+    }
+}
+
+fn encoding_parser_opt(method_str: &str) -> Result<ChunkingStrategyOrNone, String> {
+    if method_str.is_empty() || method_str == "point" {
+        Ok(ChunkingStrategyOrNone::NotChunked)
+    } else {
+        let out = chunk_encoding_parser(method_str)
+            .map(ChunkingStrategyOrNone::ChunkingStrategy)
+            .or(Ok(ChunkingStrategyOrNone::NotChunked));
+        out
     }
 }
 
@@ -221,6 +262,14 @@ You can also specify a chunk size like 'delta:50'. Defaults to 'delta:50'",
 
     #[arg(
         long,
+        help="Whether to use chunked encoding or not for peaks. Defaults to the point layout otherwise. \
+See `--chunked-encoding` for more information",
+        value_parser=encoding_parser_opt
+    )]
+    pub peak_encoding: Option<ChunkingStrategyOrNone>,
+
+    #[arg(
+        long,
         help = "Use the chunked encoding instead of the flat point array layout, valid options are 'delta', 'basic', 'numpress'. \
 You can also specify a chunk size like 'delta:50'. Defaults to 'delta:50'. It will default to `chunked-encoding`",
         value_parser=chunk_encoding_parser,
@@ -251,6 +300,15 @@ You can also specify a chunk size like 'delta:50'. Defaults to 'delta:50'. It wi
     )]
     pub include_time_with_spectrum_data: bool,
 
+    /// Encode the m/z array arrays using a TOF quadratic grid model
+    #[arg(short, long)]
+    pub quadratic_mz_grid: bool,
+
+    /// Enables grid transformation of ion mobility data using either a native
+    /// or linear model
+    #[arg(short = 'G', long)]
+    pub grid_transform_ion_mobility: bool,
+
     /// A secret key to use to AES encrypt all data, preventing it from being read without the given key.
     ///
     /// The key must be 16, 24, or 32 bytes long.
@@ -266,13 +324,44 @@ impl ConvertArgs {
             self.intensity_i32,
             self.ion_mobility_f32,
             self.intensity_slof,
-            false,
+            self.grid_transform_ion_mobility,
         )
         .create_type_overrides(self.chunked_encoding.clone())
     }
 
+    pub fn create_type_overrides_for_peaks(&self) -> BufferOverrideTable {
+        mzpeak_prototyping::writer::ArrayConversionHelper::new(
+            self.mz_f32,
+            self.intensity_f32,
+            self.intensity_i32,
+            self.ion_mobility_f32,
+            self.intensity_slof,
+            self.grid_transform_ion_mobility,
+        )
+        .create_type_overrides(self.peak_encoding.clone().unwrap_or_default().into())
+    }
+
     pub fn chromatogram_chunked_encoding(&self) -> Option<ChunkingStrategy> {
-        self.chromatogram_chunked_encoding.clone().or_else(|| self.chunked_encoding.clone())
+        self.chromatogram_chunked_encoding
+            .clone()
+            .or(self.chunked_encoding.clone())
+    }
+
+    pub fn is_chunked(&self) -> bool {
+        self.chunked_encoding.is_some()
+    }
+
+    pub fn is_grid(&self) -> bool {
+        self.chunked_encoding.as_ref().is_some_and(|e| e.is_grid()) || (self.is_chunked() && self.grid_transform_ion_mobility)
+    }
+
+    pub fn is_peak_chunked(&self) -> bool {
+        self.peak_encoding.as_ref().and_then(|v| v.as_opt()).is_some()
+    }
+
+    pub fn is_peak_grid(&self) -> bool {
+        self.peak_encoding.as_ref().and_then(|v| v.as_opt()).is_some_and(|e| e.is_grid()) ||
+        (self.is_peak_chunked() && self.grid_transform_ion_mobility)
     }
 }
 
@@ -303,6 +392,7 @@ pub fn configure_writer_builder(
         .include_time_with_spectrum_data(args.include_time_with_spectrum_data)
         .shuffle_mz(args.shuffle_mz)
         .chunked_encoding(args.chunked_encoding.clone())
+        .peaks_chunked_encoding(args.peak_encoding.clone().unwrap_or_default().into())
         .chromatogram_chunked_encoding(args.chromatogram_chunked_encoding())
         .null_zeros(args.null_zeros)
         .write_batch_size(args.write_batch_size.map(usize::from))
@@ -334,17 +424,17 @@ pub fn add_processing_metadata(writer: &mut MzPeakWriterType<fs::File>) {
             "mzpeak_prototyping_convert",
         )],
     ));
-    writer.data_processings_mut().push(DataProcessing {
-        id: "mzpeak_conversion1".to_string(),
-        methods: vec![ProcessingMethod {
-            order: 1,
+    for method in writer.data_processings_mut() {
+        let order = method.highest_order() + 1;
+        method.push(ProcessingMethod {
+            order,
             software_reference: "mzpeak_prototyping_convert1".to_string(),
             params: vec![Param::new_key_value(
                 "conversion options",
                 std::env::args().skip(1).collect::<Vec<String>>().join(" "),
             )],
-        }],
-    });
+        });
+    }
 }
 
 pub fn convert_file(input_path: &Path, output_path: &Path, args: &ConvertArgs) -> io::Result<()> {
@@ -371,6 +461,10 @@ pub fn convert_from_reader<R: io::Read + io::Seek + Send + 'static>(
     output_path: &Path,
     args: &ConvertArgs,
 ) -> io::Result<()> {
+    if let MZReaderType::BrukerTDF(reader) = &mut reader {
+        reader.set_consolidate_peaks(false);
+        reader.set_export_models_as_params(true);
+    }
     let n = reader.len();
     let n_chroma = reader.count_chromatograms();
     log::debug!("{n} spectra and {n_chroma} chromatograms found");
@@ -382,7 +476,6 @@ pub fn convert_from_reader<R: io::Read + io::Seek + Send + 'static>(
 
     let handle = fs::File::create(output_path)?;
     let mut builder = configure_writer_builder(args);
-
     if let Some(encryption_key) = args.encrypt.as_ref() {
         match encryption_key.as_bytes().len() {
             16 | 24 | 32 => {}
@@ -399,22 +492,83 @@ pub fn convert_from_reader<R: io::Read + io::Seek + Send + 'static>(
                 .with_aad_prefix_storage(true)
                 .build()
                 .unwrap();
-            log::debug!("key {:?}", encryption_props.footer_key());
-            log::debug!("key metadata {:?}", encryption_props.footer_key_metadata());
+        log::debug!("key {:?}", encryption_props.footer_key());
+        log::debug!("key metadata {:?}", encryption_props.footer_key_metadata());
         let encryptor = make_common_encryption_properties(encryption_props.clone());
         builder = builder.encryption_properties(encryptor);
     }
 
     // Apply all the data type conversion rules generated from the user input
     for (from, to) in overrides.iter() {
-        builder = builder.add_spectrum_array_override(from.clone(), to.clone());
-        builder = builder.add_chromatogram_array_override(from.clone(), to.clone());
+        builder = builder.add_spectrum_array_mapping(from.clone(), to.clone());
+        builder = builder.add_chromatogram_array_mapping(from.clone(), to.clone());
     }
 
-    // If we are storing peaks too, configure the extra builder.
-    if args.write_peaks_and_profiles {
-        log::debug!("Sampling peak array types");
-        builder = builder.sample_array_types_for_peaks_from_spectrum_source(&mut reader);
+    for (from, to) in args.create_type_overrides_for_peaks() {
+        builder = builder.add_spectrum_peak_array_mapping(from, to);
+    }
+
+    // Read the array types before using them to configure the grid policies so we can then build
+    // correct schema data types.
+    let spectrum_array_types = builder.check_spectrum_array_types(&mut reader);
+    log::debug!("Collected {spectrum_array_types:?} ahead of grid configuration");
+
+    let mut grid_policies = Vec::new();
+    if args.chunked_encoding.as_ref().is_some_and(|g| g.is_grid())
+    {
+        grid_policies.push(if args.quadratic_mz_grid {
+            (
+                ArrayType::MZArray,
+                GridPolicy::quadratic(ArrayType::MZArray, Some(Tolerance::Da(1e-6))),
+            )
+        } else {
+            (
+                ArrayType::MZArray,
+                GridPolicy::linear(ArrayType::MZArray, Some(Tolerance::Da(1e-6))),
+            )
+        });
+    }
+
+    if args.grid_transform_ion_mobility {
+        for tp in spectrum_array_types.iter() {
+            if tp.is_ion_mobility() {
+                grid_policies.push((tp.clone(), GridPolicy::linear(tp.clone(), Some(Tolerance::Da(1e-6)))));
+            }
+        }
+    }
+    if args.is_grid() {
+        log::debug!("Setting spectrum grid policies");
+        builder = builder.add_grid_policies(grid_policies.into_iter().collect());
+    }
+
+    grid_policies = Vec::new();
+    if args.peak_encoding.as_ref().and_then(|v| v.as_opt()).is_some_and(|g| g.is_grid())
+    {
+
+        grid_policies.push(if args.quadratic_mz_grid {
+            (
+                ArrayType::MZArray,
+                GridPolicy::quadratic(ArrayType::MZArray, Some(Tolerance::Da(1e-6))),
+            )
+        } else {
+            (
+                ArrayType::MZArray,
+                GridPolicy::linear(ArrayType::MZArray, Some(Tolerance::Da(1e-6))),
+            )
+        });
+    }
+
+    if args.grid_transform_ion_mobility {
+        for tp in spectrum_array_types.iter() {
+            if tp.is_ion_mobility() {
+                log::debug!("Collecting grids for {tp:?}");
+                grid_policies.push((tp.clone(), GridPolicy::linear(tp.clone(), Some(Tolerance::Da(1e-6)))));
+            }
+        }
+    }
+
+    if args.is_peak_grid() {
+        builder = builder.add_peak_grid_policies(grid_policies.into_iter().collect());
     }
 
     builder = builder
@@ -430,9 +584,11 @@ pub fn convert_from_reader<R: io::Read + io::Seek + Send + 'static>(
     // Imaging has a few specialist cvParams that we want to promote to columns all of the time
     if matches!(reader, MZReaderType::IMzML(_)) {
         log::info!("Input is imzML, adding imaging column presets");
-        writer.spectrum_entry_buffer_mut()
+        writer
+            .spectrum_entry_buffer_mut()
             .add_imaging_position_visitors();
     }
+
 
     writer.copy_metadata_from(&reader);
     add_processing_metadata(&mut writer);
@@ -445,10 +601,7 @@ pub fn convert_from_reader<R: io::Read + io::Seek + Send + 'static>(
     // Read entries out of the input file in another thread
     let read_handle = thread::spawn(move || {
         let result = panic::catch_unwind(AssertUnwindSafe(|| {
-            // Disable old behavior of flattening 3D spectra removing the ion mobility dimension
-            if let MZReaderType::BrukerTDF(tdfspectrum_reader_type) = &mut reader {
-                tdfspectrum_reader_type.set_consolidate_peaks(false);
-            }
+
             // Loop over the spectra in the file and send them to be written
             for mut entry in reader.iter() {
                 // Make sure that if there's ion mobility that the spectrum is sorted by m/z
@@ -495,13 +648,25 @@ pub fn convert_from_reader<R: io::Read + io::Seek + Send + 'static>(
             for (i, (spectrum, chromatogram)) in recv.into_iter().enumerate() {
                 if i % 5000 == 0 {
                     let dp = writer.spectrum_data_buffer_mut().point_count();
-                    let pk = writer.spectrum_peak_writer().map(|v| v.point_count()).unwrap_or_default();
-                    log::info!("Writing batch {i} ({:0.2}%), wrote {dp} MS points and {pk} MS peaks", i as f64 / n as f64 * 100.0);
+                    let pk = writer
+                        .spectrum_peak_writer()
+                        .map(|v| v.point_count())
+                        .unwrap_or_default();
+                    log::info!(
+                        "Writing batch {i} ({:0.2}%), wrote {dp} MS points and {pk} MS peaks",
+                        i as f64 / n as f64 * 100.0
+                    );
                 }
                 if i % 10 == 0 {
                     let dp = writer.spectrum_data_buffer_mut().point_count();
-                    let pk = writer.spectrum_peak_writer().map(|v| v.point_count()).unwrap_or_default();
-                    log::debug!("Writing batch {i} ({:0.2}%), wrote {dp} MS points and {pk} MS peaks", i as f64 / n as f64 * 100.0);
+                    let pk = writer
+                        .spectrum_peak_writer()
+                        .map(|v| v.point_count())
+                        .unwrap_or_default();
+                    log::debug!(
+                        "Writing batch {i} ({:0.2}%), wrote {dp} MS points and {pk} MS peaks",
+                        i as f64 / n as f64 * 100.0
+                    );
                 }
                 if let Some(spectrum) = spectrum {
                     writer.write_spectrum(&spectrum)?;
@@ -528,16 +693,4 @@ pub fn convert_from_reader<R: io::Read + io::Seek + Send + 'static>(
         return Err(io::Error::other("Writer thread failed"));
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod test {
-    // use super::*;
-
-    // #[test]
-    // fn test_chunked() -> io::Result<()> {
-    //     env_logger::init();
-    //     let args = ConvertCli::parse_from("-p -c -y -z -u small.mzML -o small.chunked.mzpeak".split(" "));
-    //     run_convert(&args.filename, args.convert_args)
-    // }
 }

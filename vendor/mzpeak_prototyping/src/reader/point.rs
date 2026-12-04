@@ -958,10 +958,8 @@ mod async_impl {
                 .build()?;
 
             let mut bin_map = HashMap::new();
-            for v in array_indices.iter() {
-                if v.buffer_format != BufferFormat::Index {
-                    bin_map.insert(&v.name, v.as_buffer_name().as_data_array(1024));
-                }
+            for v in array_indices.iter_non_index_arrays() {
+                bin_map.insert(&v.name, v.as_buffer_name().as_data_array(1024));
             }
 
             let mut batches = Vec::new();
@@ -1458,10 +1456,8 @@ mod sync_impl {
                 .build()?;
 
             let mut bin_map = HashMap::new();
-            for v in array_indices.iter() {
-                if v.buffer_format != BufferFormat::Index {
-                    bin_map.insert(&v.name, v.as_buffer_name().as_data_array(1024));
-                }
+            for v in array_indices.iter_non_index_arrays() {
+                bin_map.insert(&v.name, v.as_buffer_name().as_data_array(1024));
             }
 
             let batches: Vec<_> = reader.flatten().collect();

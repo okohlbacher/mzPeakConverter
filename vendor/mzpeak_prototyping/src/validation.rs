@@ -267,7 +267,7 @@ mod verify {
         IncorrectContentType(const_oid::ObjectIdentifier),
         #[error("No signer found")]
         MissingSigner,
-        #[error("No issuing certificate found")]
+        #[error("No issueing certificate found")]
         MissingCertificate,
         #[error("No signing attributes found")]
         MissingSignedAttributes,

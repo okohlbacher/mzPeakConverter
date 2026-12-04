@@ -1,0 +1,198 @@
+file	hunk_start_line_in_ours	added	removed	category	change_id	output_affecting(yes/no/unknown)	note
+src/reader.rs	1	1	0	b	R-optional-facets	no	Cow import for load_all_chromatogram_metadata return type change
+src/reader.rs	21	1	1	c	R-processing-refs	yes	SignalContinuity import used to pick profile vs peak array index in restore_processing_references
+src/reader.rs	122	2	1	c	R-meta-prefetch	no	adds spectrum_metadata_prefetch map; chromatogram cache Arc<Vec> -> Vec (field reorder)
+src/reader.rs	136	5	16	d	R-no-synth-chrom	yes	ChromatogramSource no longer synthesizes TIC/BPC; seam: converter calls inherent get_chromatogram/len (main.rs:3731,7912), small
+src/reader.rs	157	1	1	d	R-no-synth-chrom	yes	count_chromatograms default 2->0 when facet absent (no surrogate TIC/BPC)
+src/reader.rs	216	10	6	b	R-by-id-delegate	no	get_spectrum_by_id returned empty arrays for centroid-only archives; delegates to by-index path (converter uses it in tests only)
+src/reader.rs	348	2	1	c	R-meta-prefetch	no	constructor init of prefetch map / cache field order
+src/reader.rs	359	8	12	e	R-fmt	no	rustfmt-style reflow of auxiliary-count loading, identical semantics
+src/reader.rs	428	1	2	b	R-optional-facets	no	drop .map(Arc::new): load_all_spectrum_metadata_impl now returns Arc via facet trait
+src/reader.rs	439	6	7	b	R-optional-facets	yes	missing chromatogram metadata facet -> Ok(None) instead of error; API now returns Cow
+src/reader.rs	518	23	0	d	R-point-grid	yes	per-spectrum tof_c0/tof_c1 sqrt-grid m/z reconstruction on get_spectrum_arrays (legacy converter point-grid archives)
+src/reader.rs	564	11	17	b	R-aux-arrays	yes	auxiliary arrays were dropped for chunked spectra; point path now errors instead of silently swallowing aux failure
+src/reader.rs	654	2	1	b	R-propagate-errors	no	reader.flatten() silently dropped Parquet decode errors; now propagated
+src/reader.rs	708	1	0	d	R-point-grid	no	extract_signal loads per-spectrum grid coefficients for range queries (query path only)
+src/reader.rs	1087	58	0	c	R-peak-arrays	yes	pub get_spectrum_peak_arrays_for (used by mz_cut.rs/main.rs) + params passthrough; embeds d per-spectrum grid gating
+src/reader.rs	1160	15	4	b	R-chunked-peaks	yes	chunked peaks facet hit point-only cache fast path and decoded empty; dispatch to chunk reader first
+src/reader.rs	1201	29	16	c	R-peak-arrays	yes	peak path returns arrays (get_peak_list_for removed), adds aux arrays; embeds d per-spectrum grid fixup
+src/reader.rs	1269	1	0	d	R-point-grid	no	query_peaks loads grid coefficients (range query path)
+src/reader.rs	1441	116	68	c	R-spectrum-products	yes	spectrum_products() reader for Draft 6 products facet; also prefetch API and get_spectrum_metadata via facet (dedupe)
+src/reader.rs	1571	4	3	b	R-optional-facets	yes	get_chromatogram_metadata returns None when facet absent
+src/reader.rs	1588	6	3	b	R-aux-arrays	yes	chromatogram chunk path now appends auxiliary arrays
+src/reader.rs	1675	3	1	b	R-propagate-errors	no	flatten() -> propagate batch errors
+src/reader.rs	1760	34	0	d	R-point-grid	no	ensure_grid_coefficients: tof_c0/c1 table for grid range queries
+src/reader.rs	1813	2	1	b	R-propagate-errors	no	flatten() -> propagate batch errors
+src/reader.rs	1828	6	68	b	R-optional-facets	yes	load_all_spectrum_metadata_impl via facet trait (optional scans/precursors/ions; empty when no facet); dedupes base copy
+src/reader.rs	1863	32	18	b	R-optional-facets	yes	chromatogram precursor/selected-ion facets optional; adds Draft 6 chromatogram products (c R-chrom-products); errors propagated
+src/reader.rs	1921	14	4	c	R-try-get-spectrum	yes	try_get_spectrum surfaces signal decode errors (main.rs export uses it) instead of silent None
+src/reader.rs	1942	53	17	c	R-peak-arrays	yes	keep parallel peak arrays (aux/ASCII/numeric annotations/processing) as RawData; has_entry guards (b); rustfmt commas
+src/reader.rs	2034	21	1	d	R-point-grid	yes	get_spectrum per-spectrum grid m/z fixup; also restore_processing_references call (c R-processing-refs)
+src/reader.rs	2083	1	1	b	R-optional-facets	yes	wavelength spectrum: skip data read when facet absent
+src/reader.rs	2091	1	0	c	R-processing-refs	yes	restore array data_processing references on wavelength spectra
+src/reader.rs	2113	1	1	b	R-optional-facets	yes	chromatogram: skip data read when data facet absent
+src/reader.rs	2121	5	8	c	R-processing-refs	yes	restore processing refs on chromatogram; get_chromatogram_by_id reflow + has_entry guard
+src/reader.rs	2138	1	0	c	R-processing-refs	yes	restore processing refs on chromatogram by id
+src/reader.rs	2181	2	1	b	R-propagate-errors	no	flatten() -> propagate batch errors (encoded TIC)
+src/reader.rs	2241	2	1	b	R-propagate-errors	no	flatten() -> propagate batch errors (encoded BPC)
+src/reader.rs	2284	28	14	b	R-aux-arrays	yes	optional_facet helper; aux arrays read by column name, per-row lists, no panic, errors propagated
+src/reader.rs	2323	9	5	b	R-aux-arrays	yes	aux predicate projects only index and finds it by name (was column(0) of index+aux projection)
+src/reader.rs	2346	1	4	b	R-aux-arrays	yes	follows load_auxiliary_arrays_from returning Result
+src/reader.rs	2417	12	5	c	R-meta-prefetch	no	facet get_metadata -> load_metadata_matching(range,predicate); drops facet cache shortcut
+src/reader.rs	2444	2	2	c	R-meta-prefetch	no	scans: prepare_rows_between/prepare_predicate_matching
+src/reader.rs	2459	2	2	c	R-meta-prefetch	no	precursors: prepare_rows_between/prepare_predicate_matching
+src/reader.rs	2475	2	2	c	R-meta-prefetch	no	selected ions: prepare_rows_between/prepare_predicate_matching
+src/reader.rs	2488	1	2	c	R-meta-prefetch	no	return all decoded descriptions in range
+src/reader.rs	2507	44	34	b	R-facet-load-all-readers	yes	upstream load_all_metadata read scans/precursors/ions from metadata_reader(); use the right facet readers, optional
+src/reader.rs	2592	6	3	b	R-aux-arrays	yes	generic facet chunk path appends auxiliary arrays
+src/reader.rs	2796	1	1	b	R-optional-facets	no	wavelength data_reader unwrap() panic -> NotFound error
+src/reader.rs	2890	1	5	b	R-optional-facets	yes	has_facet checks spectrum metadata entry, not any spectrum entry
+src/reader.rs	2941	3	3	b	R-optional-facets	yes	scans/precursors/selected-ion facets optional (NotFound -> None)
+src/reader.rs	3313	2	2	b	R-null-marked-query	no	test expectation: null-marked point query now returns reconstructed flanks (689 vs 563)
+src/reader.rs	3441	109	0	c	R-spectrum-products	yes	SpectrumProduct/ProductParameter types; also restore_processing_references fn (c R-processing-refs)
+src/reader/visitor.rs	1	162	18	e	R-visitor-split	yes	ParameterVisitor/MzSpectrumVisitor kept inline; embeds null-safe params+null rows (b), LiteralCvParam (d R-literal-cv), unit series(ArrayRef) (b)
+src/reader/visitor.rs	213	0	7	e	R-visitor-split	no	MzSpectrumVisitor struct relocated (pure move)
+src/reader/visitor.rs	314	4	0	b	R-null-polarity	yes	null polarity -> Unknown (value slot under null was read)
+src/reader/visitor.rs	335	21	14	c	R-unmapped-terms	yes	unfamiliar continuity/spectrum-type terms kept as params (no todo! panic), MS-namespace check; Int16 polarity + dup Int32 fix (b)
+src/reader/visitor.rs	603	2	2	c	R-draft6-column-names	yes	skip MS:1003821/counts columns; drops MS:1003820 skip (upstream compat)
+src/reader/visitor.rs	616	3	3	c	R-draft6-column-names	yes	Draft 6 names polynomial_delta_coordinate_interpolation, scan_polarity, spectrum_representation; drops coordinate_spacing_model
+src/reader/visitor.rs	628	1	1	e	R-fmt	no	trailing comma removed
+src/reader/visitor.rs	640	1	1	c	R-processing-refs	yes	data_processing_id read into mzdata ENTITY_PROCESSING_PARAM instead of ignored
+src/reader/visitor.rs	658	863	0	e	R-visitor-split	yes	upstream curie_array_visitor/hierarchical/generic kept inline; embeds MZP parse_curie (d), unmapped terms, scalar mobility, promoted params, nested params
+src/reader/visitor.rs	1538	0	1	e	R-visitor-split	no	lacks upstream d094bc2 TODO comment
+src/reader/visitor.rs	1688	14	5	c	R-scan-time-units	yes	scan start time per-row unit; unstated time -> NaN not 0
+src/reader/visitor.rs	1721	2	1	c	R-scan-time-units	yes	null start time NaN; per-row unit scaling
+src/reader/visitor.rs	1868	3	85	b	R-scalar-mobility	yes	scan visit_ion_mobility (todo! on unknown types) removed for generic visit_scalar_mobility
+src/reader/visitor.rs	1929	2	8	c	R-scan-time-units	yes	scan start time unit via extract_unit (base todo!() on path units)
+src/reader/visitor.rs	1950	4	2	c	R-scan-time-units	yes	unnamed scan_start_time unit unknown; ion_injection_time alias (Draft 6)
+src/reader/visitor.rs	1974	1	2	b	R-scalar-mobility	yes	visit_scalar_mobility call; lacks upstream TODO comment
+src/reader/visitor.rs	1998	0	25	e	R-visitor-split	no	upstream 02f49d9 SubGroupVisitor impls not taken
+src/reader/visitor.rs	2017	15	0	c	R-precursor-ms-level	yes	precursor ms_level column -> ms level userParam on isolation window
+src/reader/visitor.rs	2077	0	32	e	R-visitor-split	yes	upstream 02f49d9 visit_isolation_window_parameters not taken (upstream adds window params, duplicated)
+src/reader/visitor.rs	2125	59	54	d	R-precursor-mobility-window	yes	mobility-window params moved to activation as converter userParams; omits upstream subgroup window params
+src/reader/visitor.rs	2198	96	64	b	R-activation-columns	yes	dissociation_method/collision_energy columns read (name fallback, method first); upstream 02f49d9 now reads mapped columns
+src/reader/visitor.rs	2316	0	1	e	R-fmt	no	blank line removed
+src/reader/visitor.rs	2342	3	0	c	R-precursor-ms-level	yes	dispatch ms_level column
+src/reader/visitor.rs	2353	45	3	b	R-precursor-join	yes	SelectedIonMetadata wrapper carrying owner hint
+src/reader/visitor.rs	2412	2	2	b	R-precursor-join	yes	visitor over SelectedIonMetadata
+src/reader/visitor.rs	2472	3	1	d	R-zero-intensity	yes	explicit 0 intensity stored as -0.0 so mzdata projection keeps it (converter export hack)
+src/reader/visitor.rs	2528	0	84	b	R-scalar-mobility	yes	selected-ion visit_ion_mobility (todo! on unknown types) removed for generic visitor
+src/reader/visitor.rs	2558	12	1	d	R-precursor-owner-hint	yes	converter-private precursor ordinal column -> owner hint; selected_ion_index skipped
+src/reader/visitor.rs	2578	1	1	b	R-promoted-params	yes	unknown-accession selected-ion column read as param instead of panic
+src/reader/visitor.rs	2588	1	2	c	R-draft6-column-names	yes	peak_intensity alias; selected_ion_index handled earlier
+src/reader/visitor.rs	2600	1	1	b	R-scalar-mobility	yes	selected ions use visit_scalar_mobility
+src/reader/visitor.rs	2688	8	0	b	R-null-polarity	yes	null chromatogram polarity -> Unknown
+src/reader/visitor.rs	2713	23	19	c	R-unmapped-terms	yes	chromatogram type: SIM/SRM mode terms, unfamiliar kept as param; Int16; index/id by name (b R-chrom-keys-by-name)
+src/reader/visitor.rs	2771	1	1	c	R-processing-refs	yes	chromatogram data_processing_id read
+src/reader/visitor.rs	2787	32	6	b	R-aux-arrays	yes	aux arrays: unsupported flag; data from list<i32>/binary, null rows
+src/reader/visitor.rs	2832	8	7	b	R-aux-arrays	yes	aux name: no unwrap on missing/unknown accession
+src/reader/visitor.rs	2847	12	3	b	R-aux-arrays	yes	unsupported aux dtype skipped instead of unwrap panic
+src/reader/visitor.rs	2866	15	5	b	R-aux-arrays	yes	unsupported aux compression skipped instead of unwrap panic
+src/reader/visitor.rs	2889	36	18	b	R-aux-arrays	yes	aux params/processing id accept list<i32>/utf8; null aux structs filtered
+src/reader/visitor.rs	2965	266	2	b	R-aux-arrays	yes	drop unsupported aux arrays; base64 compressed payloads for mzdata; +~250 lines tests (mobility/promoted/terms/scan units)
+src/reader/chunk.rs	145	1	1	b	R-chunk-signal-arrays	yes	empty spectrum map no longer gets bound/encoding/transform entries as spurious arrays
+src/reader/chunk.rs	224	1	1	e	R-fmt	no	Index arm merged with Point arm (moved from below), same behaviour
+src/reader/chunk.rs	238	0	1	e	R-fmt	no	removed Index arm (merged above)
+src/reader/chunk.rs	286	11	2	b	R-chunk-bounds-by-name	no	range predicate took bounds by position; projection yields file order; resolve by name
+src/reader/chunk.rs	333	13	0	d	R-point-grid	no	range query: no m/z pushdown on tof_chunk grid axis; GridEncoding bound margin (2d14580)
+src/reader/chunk.rs	513	38	4	b	R-chunk-null-bounds	yes	null-preserving bounds (single-point chunk at 0 dropped); Int32 bounds; chunk_column_role/chunk_signal helpers (c R-chunk-column-roles)
+src/reader/chunk.rs	662	14	3	c	R-ascii-arrays	yes	skip unsupported/unknown secondary arrays instead of panic; also carries column unit onto array (b R-chunk-array-unit)
+src/reader/chunk.rs	714	5	0	d	R-point-grid	yes	reconstruct m/z from 0.12.x ims-chunked tof main axis
+src/reader/chunk.rs	750	2	2	c	R-ascii-arrays	yes	unpack_secondary_arrays returns supported flag
+src/reader/chunk.rs	779	8	0	c	R-ascii-arrays	yes	ASCII secondary arrays via append_ascii
+src/reader/chunk.rs	815	4	6	c	R-ascii-arrays	yes	unsupported secondary dtype warns and skips instead of todo!/panic
+src/reader/chunk.rs	841	4	3	a	R-null-struct-rows	yes	null grid struct rows -> None; identical to upstream f8cdbd9 make_axis_sequence fix (view_rows.is_null)
+src/reader/chunk.rs	856	33	51	c	R-chunk-column-roles	yes	resolve chunk column roles via array index (name only as legacy fallback); decode_batch returns io::Result
+src/reader/chunk.rs	915	4	0	b	R-chunk-null-bounds	yes	skip chunk rows with null bounds explicitly
+src/reader/chunk.rs	959	7	6	b	R-grid-decode-validate	yes	decode_main_grid validates model vs bounds, errors not panics; legacy_square_root correction (d R-legacy-grid-producer)
+src/reader/chunk.rs	976	14	1	b	R-chunk-single-point	yes	empty placeholder uses main-axis dtype (Int32 tof panicked); missing grid payload is an error
+src/reader/chunk.rs	1002	1	1	b	R-chunk-single-point	yes	DELTA single-point placeholder uses main-axis dtype
+src/reader/chunk.rs	1012	2	0	e	R-fmt	no	comment only
+src/reader/chunk.rs	1078	5	7	a	R-null-struct-rows	no	scan decoder null grid struct rows; identical to upstream f8cdbd9 second site; panic! reflow (e)
+src/reader/chunk.rs	1105	26	43	c	R-chunk-column-roles	no	scan decoder: column roles via array index (range query path)
+src/reader/chunk.rs	1155	2	0	b	R-chunk-null-bounds	no	scan decoder skips null-bound rows (range query path)
+src/reader/chunk.rs	1217	8	12	b	R-grid-decode-validate	no	scan decoder grid via decode_main_grid with entity context; removes stray eprintln!
+src/reader/chunk.rs	1234	37	26	b	R-chunk-single-point	no	scan decoder: single-point chunk point attributed to its entity (length mismatch) + dtype fix
+src/reader/chunk.rs	1298	36	9	d	R-point-grid	no	scan output: tof grid axis -> m/z; widen list->large_list (c R-list-widen); secondary grid struct decode
+src/reader/chunk.rs	1403	8	1	b	R-grid-secondary-name	no	decoded secondary grid column emitted under array name/float type, not struct column
+src/reader/chunk.rs	1508	6	1	d	R-legacy-grid-producer	no	no m/z pushdown on legacy-square-root archives (range query)
+src/reader/chunk.rs	1540	1	1	b	R-propagate-errors	yes	decode_batch errors propagated
+src/reader/chunk.rs	1566	6	2	b	R-propagate-errors	yes	flatten() -> propagate batch errors; empty map via chunk_signal (b R-chunk-signal-arrays)
+src/reader/chunk.rs	1615	6	1	d	R-legacy-grid-producer	no	async twin of legacy pushdown suppression (async not built)
+src/reader/chunk.rs	1663	2	2	b	R-propagate-errors	no	async decode_batch error + chunk_signal (async not built)
+src/reader/chunk.rs	1743	11	0	c	R-list-widen	no	widen_list helper: Draft 6 list == large_list (scan path)
+src/reader/index.rs	314	43	26	b	R-page-index-missing	yes	missing column/offset index per row group: fall back to row-group statistics instead of empty index/panic (third-party files)
+src/reader/index.rs	594	22	16	b	R-range-overlap-mask	no	start/end page masks intersected row-wise; positional page pairing skipped matching rows
+src/reader/index.rs	720	11	8	b	R-axis-by-role	no	m/z page index from ArrayIndex::get(MZArray), not last m/z-typed entry
+src/reader/index.rs	861	14	13	b	R-chunk-mz-bounds-index	no	chunk m/z bounds index read from ChunkBoundsStart/End entries; old path named no column
+src/reader/index.rs	1018	7	9	b	R-axis-by-role	no	chromatogram time index via get(TimeArray)
+src/reader/index.rs	1392	4	6	b	R-axis-by-role	no	wavelength index via get(WavelengthArray)
+src/reader/index.rs	1490	6	3	b	R-wavelength-index	yes	wavelength facet uses wavelength_spectrum_index column and wavelength (not time) bounds
+src/reader/index.rs	1646	1	0	e	R-dead-field	no	unused pub peak_point_index field (since v0.1.0, never read)
+src/reader/index.rs	1859	11	0	b	R-wavelength-scans	yes	index wavelength scans facet source_index so wavelength spectra get their scans
+src/reader/metadata.rs	2	1	1	b	R-precursor-join	yes	imports OnceLock/atomics for association warnings and sparse id map
+src/reader/metadata.rs	13	1	1	b	R-precursor-join	yes	import SelectedIonMetadata
+src/reader/metadata.rs	26	1	1	b	R-precursor-join	yes	drop SelectedIon import
+src/reader/metadata.rs	44	13	0	b	R-precursor-join	yes	PrecursorAssociationWarnings + default id_for_index trait method (c R-precursor-native-id)
+src/reader/metadata.rs	71	2	0	c	R-precursor-native-id	yes	fields: sparse_id_ordinals, precursor_association_warnings
+src/reader/metadata.rs	82	4	0	d	R-point-grid	no	grid_coefficients field for grid range queries
+src/reader/metadata.rs	97	17	0	c	R-precursor-native-id	yes	id_for_index with sparse-index fallback; warnings accessor
+src/reader/metadata.rs	152	2	0	c	R-precursor-native-id	yes	constructor init
+src/reader/metadata.rs	163	1	0	d	R-point-grid	no	grid_coefficients init
+src/reader/metadata.rs	222	1	0	c	R-chrom-products	yes	product_metadata_map field
+src/reader/metadata.rs	241	1	0	c	R-chrom-products	yes	product_metadata_map init
+src/reader/metadata.rs	280	3	1	c	R-pub-accessors	no	ReaderMetadata.spectra made pub (converter reads facet counts)
+src/reader/metadata.rs	304	18	0	d	R-legacy-grid-producer	yes	detect historical mzpeak-convert sqrt-grid producer from index metadata; flags array indices
+src/reader/metadata.rs	348	1	4	e	R-fmt	no	one-line reflow of peak_array_indices
+src/reader/metadata.rs	384	14	8	b	R-propagate-errors	no	build_id_index propagates batch errors; clear error for pre-0.7.0 packed layout instead of unwrap panic
+src/reader/metadata.rs	563	3	1	c	R-chrom-products	yes	DataKind::Products mapping stored instead of todo!() panic
+src/reader/metadata.rs	661	10	0	b	R-wavelength-scans	yes	visit_wavelength_spectrum_metadata_scans_reader
+src/reader/metadata.rs	724	16	12	b	R-optional-facets	yes	spectrum metadata/scans/precursors/ions/data facets optional when loading indices
+src/reader/metadata.rs	780	5	2	b	R-wavelength-scans	yes	index wavelength scans facet; id_index assignment moved into optional block
+src/reader/metadata.rs	793	2	1	d	R-legacy-grid-producer	yes	call set_legacy_grid_producer
+src/reader/metadata.rs	862	25	15	c	R-meta-prefetch	no	prepare_rows_between (range row selection); single-index variant async-only
+src/reader/metadata.rs	907	10	0	c	R-meta-prefetch	no	prepare_predicate_matching
+src/reader/metadata.rs	928	1	1	c	R-meta-prefetch	no	predicate uses matcher closure
+src/reader/metadata.rs	942	1	1	b	R-precursor-join	yes	selected ions carry SelectedIonMetadata (owner hint)
+src/reader/metadata.rs	1001	1	1	b	R-precursor-join	yes	selected ions carry SelectedIonMetadata
+src/reader/metadata.rs	1202	2	1	b	R-precursor-join	yes	assembler gets warning sink
+src/reader/metadata.rs	1213	8	3	b	R-precursor-order	yes	precursors in row order (upstream reversed deliberately); fill precursor_id from parent key (c R-precursor-native-id)
+src/reader/metadata.rs	1244	145	70	b	R-precursor-join	yes	join ions to precursors by (source,parent) with positional/owner fallback, warnings; replaces sorted scan; tests
+src/reader/metadata.rs	1443	3	1	c	R-chrom-products	yes	chromatogram decoder products vec; SelectedIonMetadata type
+src/reader/metadata.rs	1455	1	0	c	R-chrom-products	yes	products init
+src/reader/metadata.rs	1473	8	3	b	R-chrom-precursor-mapping	yes	chromatogram precursor visitor gets its facet mapping; selected ions used spectra mapping
+src/reader/metadata.rs	1550	10	0	c	R-chrom-products	yes	decode_batch_product for chromatogram SRM products
+src/reader/metadata.rs	1609	9	3	c	R-chrom-products	yes	attach products; precursor row order (b R-precursor-order); warnings
+src/reader/metadata.rs	1739	4	2	b	R-null-zip	no	time index: zip before flatten (nulls misaligned value/time pairs)
+src/reader/metadata.rs	1806	8	5	b	R-null-zip	no	selected-ion m/z index: zip before flatten
+src/reader/metadata.rs	1912	3	5	b	R-sparse-index	yes	count tables grow for sparse spectrum indices (filtered rewrites) instead of panic
+src/reader/metadata.rs	1978	4	3	b	R-sparse-index	yes	resize never shrinks
+src/reader/metadata.rs	2003	14	7	c	R-draft6-column-names	yes	spacing-model/count columns by Draft 6 + legacy names; drops upstream MS:1003820 fallback (restore it)
+src/reader/metadata.rs	2056	6	0	b	R-sparse-index	yes	resize to max index per batch
+src/reader/metadata.rs	2130	1	2	e	R-fmt	no	reflow
+src/reader/object_store_async.rs	192	5	0	b	R-wavelength-scans	no	async twin: index wavelength scans facet (async not built by converter)
+src/reader/object_store_async.rs	208	2	1	d	R-legacy-grid-producer	no	async twin of set_legacy_grid_producer
+src/reader/object_store_async.rs	236	0	1	b	R-chunked-peaks	no	drop point-only async peak cache field
+src/reader/object_store_async.rs	368	0	1	b	R-chunked-peaks	no	drop peak cache init
+src/reader/object_store_async.rs	815	32	0	d	R-point-grid	no	async get_spectrum_peak_arrays_for with per-spectrum grid gating
+src/reader/object_store_async.rs	858	33	53	b	R-chunked-peaks	no	async peaks: no point-only cache fast path, chunk pages, aux arrays; per-spectrum grid fixup (d)
+src/reader/object_store_async.rs	1487	24	0	d	R-point-grid	no	async get_spectrum_arrays per-spectrum grid fixup
+src/reader/point.rs	14	4	3	d	R-point-grid	yes	imports for grid reconstruction (Unit, BinaryDataArrayType); drops PeakDataLevel imports with get_peak_list_for
+src/reader/point.rs	36	1	1	e	R-iter-churn	no	BufferFormat import for iter() filter; drops PeakMetadata import (get_peak_list_for removed)
+src/reader/point.rs	92	321	0	d	R-point-grid	yes	legacy point-grid decode (SqrtMzFromTof/LinearMz, tof_c0/c1, transform_params_per_spectrum stamp), GridMzFilterIter; retire per BACKLOG
+src/reader/point.rs	438	14	1	c	R-ascii-arrays	yes	MS:1001479 ASCII arrays decoded; unknown-dtype arrays skipped; missing bin_map entry no longer unwrap-panics
+src/reader/point.rs	507	0	2	e	R-ascii-arrays	no	removes no-op Utf8/LargeUtf8 match arms (fall into _ => {})
+src/reader/point.rs	623	16	13	b	R-empty-point-spectrum	yes	panic on no span -> Ok(Some(empty)); upstream f8cdbd9 returns Ok(None) (callers map None to error); + iter churn
+src/reader/point.rs	674	3	0	d	R-point-grid	yes	reconstruct_grid_mz in cached slice path
+src/reader/point.rs	823	7	0	d	R-point-grid	no	prepare_query decode_grid flag: suppress m/z pushdown on grid facets (range queries)
+src/reader/point.rs	882	4	0	d	R-point-grid	no	project grid column in range queries
+src/reader/point.rs	958	4	2	e	R-iter-churn	no	iter().filter(!=Index) == iter_non_index_arrays(); identical behaviour
+src/reader/point.rs	980	2	25	d	R-point-grid	no	async read_points_of grid fixup; removes async get_peak_list_for (async not built by converter)
+src/reader/point.rs	1001	3	0	d	R-point-grid	no	async query passes decode_grid=false (async not built)
+src/reader/point.rs	1303	102	0	b	R-null-marked-query	no	query_null_marked_points: regroup entity runs split across batches before null interpolation, then window
+src/reader/point.rs	1458	4	2	e	R-iter-churn	no	iter().filter(!=Index) == iter_non_index_arrays(); identical behaviour
+src/reader/point.rs	1476	2	23	d	R-point-grid	yes	sync read_points_of grid fixup; removes get_peak_list_for (moved to reader.rs peak-arrays path)
+src/reader/point.rs	1492	8	28	b	R-null-marked-query	no	null-marked windows applied post-interpolation; drops full-schema column lookup (b R-point-query-schema)
+src/reader/point.rs	1515	35	0	b	R-point-query-schema	no	column indices from projected batch schema (base used unprojected file schema); grid filter iter (d); null-marked path
+src/reader/point.rs	1587	49	0	d	R-point-grid	no	unit test for transform_params_per_spectrum stamp detection
+src/reader/utils.rs	10	39	0	c	R-ascii-arrays	yes	append_ascii: Arrow string/binary -> NUL-terminated MS:1001479 buffer

@@ -927,32 +927,42 @@ impl From<SourceFile> for mzdata::meta::SourceFile {
     }
 }
 
-/// One entry of a [`ScanSettings`] target (inclusion) list. The mzPeak schema requires each
-/// target to be an object `{"parameters": [...]}`, not a bare parameter list.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
-#[serde(from = "ScanTargetRepr")]
-pub struct ScanTarget {
-    #[serde(default)]
+#[serde(from = "TargetRepr")]
+pub struct Target {
+    pub id: String,
     pub parameters: Vec<MetaParam>,
 }
 
-/// Archives written before the fix stored each target as a bare parameter list; keep reading them.
+impl Target {
+    pub fn new(id: String, parameters: Vec<MetaParam>) -> Self {
+        Self { id, parameters }
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, MetaParam> {
+        self.parameters.iter()
+    }
+}
+
+/// Archives written before the schema's target object stored each target as a bare parameter
+/// list, and before `id` without one; keep reading both.
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum ScanTargetRepr {
+enum TargetRepr {
     Object {
+        #[serde(default)]
+        id: String,
         #[serde(default)]
         parameters: Vec<MetaParam>,
     },
     Legacy(Vec<MetaParam>),
 }
 
-impl From<ScanTargetRepr> for ScanTarget {
-    fn from(value: ScanTargetRepr) -> Self {
+impl From<TargetRepr> for Target {
+    fn from(value: TargetRepr) -> Self {
         match value {
-            ScanTargetRepr::Object { parameters } | ScanTargetRepr::Legacy(parameters) => {
-                Self { parameters }
-            }
+            TargetRepr::Object { id, parameters } => Self { id, parameters },
+            TargetRepr::Legacy(parameters) => Self { id: String::new(), parameters },
         }
     }
 }
@@ -969,9 +979,9 @@ pub struct ScanSettings {
     /// read, and the schema makes the key optional.
     #[serde(rename = "source_file_references", alias = "source_file_refs", default)]
     pub source_file_refs: Vec<String>,
-    /// Target list (or 'inclusion list') configured prior to the run; optional in the schema too
+    /// Target list (or 'inclusion list') configured prior to the run
     #[serde(default)]
-    pub targets: Vec<ScanTarget>,
+    pub targets: Vec<Target>,
     /// The controlled vocabulary and user parameters of the settings
     pub parameters: Vec<MetaParam>,
 }
@@ -984,7 +994,7 @@ struct ScanSettingsRepr {
     #[serde(default)]
     source_file_refs: Vec<String>,
     #[serde(default)]
-    targets: Vec<ScanTarget>,
+    targets: Vec<Target>,
     parameters: Vec<MetaParam>,
 }
 
@@ -1007,10 +1017,8 @@ impl From<&mzdata::meta::ScanSettings> for ScanSettings {
             source_file_refs: value.source_file_refs.clone(),
             targets: value
                 .targets
-                .iter()
-                .map(|v| ScanTarget {
-                    parameters: v.iter().map(MetaParam::from).collect(),
-                })
+                .iter().enumerate()
+                .map(|(i, v)| Target::new(i.to_string(), v.iter().map(MetaParam::from).collect()))
                 .collect(),
             parameters: value.params.iter().map(MetaParam::from).collect(),
         }
@@ -1040,13 +1048,21 @@ impl From<ScanSettings> for mzdata::meta::ScanSettings {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Contact {
     /// The name of the contact person. This is equivalent to `MS:1000586|contact name` (http://purl.obolibrary.org/obo/MS_1000586)
-    #[serde(default)]
-    pub contact_name: Option<String>,
-    /// The home institute of the contact person. This is equivalent to `MS:1000590|contact affiliation` (http://purl.obolibrary.org/obo/MS_1000590)
-    #[serde(default)]
-    pub contact_affiliation: Option<String>,
+    // #[serde(default)]
+    // pub contact_name: Option<String>,
     #[serde(default)]
     pub parameters: Vec<MetaParam>,
+}
+
+impl Contact {
+    pub fn new(parameters: Vec<MetaParam>) -> Self {
+        Self { parameters }
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        const TARGET: Option<mzdata::params::CURIE> = Some(curie!(MS:1000586));
+        self.parameters.iter().find(|v| v.accession == TARGET).and_then(|v| v.value.as_str())
+    }
 }
 
 /// An adaptation of [`mzdata::meta::FileDescription`]
@@ -1268,8 +1284,8 @@ impl From<&mzdata::meta::Software> for Software {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ProcessingMethod {
     pub order: i8,
-    #[serde(rename = "software_id", alias = "software_reference")]
-    pub software_reference: String,
+    #[serde(alias = "software_reference")]
+    pub software_id: String,
     pub parameters: Vec<MetaParam>,
 }
 
@@ -1277,7 +1293,7 @@ impl From<ProcessingMethod> for mzdata::meta::ProcessingMethod {
     fn from(value: ProcessingMethod) -> Self {
         Self {
             order: value.order,
-            software_reference: value.software_reference,
+            software_reference: value.software_id,
             params: value.parameters.into_iter().map(|p| p.into()).collect(),
         }
     }
@@ -1285,11 +1301,10 @@ impl From<ProcessingMethod> for mzdata::meta::ProcessingMethod {
 
 impl From<&mzdata::meta::ProcessingMethod> for ProcessingMethod {
     fn from(value: &mzdata::meta::ProcessingMethod) -> Self {
-        let parameters = value.iter_params().cloned().map(MetaParam::from).collect();
         Self {
             order: value.order,
-            software_reference: value.software_reference.clone(),
-            parameters,
+            software_id: value.software_reference.clone(),
+            parameters: value.iter_params().cloned().map(MetaParam::from).collect(),
         }
     }
 }
@@ -1386,25 +1401,25 @@ pub struct InstrumentConfiguration {
     /// A set of parameters that describe the instrument such as the model name or serial number
     pub parameters: Vec<MetaParam>,
     /// A reference to the data acquisition software involved in processing this configuration
-    #[serde(rename = "software_id", alias = "software_reference")]
-    pub software_reference: String,
-    /// Identifier of the instrument configuration's optional scan settings.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scan_settings_reference: Option<String>,
+    #[serde(alias = "software_reference")]
+    pub software_id: String,
     /// A unique identifier translated to an ordinal identifying this configuration
     pub id: u32,
+    /// A reference to the scan settings that governed this configuration, if any.
+    #[serde(default, alias = "scan_settings_reference", skip_serializing_if = "Option::is_none")]
+    pub scan_settings_id: Option<String>,
 }
 
 impl From<InstrumentConfiguration> for mzdata::meta::InstrumentConfiguration {
     fn from(value: InstrumentConfiguration) -> Self {
         let mut params: Vec<mzdata::Param> = value.parameters.into_iter().map(Into::into).collect();
-        if let Some(reference) = value.scan_settings_reference {
+        if let Some(reference) = value.scan_settings_id {
             params.push(mzdata::Param::builder().name(INSTRUMENT_SCAN_SETTINGS_REF).value(reference).build());
         }
         Self {
             components: value.components.into_iter().map(|v| v.into()).collect(),
             params,
-            software_reference: value.software_reference,
+            software_reference: value.software_id,
             id: value.id,
         }
     }
@@ -1412,11 +1427,11 @@ impl From<InstrumentConfiguration> for mzdata::meta::InstrumentConfiguration {
 
 impl From<&mzdata::meta::InstrumentConfiguration> for InstrumentConfiguration {
     fn from(value: &mzdata::meta::InstrumentConfiguration) -> Self {
-        let mut scan_settings_reference = None;
+        let mut scan_settings_id = None;
         let parameters: Vec<MetaParam> = value.iter_params().filter_map(|p| {
             if p.name == INSTRUMENT_SCAN_SETTINGS_REF && p.curie().is_none() {
                 if let mzdata::params::Value::String(id) = &p.value {
-                    scan_settings_reference = Some(id.clone());
+                    scan_settings_id = Some(id.clone());
                     return None;
                 }
             }
@@ -1425,9 +1440,9 @@ impl From<&mzdata::meta::InstrumentConfiguration> for InstrumentConfiguration {
         Self {
             components: value.components.iter().map(Component::from).collect(),
             parameters,
-            software_reference: value.software_reference.clone(),
-            scan_settings_reference,
+            software_id: value.software_reference.clone(),
             id: value.id,
+            scan_settings_id,
         }
     }
 }
@@ -2471,9 +2486,14 @@ pub fn normalize_wire_metadata(metadata: &mut serde_json::Map<String, serde_json
                 }
             }
         }
-        for target in setting.get_mut("targets").and_then(Value::as_array_mut).into_iter().flatten() {
+        // Upstream (f8cdbd9) writes each target as `{id, parameters}` with its position as id; an
+        // archive written before the f8cdbd9 refresh holds bare parameter lists or objects without one.
+        for (i, target) in setting.get_mut("targets").and_then(Value::as_array_mut).into_iter().flatten().enumerate() {
             if target.is_array() {
                 *target = json!({ "parameters": std::mem::take(target) });
+            }
+            if let Some(target) = target.as_object_mut() {
+                target.entry("id").or_insert_with(|| Value::String(i.to_string()));
             }
         }
     }

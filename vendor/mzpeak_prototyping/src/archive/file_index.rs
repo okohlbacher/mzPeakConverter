@@ -389,14 +389,6 @@ impl FileIndex {
         self.metadata.get(VERSION_KEY).and_then(|v| v.as_str())
     }
 
-    /// Return the local acquisition clock, including clocks stored in older run metadata.
-    pub fn acquisition_wall_clock(&self) -> Option<&str> {
-        self.metadata.get("acquisition_time")
-            .and_then(|block| block.get("wall_clock"))
-            .and_then(serde_json::Value::as_str)
-            .or_else(|| self.metadata.get(MS_RUN_KEY).and_then(legacy_run_wall_clock))
-    }
-
     pub fn as_file_metadata(&self) -> Result<FileMetadataConfig, serde_json::Error> {
         let mut mz_metadata = FileMetadataConfig::default();
         for (k, val) in self.metadata.iter() {

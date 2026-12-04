@@ -4,6 +4,24 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+- The vendored mzPeak reference implementation is refreshed from HUPO-PSI/mzPeak `d094bc2` to
+  `f8cdbd9` (main, 2026-11-29; four commits). Upstream's spec renames change three things in every
+  archive: the spectrum spacing-model column is `polynomial_delta_coordinate_interpolation_parameters`
+  (was `polynomial_delta_coordinate_interpolation`, same MS:1003821, same values); the selected-ion
+  intensity column is labelled `peak intensity` in the index (was `intensity`); and each scan-settings
+  target carries an `id` (its position). An instrument configuration's scan-settings link is written
+  under the spec's key `scan_settings_id` (was `scan_settings_reference`). No signal, metadata value
+  or row group changed on 18 compared inputs (mzML, Thermo, timsTOF, imzML, Shimadzu, SCIEX SWATH,
+  upstream's fixtures); archives written before read and export as before. Upstream's footer
+  point-count and grid null-row fixes were already in the converter's copy.
+- The local delta of the vendored crate shrinks from 636 to 571 hunks (+11,192/−4,053 to
+  +10,730/−3,517 lines): superseded and formatting-only hunks are gone, the builder uses upstream's
+  `*_mapping` names again, upstream's examples are restored, and `compare_paths` (now the converter's
+  `examples/compare_paths.rs`) and the archive wall-clock lookup moved into the converter. Inventory,
+  per-hunk categories and upstream PR drafts: `docs/notes/vendor-delta-2026-12-04.md`.
+
 ## [0.19.4] — 2026-12-04
 
 - A scan that states no start time is stored with a null `scan_start_time` instead of mzdata's

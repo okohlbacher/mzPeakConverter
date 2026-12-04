@@ -548,6 +548,7 @@ impl PointBuffers {
         peaks: &[T],
     ) -> (Vec<AuxiliaryArray>, usize) {
         let n_pts = peaks.len();
+        self.point_count += n_pts as u64;
         let (fields, chunks) = T::to_arrays(series_index, series_time, peaks, &self.overrides);
         let mut visited = HashSet::new();
         for (f, arr) in fields.iter().zip(chunks.into_iter()) {
@@ -575,7 +576,6 @@ impl PointBuffers {
                 }
             }
         }
-        self.point_count += n_pts as u64;
         self.entries.note(Some(series_index), n_pts);
         (Vec::new(), n_pts)
     }
@@ -640,11 +640,6 @@ impl PointBuffers {
                         .map(|a| a.data_type())
                 }) {
                     filled += 1;
-                    // `n`, not `size`: when the zero-intensity-run drop above shortened the present
-                    // arrays, a null column padded to the ORIGINAL point count no longer matches
-                    // them and `drain` panics building the record batch ("all columns in a record
-                    // batch must have the same length"). Reached whenever a facet leaves a column
-                    // absent per spectrum — a gridded profile facet with an f64 fallback column.
                     chunk.push(new_null_array(t, n));
                 } else {
                     log::error!("Failed to store a value for {f}");
@@ -654,10 +649,6 @@ impl PointBuffers {
         if filled > 0 {
             log::trace!("Filled {filled} columns with nulls for {index_of_insertion:?}");
         }
-        // Counted here, not in the `ArrayBufferWriter` impl: this inherent method shadows the
-        // trait one, so enum dispatch (`ArrayBufferWriterVariants`) lands here directly and the
-        // trait's increment never ran. `n` is rows actually stored (may be < `size` after the
-        // zero-intensity drop).
         self.point_count += n as u64;
         self.entries.note(series_index, n);
         n
@@ -731,8 +722,13 @@ impl ArrayBufferWriter for PointBuffers {
     }
 
     #[inline(always)]
-    fn add_arrays(&mut self, fields: Fields, arrays: Vec<ArrayRef>, size: usize, is_profile: bool) -> usize {
-        // The inherent method does the counting (see there) — do not increment twice.
+    fn add_arrays(
+        &mut self,
+        fields: Fields,
+        arrays: Vec<ArrayRef>,
+        size: usize,
+        is_profile: bool,
+    ) -> usize {
         self.add_arrays(fields, arrays, size, is_profile)
     }
 
@@ -1409,7 +1405,7 @@ impl ArrayBuffersBuilder {
 
     /// Register an new rule mapping from one [`BufferName`]-like to another [`BufferName`]-like
     /// when later writing arrays
-    pub fn add_override(mut self, from: impl Into<BufferName>, to: impl Into<BufferName>) -> Self {
+    pub fn add_mapping(mut self, from: impl Into<BufferName>, to: impl Into<BufferName>) -> Self {
         let from = from.into();
         let to = to.into();
         if from.context != self.buffer_context || to.context != self.buffer_context {
@@ -1420,19 +1416,19 @@ impl ArrayBuffersBuilder {
         self
     }
 
-    /// A convenience wrapper around [`Self::add_override`] to add an iterator of mappings
-    pub fn extend_overrides(
+    /// A convenience wrapper around [`Self::add_mapping`] to add an iterator of mappings
+    pub fn extend_mappings(
         mut self,
         iter: impl Iterator<Item = (BufferName, BufferName)>,
     ) -> Self {
         for (k, v) in iter {
-            self = self.add_override(k, v);
+            self = self.add_mapping(k, v);
         }
         self
     }
 
     /// Get a copy of the set of registered array mapping rules
-    pub fn overrides(&self) -> BufferOverrideTable {
+    pub fn array_mappings(&self) -> BufferOverrideTable {
         self.overrides.clone()
     }
 
@@ -1951,7 +1947,7 @@ mod test {
         let mut reader = mzdata::MZReader::open_path("small.mzML")?;
         let fields = crate::writer::sample_array_types_from_spectrum_source(
             &mut reader,
-            &builder.overrides(),
+            &builder.array_mappings(),
             builder.chunking_strategy.as_ref(),
             false,
             None,

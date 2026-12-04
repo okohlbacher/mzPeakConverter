@@ -62,6 +62,7 @@ async = ["dep:tokio", "dep:async_zip", "dep:object_store", "parquet/async", "dep
 s3 = ["object_store/aws", "async"]
 
 thermo = ["mzdata/thermo"]
+
 verification = ["dep:cms", "dep:ed25519", "dep:ed25519-dalek", "dep:const-oid"]
 
 [dependencies]
@@ -107,10 +108,12 @@ object_store = { version = "0.13.2", optional = true, features = ["http"] }
 object_store_opendal = { version = "0.57.0", optional = true }
 thiserror = "2.0.20"
 chrono = { version = "0.4.45", features = ["serde"] }
+
 cms = { version = "0.2.3", optional = true, features = ["std"] }
 ed25519 = { version = "3.0.0", optional = true }
-ed25519-dalek = { version = "3.0.0", optional = true, features = ["pem"] }
+ed25519-dalek = { version = "3.0.0", optional = true, features = ["pem"]}
 const-oid = { version = "0.9.6", optional = true, features = ["db"] }
+
 
 [dev-dependencies]
 clap = { version = "4.5.38", features = ["derive"] }

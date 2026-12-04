@@ -106,7 +106,7 @@ fn unequal_arrays_remain_intact_in_point_and_chunk_archives() {
         );
 
         use mzpeak_prototyping::archive::{DataKind, EntityType};
-        let spacing = "polynomial_delta_coordinate_interpolation";
+        let spacing = "polynomial_delta_coordinate_interpolation_parameters";
         let entry = reader.file_index().find_entry(&EntityType::Spectrum, &DataKind::Metadata).unwrap();
         let mappings = serde_json::to_value(&entry.column_mapping).unwrap();
         assert!(mappings.as_array().unwrap().iter().any(|m| {

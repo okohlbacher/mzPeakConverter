@@ -11,7 +11,7 @@
 //!
 //! Output: one JSON object (the per-file summary) on stdout.
 //!
-//!   cargo run --release -p mzpeak_prototyping --example compare_paths -- A.mzpeak B.mzpeak [--ppm 20]
+//!   cargo run --release --example compare_paths -- A.mzpeak B.mzpeak [--ppm 20]
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 

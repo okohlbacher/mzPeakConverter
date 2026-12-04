@@ -1118,6 +1118,7 @@ impl GridPolicy {
 pub type GridPolicyTable = HashMap<ArrayType, GridPolicy>;
 
 pub(crate) trait GridPolicyTableMethods {
+    fn has_grid_for(&self, array_type: &ArrayType) -> bool;
     fn get(&self, array_type: &ArrayType) -> Option<&GridPolicy>;
     fn get_grid(&self, array_type: &ArrayType) -> Option<&GridEncoding> {
         self.get(array_type)?.current_grid()
@@ -1126,12 +1127,20 @@ pub(crate) trait GridPolicyTableMethods {
 
 
 impl GridPolicyTableMethods for GridPolicyTable {
+    fn has_grid_for(&self, array_type: &ArrayType) -> bool {
+        self.get(&array_type).is_some_and(|a| a.current_grid.is_some())
+    }
+
     fn get(&self, array_type: &ArrayType) -> Option<&GridPolicy> {
         self.get(array_type)
     }
 }
 
 impl<'a> GridPolicyTableMethods for Option<&'a GridPolicyTable> {
+    fn has_grid_for(&self, array_type: &ArrayType) -> bool {
+        self.as_ref().is_some_and(|v| v.has_grid_for(array_type))
+    }
+
     fn get(&self, array_type: &ArrayType) -> Option<&GridPolicy> {
         self.as_ref()?.get(array_type)
     }

@@ -224,7 +224,7 @@ trait ChunkQuerySource {
 
         for entry in array_indices.iter() {
             match entry.buffer_format {
-                BufferFormat::Point | BufferFormat::Index => {}
+                BufferFormat::Point => {}
                 BufferFormat::ChunkBoundsStart => start_entry = Some(entry),
                 BufferFormat::ChunkBoundsEnd => end_entry = Some(entry),
                 BufferFormat::Chunk => values_entry = Some(entry),
@@ -238,6 +238,7 @@ trait ChunkQuerySource {
                         additional_entries.push(entry);
                     }
                 }
+                BufferFormat::Index => {},
             }
         }
 
@@ -841,10 +842,9 @@ impl<'a> ChunkDecoder<'a> {
                 for (i, row) in view_rows.iter().enumerate() {
                     rows[i].push((name.clone(), row));
                 }
-            } else if view.as_struct_opt().is_some() {
-                // A grid struct column (`<array>_grid`): one struct row per chunk row.
-                for i in 0..view.len() {
-                    rows[i].push((name.clone(), (!view.is_null(i)).then(|| view.slice(i, 1))));
+            } else if let Some(view_rows) = view.as_struct_opt() {
+                for i in 0..view_rows.len() {
+                    rows[i].push((name.clone(), if view_rows.is_null(i) { None } else { Some(view.slice(i, 1)) }));
                 }
             } else {
                 panic!(
@@ -1078,10 +1078,9 @@ impl<'a> ChunkScanDecoder<'a> {
                 for (i, row) in view_rows.iter().enumerate() {
                     rows[i].push((name.clone(), row));
                 }
-            } else if view.as_struct_opt().is_some() {
-                // A grid struct column (`<array>_grid`): one struct row per chunk row.
-                for i in 0..view.len() {
-                    rows[i].push((name.clone(), (!view.is_null(i)).then(|| view.slice(i, 1))));
+            } else if let Some(view_rows) = view.as_struct_opt() {
+                for i in 0..view_rows.len() {
+                    rows[i].push((name.clone(), if view_rows.is_null(i) { None } else { Some(view.slice(i, 1)) }));
                 }
             } else {
                 panic!("Unsupported data type {:?} for main sequence array {name}", view.data_type());
