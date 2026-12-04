@@ -228,3 +228,34 @@ fn thermo_trailer_ordinal_is_delta_packed() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// The filter lane re-encodes at the converter's level (9 by default; through 0.19.x a fixed 5), so
+/// a keep-everything rewrite of a current archive comes out at its source's size, and an explicit
+/// `--zstd-level` wins (no longer an inert flag there).
+#[test]
+fn the_filter_lane_writes_at_the_converter_level_and_honours_zstd_level() {
+    const SWATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/swath.api-sample-centroid.mzML.gz");
+    let dir = scratch("filter-level");
+    let src = dir.join("src.mzpeak");
+    convert(Path::new(SWATH), &src, &[]);
+    let keep_all = ["--rt", "0-1000000"];
+    let default = dir.join("default.mzpeak");
+    convert(&src, &default, &keep_all);
+    let fast = dir.join("fast.mzpeak");
+    let out = Command::new(env!("CARGO_BIN_EXE_mzpeak-convert"))
+        .arg(&src)
+        .arg("-o")
+        .arg(&fast)
+        .args(["--force", "--zstd-level", "1"])
+        .args(keep_all)
+        .output()
+        .expect("failed to run mzpeak-convert");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("--zstd-level") || !err.contains("inert"), "--zstd-level is honoured, not inert: {err}");
+    let peaks = |a: &Path| members(a)["spectra_peaks.parquet"].len() as f64;
+    let (s, d, f) = (peaks(&src), peaks(&default), peaks(&fast));
+    assert!((d - s).abs() / s < 0.01, "a keep-everything rewrite at the default level: {d} B against the source's {s} B");
+    assert!(f > d * 1.01, "--zstd-level 1 ({f} B) must be written at level 1, larger than the default ({d} B)");
+    let _ = std::fs::remove_dir_all(dir);
+}

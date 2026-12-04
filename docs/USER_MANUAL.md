@@ -187,7 +187,7 @@ are `dropped_flags_for` and `inert_flags_for` in `src/main.rs`:
 
 | Lane (how it is selected) | Refused (exit 1) | Warned; the run goes on |
 |---|---|---|
-| `.mzpeak` → `.mzpeak` filter (§4.2) | — | `--layout --no-numpress --keep-zero-runs --keep-contact --no-mz-lattice --chunk-size --no-ims-compact --representation --ims-chunked --no-ims-grid --bruker-sdk --no-tims-recalibration --no-chromatograms --aux --tof-grid --agilent-grid --via-msconvert --msconvert-path` (the filter re-packs Parquet members verbatim, so `--zstd-level 12` cannot change the output; an archive carries the contacts its index holds, or none). `--ims-grid` is NOT a filter: it rewrites the timsTOF peaks facet into the grid layout (`--zstd-level` and `--grid-encoding` apply to that facet) and copies everything else |
+| `.mzpeak` → `.mzpeak` filter (§4.2) | — | `--layout --no-numpress --keep-zero-runs --keep-contact --no-mz-lattice --chunk-size --no-ims-compact --representation --ims-chunked --no-ims-grid --bruker-sdk --no-tims-recalibration --no-chromatograms --aux --tof-grid --agilent-grid --via-msconvert --msconvert-path` (the filter re-packs untouched Parquet members verbatim; the facets it rewrites are written at `--zstd-level`, default 9; an archive carries the contacts its index holds, or none). `--ims-grid` is NOT a filter: it rewrites the timsTOF peaks facet into the grid layout (`--zstd-level` and `--grid-encoding` apply to that facet) and copies everything else |
 | `.mzpeak` → mzML export (§4.1) | `--image --sdrf --mzqc --aux --pixel-size --keep-aux --add-file --mz` (an mzML has no transformations list to declare a supplied size in, no members, and the export does not cut m/z) | the filter lane's list without `--aux` |
 | `--to mzml` / `-o x.mzML` from a raw or exchange format (§4.1) | `--image --sdrf --aux --bruker-sdk --pixel-size` (the export runs before the SDK backend is chosen, so it never uses it) | `--layout --no-numpress --keep-zero-runs --no-mz-lattice --chunk-size --zstd-level --no-ims-compact --ims-chunked --no-ims-chunked --no-ims-grid --ims-grid --grid-encoding --no-tims-recalibration --tof-grid --agilent-grid` |
 | `--agilent-grid` on a profile `.d` | `--image --sdrf --via-msconvert --keep-zero-runs --pixel-size` (the reader leaves the zero samples out itself, `agilent:drop-zero-samples`; a profile `.d` is no imaging run) | `--layout --no-numpress --chunk-size` |
@@ -480,16 +480,17 @@ by 0.11.5 or earlier, whose column declares ProteoWizard's seconds, is cut where
 synthesized TIC/BPC in minutes under that seconds label, so `--rt` cuts those two traces at 60 times
 the times it names: rebuild it first. No published corpus archive has a seconds column. Parquet
 facets are not re-encoded from the signal: the per-spectrum and chromatogram facets a filter can
-change are read and written back (zstd level 5, every column in the encodings the source used, the
+change are read and written back (at the converter's zstd level — 9, or `--zstd-level`, or a config file's `zstd_level`; a fixed 5 through 0.19.4 — every column in the encodings the source used, the
 converter's Parquet format version — 1.0, DataPage V1, whatever the source's, so an archive written
 through 0.19.4 comes out in the current format — the source's sort order and bloom filters, the page
 limits a conversion gives the facet, row groups bounded as a conversion's, §10 `MZPC_ROW_GROUP_MB`) and run-global facets
 are copied verbatim, so encoder options are inert here — warned about, not refused (see the table above).
 Keeping every spectrum of an archive this version wrote, a rewritten spectrum signal facet comes out
 between 1.9 % smaller and 0.3 % larger than its source, and a chunked timsTOF grid facet 4.2 %
-larger: the lane writes at zstd level 5, the converter at 3 then (22 on that facet; 9 since the
-size policy of 2026-12-04, so a filter rewrite of a current archive comes out larger than its
-source). A chunked archive
+larger (measured on 0.19.x, when the lane wrote at zstd 5 and the converter at 3, 22 on that
+facet). Since the size policy of 2026-12-04 both write at 9 by default, so a keep-everything
+rewrite of a chunk facet comes out at its source's size to about 1 %; `--zstd-level` applies to
+the rewritten facets. A chunked archive
 written by 0.16.0 or earlier holds its chunk bounds dictionary-encoded: those two columns are the
 one exception to following the source — the rewrite stores them byte-stream split with the
 dictionary off, as a conversion writes them (§9), because followed, every row group the byte cap

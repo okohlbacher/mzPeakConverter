@@ -34,7 +34,9 @@ All notable changes to this project are documented here. The format follows
     imzML runs of the sample take the dictionary (ltpmsi-chilli −14 %, LA-ESI −15 % of the
     archive, with the rest of this entry); every LC-MS run keeps byte-stream split.
   - The filter lane lays a rewritten facet out by the same rules (format 1.0 whatever the source's,
-    1 MiB pages on chunk facets, 256 KiB on dictionary columns).
+    1 MiB pages on chunk facets, 256 KiB on dictionary columns) and writes it at the converter's
+    zstd level (9 by default; a fixed 5 through 0.19.4); `--zstd-level` (or a config file's
+    `zstd_level`) applies there and is no longer reported as inert.
 - **Output change:** `spectra_data`'s schema is sampled only from spectra the writer routes to it
   (profile and unknown continuity), symmetric to the 0.17.0 peak-facet fix: a centroid spectrum's
   intensity type or extra per-peak arrays no longer type or add data-facet columns the facet never

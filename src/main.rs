@@ -181,6 +181,10 @@ fn partial_marker(input: &Path, cap: Option<usize>, written: usize) -> Option<(S
 /// mzPeak lane that honours the cap also writes the [`partial_marker`] index block when it bites.
 /// `--sample N` (SciEX multi-sample WIFF), set once after argument parsing and read by the SciEX
 /// lanes — the alternative was threading one more parameter through five conversion signatures.
+/// The default `--zstd-level` of every lane but the ims-compact ones (22), and of the filter lane's
+/// re-encoded facets: 9 since the size policy of 2026-12-04 (3 through 0.19.4; the filter lane 5).
+pub(crate) const DEFAULT_ZSTD_LEVEL: i32 = 9;
+
 static SCIEX_SAMPLE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
 
 fn sciex_sample() -> Option<u32> {
@@ -1184,7 +1188,7 @@ impl Settings {
             // 9, not 3 (size policy, owner decision 2026-12-04): 1.5-4 % smaller archives for 1.5-3×
             // the encode CPU of level 3; decoding is as fast. A config file's `zstd_level` (the
             // corpus profiles at 12) or `--zstd-level` still wins, on every lane.
-            zstd_level: cli.zstd_level.or(fc.zstd_level).unwrap_or(9),
+            zstd_level: cli.zstd_level.or(fc.zstd_level).unwrap_or(DEFAULT_ZSTD_LEVEL),
             // 22, not 5: the chunked timsTOF layout is written once and read many times, and the
             // measured gain over level 5 (1.4% on 2485.d) is worth the encode time on a corpus that
             // is distributed. `--zstd-level` still overrides it for every lane.
@@ -1758,6 +1762,7 @@ fn run(cli: &Cli, cfg: &Settings) -> Result<i32> {
             keep_aux: cfg.keep_aux.clone(),
             add_files: cfg.add_file.iter().map(|a| filter::parse_add_file(a)).collect::<Result<_>>()?,
             mz: mz_cut::MzRanges::parse(&cfg.mz)?,
+            zstd_level: Some(cfg.zstd_level),
         };
         // mzML output: read the `.mzpeak` with the sync reader (which decodes every buffer transform,
         // incl. the timsTOF tof→m/z) and write the RT / MS-level survivors to a real mzML — the "slice
@@ -2136,8 +2141,9 @@ fn inert_flags_for(lane: Lane) -> &'static [&'static str] {
     match lane {
         // `--keep-contact`: an archive carries the contacts its index holds, or none; the flag
         // decided that when the archive was written.
+        // `--zstd-level` is honoured there: the re-encoded facets are written at it.
         Lane::Filter => &[
-            "--layout", "--no-numpress", "--keep-zero-runs", "--keep-contact", "--no-mz-lattice", "--chunk-size", "--zstd-level",
+            "--layout", "--no-numpress", "--keep-zero-runs", "--keep-contact", "--no-mz-lattice", "--chunk-size",
             "--no-ims-compact", "--representation", "--ims-chunked", "--no-ims-chunked", "--bruker-sdk",
             "--no-tims-recalibration", "--no-chromatograms", "--aux", "--tof-grid", "--agilent-grid",
             "--via-msconvert", "--msconvert-path",
@@ -16493,9 +16499,10 @@ mod tests {
         let cli = Cli::try_parse_from(["mzpeak-convert", TINY, "--zstd-level", "5", "--sdrf", "s.tsv"]).unwrap();
         let s = Settings::resolve(&cli).unwrap();
         assert!(refuse_unsupported_flags(Lane::Standard, &s).is_ok(), "the standard lane honours both");
-        // The filter lane WARNS about the inert `--zstd-level` and proceeds: nothing is dropped there.
-        assert!(refuse_unsupported_flags(Lane::Filter, &s).is_ok(), "filter: inert flag is a warning, not a refusal");
-        assert!(super::inert_flags_for(Lane::Filter).contains(&"--zstd-level"), "…but it is still LISTED, so the warning fires");
+        // The filter lane honours `--zstd-level` (its re-encoded facets are written at it) and drops nothing.
+        assert!(refuse_unsupported_flags(Lane::Filter, &s).is_ok(), "filter: nothing refused");
+        assert!(!super::inert_flags_for(Lane::Filter).contains(&"--zstd-level"), "the filter lane honours --zstd-level");
+        assert!(super::inert_flags_for(Lane::FilterToMzml).contains(&"--zstd-level"), "…the mzML export of an archive does not");
         let e = refuse_unsupported_flags(Lane::ImsCompact, &s).unwrap_err().to_string();
         assert!(e.contains("--sdrf") && !e.contains("--zstd-level"), "ims-compact drops sdrf, honours zstd: {e}");
 
@@ -16627,19 +16634,19 @@ mod tests {
         assert!(!ok && err.contains("--sdrf") && err.contains("--to mzml"), "{err}");
         assert!(!out.exists());
 
-        // The filter lane re-packs members verbatim, so `--zstd-level` is INERT there — nothing the
-        // user asked for is lost, so this is a warning and the run goes on (refusing would punish a
-        // shared invocation for a flag that could not have changed the output).
+        // An inert flag on the filter lane (`--chunk-size`: the signal is not re-chunked) is a warning
+        // and the run goes on (refusing would punish a shared invocation for a flag that could not
+        // have changed the output). `--zstd-level` is honoured there since the size policy.
         let archive = dir.join("a.mzpeak");
         let args: Vec<&std::ffi::OsStr> = vec![TINY.as_ref(), "-o".as_ref(), archive.as_os_str(), "--force".as_ref()];
         let (ok, _, err) = run_bin(&args, &[]);
         assert!(ok, "{err}");
         let filtered = dir.join("f.mzpeak");
         let args: Vec<&std::ffi::OsStr> = vec![
-            archive.as_os_str(), "-o".as_ref(), filtered.as_os_str(), "--force".as_ref(), "--zstd-level".as_ref(), "5".as_ref(),
+            archive.as_os_str(), "-o".as_ref(), filtered.as_os_str(), "--force".as_ref(), "--chunk-size".as_ref(), "5".as_ref(),
         ];
         let (ok, _, err) = run_bin(&args, &[]);
-        assert!(ok && err.contains("--zstd-level") && err.contains("inert"), "{err}");
+        assert!(ok && err.contains("--chunk-size") && err.contains("inert"), "{err}");
         assert!(filtered.exists());
 
         // …while the same lane DOES honour `--sdrf` (the remedy the refusals point at).

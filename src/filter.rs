@@ -76,7 +76,15 @@ pub struct FilterOpts {
     pub add_files: Vec<AddFile>,
     /// `--mz`: keep only the points of each spectrum inside its MS level's m/z range ([`crate::mz_cut`]).
     pub mz: Option<crate::mz_cut::MzRanges>,
+    /// The zstd level of the re-encoded facets: `--zstd-level` (or a config file's `zstd_level`),
+    /// else the converter's default ([`crate::DEFAULT_ZSTD_LEVEL`]; `None` here means that default).
+    pub zstd_level: Option<i32>,
 }
+
+/// The zstd level [`run`] re-encodes at, set once per run from [`FilterOpts::zstd_level`]. A
+/// process-wide value because the re-encode sits deep under the member walk; one archive is
+/// filtered per process.
+static ZSTD_LEVEL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(crate::DEFAULT_ZSTD_LEVEL);
 
 /// One `--add-file`: the file on disk and the member name it gets.
 #[derive(Debug, Clone)]
@@ -276,6 +284,9 @@ fn single_row_is_placeholder(bytes: &[u8]) -> Result<bool> {
 
 /// Filter `input` (a `.mzpeak`) into `output` (a new `.mzpeak`) per `opts`.
 pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
+    let level = opts.zstd_level.unwrap_or(crate::DEFAULT_ZSTD_LEVEL);
+    ZstdLevel::try_new(level).map_err(|e| anyhow!("invalid zstd level {level}: {e}"))?;
+    ZSTD_LEVEL.store(level, std::sync::atomic::Ordering::Relaxed);
     let (mut archive, mut index) = RewriteInput::open(input)?;
     crate::reject_legacy_tof_delta(input, index.pointer("/metadata/ims_calibration"))?;
     normalize_archive_contacts(&mut index)?;
@@ -1884,7 +1895,9 @@ where
         .collect::<Result<_>>()?;
 
     let mut props = WriterProperties::builder()
-        .set_compression(Compression::ZSTD(ZstdLevel::try_new(5).unwrap()))
+        // The converter's level (9 by default, `--zstd-level` wins), so a rewrite of an archive this
+        // version wrote comes out at its source's size; through 0.19.x a fixed 5.
+        .set_compression(Compression::ZSTD(ZstdLevel::try_new(ZSTD_LEVEL.load(std::sync::atomic::Ordering::Relaxed)).unwrap()))
         .set_key_value_metadata(Some(preserved))
         .set_statistics_enabled(parquet::file::properties::EnabledStatistics::Page)
         .set_offset_index_disabled(false);
@@ -3470,8 +3483,9 @@ fn is_float_chunk_bound(column: &parquet::schema::types::ColumnDescriptor) -> bo
 /// facet by 5.6 %; laid out as the source, both are 1.9 % smaller than the source.
 ///
 /// Three differences remain, measured keeping every spectrum (`--rt 0-100000`):
-/// * The zstd level, which no footer records: the converter writes at 3 (22 on the chunked timsTOF
-///   facet), this lane at 5. At the source's own level a chunked spectrum facet comes out at its
+/// * The zstd level, which no footer records (measured on 0.19.x, when the converter wrote at 3 —
+///   22 on the chunked timsTOF facet — and this lane at 5; both write at 9 by default since the
+///   size policy, `--zstd-level` winning, see [`FilterOpts::zstd_level`]). At the source's own level a chunked spectrum facet comes out at its
 ///   source's size to 0.08 % (Thermo, Lumos, MFA381, QC01, PXD059079 2485). At level 5, on archives
 ///   this version converts, a chunk profile facet is 1.1-1.2 % smaller, a chunk centroid facet
 ///   0.6 % smaller to 0.25 % larger, and the 2485 grid facet 4.2 % larger (1.4-1.5 % with
