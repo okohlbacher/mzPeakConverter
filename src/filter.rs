@@ -935,8 +935,9 @@ fn signature_targets(bytes: &[u8], source_members: &HashSet<&str>) -> Result<BTr
     Ok(targets)
 }
 
-/// Move the two contact CV terms into their Draft 6 fields. Ambiguous legacy
-/// metadata stays in its original archive if the singular string cannot express it.
+/// Bring every contact to the spec's parameters-only form ([`crate::mzml_contact::normalize`]): an
+/// archive written by 0.19.0 through 0.19.4 holds the name and affiliation in Draft 6's dedicated
+/// fields, which the rewrite turns back into their params.
 fn normalize_archive_contacts(index: &mut serde_json::Value) -> Result<()> {
     use serde_json::Value;
     let Some(contacts) = index.pointer_mut("/metadata/file_description/contacts").and_then(Value::as_array_mut) else {
@@ -4474,7 +4475,7 @@ mod tests {
     }
 
     #[test]
-    fn contact_rewrite_promotes_special_terms_and_refuses_conflicts_before_publication() {
+    fn contact_rewrite_restores_legacy_fields_as_parameters_and_refuses_malformed_ones() {
         use serde_json::json;
 
         let tmp = std::env::temp_dir().join(format!("mzpc-contact-rewrite-{}", std::process::id()));
@@ -4486,14 +4487,17 @@ mod tests {
             "local_attributes":{"scope":["de", "archive"], "reviewed":true}});
         let organization = json!({"accession":"MS:1000590", "name":"contact organization", "value":"A & B"});
         let other = json!({"accession":null, "name":"role", "value":"PI", "application_extension":["as", "stated"]});
+        // Three contacts as 0.19.x wrote them (Draft 6's dedicated fields, a source label under the
+        // legacy key) or as the current spec states them (parameters only).
         let input = json!({
             "files": [],
             "metadata": {"file_description": {
                 "contents": [], "source_files": [],
                 "contacts": [
-                    {"contact_affiliation":null, "parameters":[name, other, name, organization], "untouched":true,
+                    {"contact_affiliation":null, "parameters":[name, other, organization], "untouched":true,
                         "x-mzpeakconverter-legacy-contact-parameters":[{"existing":{"retained":true}}]},
-                    {"contact_name":"Other", "contact_affiliation":"A & B", "parameters":[organization]},
+                    {"contact_name":"Other", "contact_affiliation":"A & B", "parameters":[organization],
+                        "x-mzpeakconverter-legacy-contact-parameters":[{"field":"contact_name", "attributes":{"name":"Kontakt"}}]},
                     {"contact_name":null, "parameters":[]}
                 ]
             }}
@@ -4502,19 +4506,14 @@ mod tests {
         std::fs::write(&manifest, input.to_string()).unwrap();
         run(&source, &destination, &FilterOpts::default()).unwrap();
         let (_, rewritten) = RewriteInput::open(&destination).unwrap();
-        let affiliation_attributes = json!({"field":"contact_affiliation", "attributes":{"name":"contact organization"}});
         assert_eq!(rewritten["metadata"]["file_description"]["contacts"], json!([
-            {"contact_name":"Ä. Researcher", "contact_affiliation":"A & B", "parameters":[other], "untouched":true,
-                "x-mzpeakconverter-legacy-contact-parameters":[{"existing":{"retained":true}},
-                    {"field":"contact_name", "attributes":{"name":"Kontaktperson", "local_attributes":name["local_attributes"]}},
-                    affiliation_attributes]},
-            {"contact_name":"Other", "contact_affiliation":"A & B", "parameters":[],
-                "x-mzpeakconverter-legacy-contact-parameters":[affiliation_attributes]},
+            {"parameters":[name, other, organization], "untouched":true,
+                "x-mzpeakconverter-legacy-contact-parameters":[{"existing":{"retained":true}}]},
+            {"parameters":[{"accession":"MS:1000586", "name":"Kontakt", "unit":null, "value":"Other"}, organization]},
             {"parameters":[]}
         ]));
         let contacts = rewritten["metadata"]["file_description"]["contacts"].to_string();
-        assert!(!contacts.contains("MS:1000586") && !contacts.contains("MS:1000590"));
-        assert_eq!(contacts.matches("Ä. Researcher").count(), 1);
+        assert!(!contacts.contains("contact_name") && !contacts.contains("contact_affiliation"), "{contacts}");
         assert_eq!(contacts.matches("A & B").count(), 2);
         let again = tmp.join("rewritten-again.mzpeak");
         run(&destination, &again, &FilterOpts::default()).unwrap();
@@ -4522,21 +4521,12 @@ mod tests {
         assert_eq!(second["metadata"]["file_description"], rewritten["metadata"]["file_description"]);
         let published = std::fs::read(&destination).unwrap();
 
-        for (field, member, replacement, diagnostic) in [
-            ("contact_affiliation", "value", json!("Another institute"), "conflicting values for contact_affiliation"),
-            ("contact_name", "unit", json!("UO:0000010"), "has a defined unit"),
-            ("contact_name", "value", json!(17), "expected a string value"),
-        ] {
+        for (field, replacement) in [("contact_name", json!(17)), ("contact_affiliation", json!(["A", "B"]))] {
             let mut malformed = input.clone();
-            let entry = if field == "contact_affiliation" {
-                &mut malformed["metadata"]["file_description"]["contacts"][1]["parameters"][0]
-            } else {
-                &mut malformed["metadata"]["file_description"]["contacts"][0]["parameters"][0]
-            };
-            entry[member] = replacement;
+            malformed["metadata"]["file_description"]["contacts"][1][field] = replacement;
             std::fs::write(&manifest, malformed.to_string()).unwrap();
             let err = run(&source, &destination, &FilterOpts::default()).unwrap_err();
-            assert!(err.to_string().contains(diagnostic), "{err:#}");
+            assert!(err.to_string().contains("must be a string"), "{err:#}");
             assert_eq!(std::fs::read(&destination).unwrap(), published);
         }
         std::fs::remove_dir_all(tmp).unwrap();

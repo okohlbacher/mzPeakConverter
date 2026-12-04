@@ -974,10 +974,10 @@ pub struct ScanSettings {
     /// A unique identifier
     pub id: String,
     /// List with the source files containing the acquisition settings. DELIBERATE DEVIATION (not
-    /// upstream), review 2026-09-30 §E: written under the schema's `source_file_references`
-    /// (`scan_settings_list.json`) where upstream writes the field name `source_file_refs`; both
-    /// read, and the schema makes the key optional.
-    #[serde(rename = "source_file_references", alias = "source_file_refs", default)]
+    /// upstream): written under the spec's `source_file_ids` (`scan_settings_list.md`, revision of
+    /// 2026-11-29) where upstream writes the field name `source_file_refs`; the converter wrote
+    /// Draft 6's `source_file_references` through 0.19.4. All three read, and the key is optional.
+    #[serde(rename = "source_file_ids", default)]
     pub source_file_refs: Vec<String>,
     /// Target list (or 'inclusion list') configured prior to the run
     #[serde(default)]
@@ -990,6 +990,8 @@ pub struct ScanSettings {
 struct ScanSettingsRepr {
     id: String,
     #[serde(default)]
+    source_file_ids: Vec<String>,
+    #[serde(default)]
     source_file_references: Vec<String>,
     #[serde(default)]
     source_file_refs: Vec<String>,
@@ -1000,8 +1002,8 @@ struct ScanSettingsRepr {
 
 impl From<ScanSettingsRepr> for ScanSettings {
     fn from(value: ScanSettingsRepr) -> Self {
-        let mut source_file_refs = value.source_file_references;
-        for id in value.source_file_refs {
+        let mut source_file_refs = value.source_file_ids;
+        for id in value.source_file_references.into_iter().chain(value.source_file_refs) {
             if !source_file_refs.contains(&id) {
                 source_file_refs.push(id);
             }
@@ -2473,11 +2475,14 @@ pub fn normalize_wire_metadata(metadata: &mut serde_json::Map<String, serde_json
         }));
     }
 
-    // Older producers used a different reference key and represented each target as a list.
+    // Older producers used a different reference key (upstream's `source_file_refs`, Draft 6's
+    // `source_file_references`, written by the converter through 0.19.4) and represented each target
+    // as a list. The spec's key since the 2026-11-29 revision is `source_file_ids`.
     for setting in metadata.get_mut("scan_settings_list").and_then(Value::as_array_mut).into_iter().flatten() {
         let Some(setting) = setting.as_object_mut() else { continue };
-        if let Some(legacy) = setting.remove("source_file_refs") {
-            let refs = setting.entry("source_file_references").or_insert_with(|| json!([]));
+        for key in ["source_file_references", "source_file_refs"] {
+            let Some(legacy) = setting.remove(key) else { continue };
+            let refs = setting.entry("source_file_ids").or_insert_with(|| json!([]));
             if let (Some(current), Some(legacy)) = (refs.as_array_mut(), legacy.as_array()) {
                 for id in legacy {
                     if !current.contains(id) {

@@ -878,7 +878,7 @@ const FILE_DESCRIPTION_BLOCK: &str = mzpeak_prototyping::constants::FILE_DESCRIP
 /// array ([`mzml_contact::Contact::index_json`]); nothing when there are none.
 fn contacts_block(contacts: &[mzml_contact::Contact]) -> Result<Option<(String, serde_json::Value)>> {
     if contacts.is_empty() { return Ok(None); }
-    let entries = contacts.iter().enumerate().map(|(i, c)| c.index_json(i)).collect::<Result<Vec<_>>>()?;
+    let entries: Vec<serde_json::Value> = contacts.iter().map(mzml_contact::Contact::index_json).collect();
     Ok(Some((FILE_DESCRIPTION_BLOCK.into(), serde_json::json!({"contacts": entries}))))
 }
 

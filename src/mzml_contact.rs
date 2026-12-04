@@ -4,13 +4,18 @@
 //! export. Owner decision D11 (2026-10-01): dropped by default — a published archive would spread a
 //! name, an e-mail and a street address with every copy — and carried under `--keep-contact`
 //! ([`crate::keep_contact`]): into the archive's `file_description.contacts` (the spec's own slot,
-//! `docs/archive/file_description.md`: `contact_name`, `contact_affiliation`, `parameters`), into
-//! the direct mzML export, and from the index into the export of an archive, each contact as the
-//! header states it, in order, every param kept.
+//! `docs/archive/file_description.md`), into the direct mzML export, and from the index into the
+//! export of an archive, each contact as the header states it, in order, every param kept.
+//!
+//! The spec revision of 2026-11-29 gives a contact `parameters` only (descendants of `MS:1000585`
+//! contact attribute, user params beside them); Draft 6 had dedicated `contact_name` and
+//! `contact_affiliation` fields, which the converter wrote from 0.19.0 through 0.19.4. An archive's
+//! contact is now the header's params as stated; an older archive's dedicated fields are read back
+//! as the params they came from ([`normalize`]), so its export and a filter rewrite of it carry
+//! the contact in the current form.
 //!
 //! [`read`] takes the contacts from the header's text, as [`crate::imaging::read_file_content`]
-//! takes the file content. The two dedicated fields and the remaining parameters are restored
-//! to one mzML contact on export.
+//! takes the file content.
 
 use std::collections::HashMap;
 use std::io::BufRead;
@@ -43,10 +48,9 @@ impl Contact {
         self.value_of(NAME).or_else(|| self.params.first().and_then(|p| p.value.as_str())).unwrap_or("(no value)").into()
     }
 
-    pub fn index_json(&self, i: usize) -> Result<Value> {
-        let mut record = json!({"parameters": self.params});
-        normalize(&mut record, i)?;
-        Ok(record)
+    /// The archive form: the params as stated, in order (the spec's parameters-only contact).
+    pub fn index_json(&self) -> Value {
+        json!({"parameters": self.params})
     }
 
     pub fn xml(&self, cvs: &[crate::mzml_header::Cv]) -> String {
@@ -63,64 +67,46 @@ impl Contact {
     }
 }
 
-/// Draft 6 requires dedicated name and affiliation fields. Refuse conflicting data that
-/// cannot be represented in one string. Legacy archives and new mzML imports use the same rule.
+/// Bring a stored contact to the spec's parameters-only form (2026-11-29 revision). An archive
+/// written by 0.19.0 through 0.19.4 holds a contact's `MS:1000586` name and `MS:1000590`
+/// affiliation in the Draft 6 fields `contact_name` / `contact_affiliation`, the param's other
+/// attributes (a source's own label for the term) under `x-mzpeakconverter-legacy-contact-parameters`:
+/// each field becomes its param again, first in the list as those archives read back, with the
+/// attributes it came with, unless the list already holds that term with that value. A contact
+/// already in the current form is left as it is; keys the converter does not own stay.
 pub(crate) fn normalize(contact: &mut Value, i: usize) -> Result<()> {
-    let Some(contact) = contact.as_object_mut() else { anyhow::bail!("file_description.contacts[{i}] must be an object") };
-    let mut preserved = Vec::new();
+    let Some(contact) = contact.as_object_mut() else { bail!("file_description.contacts[{i}] must be an object") };
+    let mut legacy = match contact.remove(LEGACY_PARAMETERS) {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items,
+        Some(_) => bail!("file_description.contacts[{i}].{LEGACY_PARAMETERS} must be an array"),
+    };
+    let mut restored = Vec::new();
     for (field, accession, canonical_name) in DEDICATED {
-        let mut dedicated = match contact.get(field) {
-            None | Some(Value::Null) => None,
-            Some(Value::String(text)) => Some(text.clone()),
+        let text = match contact.remove(field) {
+            None | Some(Value::Null) => continue,
+            Some(Value::String(text)) => text,
             Some(_) => bail!("file_description.contacts[{i}].{field} must be a string"),
         };
-        let parameters = contact.entry("parameters").or_insert_with(|| Value::Array(Vec::new()));
-        let Some(parameters) = parameters.as_array_mut() else {
-            bail!("file_description.contacts[{i}].parameters must be an array");
-        };
-        let is_special = |param: &Value| param.get("accession").and_then(Value::as_str) == Some(accession);
-        for param in parameters.iter().filter(|param| is_special(param)) {
-            let Some(value) = param.get("value").and_then(Value::as_str) else {
-                bail!("file_description.contacts[{i}] {accession} cannot be represented as {field}: expected a string value");
-            };
-            let attributes = param.as_object().expect("an accession is an object property");
-            if param.get("unit").is_some_and(|unit| !unit.is_null()) {
-                bail!("file_description.contacts[{i}] {accession} cannot be represented as {field}: has a defined unit");
-            }
-            let extra: serde_json::Map<String, Value> = attributes.iter().filter(|(key, value)| {
-                match key.as_str() {
-                    "accession" | "value" | "unit" => false,
-                    "name" => !value.is_null() && value.as_str() != Some(canonical_name),
-                    _ => true,
+        let mut param = json!({"name": canonical_name, "accession": accession, "unit": null, "value": text});
+        if let Some(at) = legacy.iter().position(|p| p.get("field").and_then(Value::as_str) == Some(field)) {
+            if let Some(attributes) = legacy.remove(at).get("attributes").and_then(Value::as_object) {
+                for (key, value) in attributes {
+                    param[key] = value.clone();
                 }
-            }).map(|(key, value)| (key.clone(), value.clone())).collect();
-            if !extra.is_empty() {
-                preserved.push(json!({"field": field, "attributes": extra}));
-            }
-            if let Some(existing) = &dedicated {
-                if existing != value {
-                    bail!("file_description.contacts[{i}] has conflicting values for {field} ({accession})");
-                }
-            } else {
-                dedicated = Some(value.to_owned());
             }
         }
-        parameters.retain(|param| !is_special(param));
-        if let Some(value) = dedicated {
-            contact.insert(field.into(), Value::String(value));
-        } else {
-            contact.remove(field);
-        }
+        restored.push(param);
     }
-    if !preserved.is_empty() {
-        let extension = contact.entry(LEGACY_PARAMETERS).or_insert_with(|| Value::Array(Vec::new()))
-            .as_array_mut().with_context(|| format!("file_description.contacts[{i}].{LEGACY_PARAMETERS} must be an array to preserve legacy parameters"))?;
-        for param in preserved {
-            if !extension.contains(&param) {
-                extension.push(param);
-            }
-        }
+    if !legacy.is_empty() {
+        contact.insert(LEGACY_PARAMETERS.into(), Value::Array(legacy));
     }
+    let parameters = contact.entry("parameters").or_insert_with(|| Value::Array(Vec::new()));
+    let Some(parameters) = parameters.as_array_mut() else {
+        bail!("file_description.contacts[{i}].parameters must be an array");
+    };
+    restored.retain(|r| !parameters.iter().any(|p| p.get("accession") == r.get("accession") && p.get("value") == r.get("value")));
+    parameters.splice(0..0, restored);
     Ok(())
 }
 
@@ -205,30 +191,19 @@ pub fn read_from(input: impl BufRead) -> Result<Vec<Contact>> {
     }).collect()
 }
 
+/// The contacts an archive's index states, in either stored form ([`normalize`]).
 pub fn from_index(file_description: Option<&Value>) -> Result<Vec<Contact>> {
     let Some(list) = file_description.and_then(|fd| fd.get("contacts")) else { return Ok(Vec::new()) };
-    list.as_array().context("file_description.contacts must be an array")?.iter().map(|c| {
+    list.as_array().context("file_description.contacts must be an array")?.iter().enumerate().map(|(i, c)| {
+        let mut c = c.clone();
+        normalize(&mut c, i)?;
         let mut params = Vec::new();
         if let Some(items) = c.get("parameters") {
             for p in items.as_array().context("contact parameters must be an array")? {
                 params.push(serde_json::from_value::<ProductParameter>(p.clone()).context("invalid contact parameter")?);
             }
         }
-        let mut dedicated = Vec::new();
-        for (key, accession, canonical_name) in DEDICATED {
-            if let Some(value) = c.get(key).filter(|v| !v.is_null()) {
-                let text = value.as_str().with_context(|| format!("contact {key} must be a string"))?;
-                if !params.iter().any(|p| p.accession.as_deref() == Some(accession) && p.value.as_str() == Some(text)) {
-                    let name = c.get(LEGACY_PARAMETERS).and_then(Value::as_array).into_iter().flatten()
-                        .filter(|p| p["field"].as_str() == Some(key))
-                        .find_map(|p| p["attributes"]["name"].as_str())
-                        .unwrap_or(canonical_name);
-                    dedicated.push(ProductParameter { name: name.into(), accession: Some(accession.into()), unit: None, value: value.clone() });
-                }
-            }
-        }
-        dedicated.extend(params);
-        Ok(Contact { params: dedicated })
+        Ok(Contact { params })
     }).collect()
 }
 
@@ -268,18 +243,20 @@ mod tests {
         assert_eq!(first.params[4], ProductParameter { unit: None, accession: None, name: "role".into(), value: "PI".into() });
         assert_eq!(first.summary(), "Thorsten Schramm");
 
-        let json = first.index_json(0).unwrap();
-        assert_eq!(json["contact_name"], "Thorsten Schramm");
-        assert_eq!(json["contact_affiliation"], "Institut für Anorganische & Analytische Chemie");
+        // The archive form: the params as stated, in order (parameters only, spec revision 2026-11-29).
+        let json = first.index_json();
+        assert!(json.get("contact_name").is_none() && json.get("contact_affiliation").is_none(), "{json:#}");
         let params = json["parameters"].as_array().unwrap();
-        assert_eq!(params.len(), 3, "{json:#}");
-        assert_eq!((params[0]["accession"].as_str(), params[0]["value"].as_str()), (Some("MS:1000587"), Some("Schubertstraße 60")));
-        assert_eq!((params[2].get("accession").and_then(|a| a.as_str()), params[2]["name"].as_str()), (None, Some("role")), "{:#}", params[2]);
+        assert_eq!(params.len(), 5, "{json:#}");
+        assert_eq!((params[0]["accession"].as_str(), params[0]["value"].as_str()), (Some("MS:1000586"), Some("Thorsten Schramm")));
+        assert_eq!((params[1]["accession"].as_str(), params[1]["name"].as_str()), (Some("MS:1000590"), Some("contact organization")));
+        assert_eq!((params[2]["accession"].as_str(), params[2]["value"].as_str()), (Some("MS:1000587"), Some("Schubertstraße 60")));
+        assert_eq!((params[4].get("accession").and_then(|a| a.as_str()), params[4]["name"].as_str()), (None, Some("role")), "{:#}", params[4]);
 
         // Back from the index as it was, and the XML as the header states it.
-        let fd = serde_json::json!({"contents": [], "source_files": [], "contacts": contacts.iter().enumerate().map(|(i,c)| c.index_json(i).unwrap()).collect::<Vec<_>>()});
+        let fd = serde_json::json!({"contents": [], "source_files": [], "contacts": contacts.iter().map(Contact::index_json).collect::<Vec<_>>()});
         let back = from_index(Some(&fd)).unwrap();
-        for (i, restored) in back.iter().enumerate() { assert_eq!(restored.index_json(i).unwrap(), fd["contacts"][i]); }
+        for (i, restored) in back.iter().enumerate() { assert_eq!(restored.index_json(), fd["contacts"][i]); }
         assert!(from_index(Some(&serde_json::json!({"contents": []}))).unwrap().is_empty() && from_index(None).unwrap().is_empty());
         let xml = first.xml(&[]);
         assert!(xml.starts_with("      <contact>\n        <cvParam cvRef=\"MS\" accession=\"MS:1000586\" name=\"contact name\" value=\"Thorsten Schramm\"/>\n"), "{xml}");
@@ -294,31 +271,44 @@ mod tests {
         <userParam name="duration" value="4" type="xsd:int" unitAccession="UO:0000010"/>
         </referenceableParamGroup></referenceableParamGroupList></mzML>"#;
         let contact = read_from(xml.as_bytes()).unwrap().remove(0);
-        let stored = contact.index_json(0).unwrap();
-        assert_eq!(stored["contact_name"], "42");
-        assert!(stored.get("contact_affiliation").is_none());
-        assert_eq!(stored["parameters"][0]["value"], 4);
-        assert_eq!(stored["parameters"][0]["unit"], "UO:0000010");
+        let stored = contact.index_json();
+        assert!(stored.get("contact_name").is_none());
+        assert_eq!((stored["parameters"][0]["accession"].as_str(), stored["parameters"][0]["value"].as_str()), (Some(NAME), Some("42")));
+        assert_eq!(stored["parameters"][1]["value"], 4);
+        assert_eq!(stored["parameters"][1]["unit"], "UO:0000010");
         let export = contact.xml(&[]);
         assert!(export.contains(r#"accession="MS:1000586" name="contact name" value="42""#));
         let reread = read_from(export.as_bytes()).unwrap().remove(0);
-        assert_eq!(reread.index_json(0).unwrap(), stored);
+        assert_eq!(reread.index_json(), stored);
         assert!(read_from(xml.replace(r#"ref="contact""#, r#"ref="absent""#).as_bytes()).is_err());
     }
 
+    /// An archive of 0.19.0-0.19.4 holds the name and affiliation in Draft 6's dedicated fields:
+    /// read back as their params, first, with the source's own label, once; a value the list
+    /// already holds is not repeated, and a conflicting one is kept beside it.
     #[test]
-    fn legacy_dedicated_and_repeated_fields_restore_once_and_conflicts_are_reported() {
-        let mut item = json!({"contact_name":"Name","parameters":[{"accession":NAME,"name":"contact name","value":"Name"},
-            {"accession":"LAB:alpha","name":"laboratory role","unit":"LAB:hours","value":[1,2]}]});
+    fn legacy_dedicated_fields_read_back_as_their_params() {
+        let item = json!({"contact_name":"Name", "contact_affiliation":"Lab",
+            "parameters":[{"accession":NAME,"name":"contact name","value":"Name"},
+                {"accession":"LAB:alpha","name":"laboratory role","unit":"LAB:hours","value":[1,2]}],
+            LEGACY_PARAMETERS: [{"field":"contact_affiliation","attributes":{"name":"Institut"}}]});
         let as_contact = |item: &Value| from_index(Some(&json!({"contacts":[item]}))).unwrap().remove(0);
         let c = as_contact(&item);
-        assert_eq!(c.params.len(), 2);
-        let stored = c.index_json(0).unwrap();
-        assert_eq!(stored["parameters"][0]["accession"], "LAB:alpha");
+        assert_eq!(c.params.len(), 3, "{c:#?}");
+        let stored = c.index_json();
+        assert_eq!(stored, json!({"parameters":[
+            {"accession":AFFILIATION,"name":"Institut","unit":null,"value":"Lab"},
+            {"accession":NAME,"name":"contact name","unit":null,"value":"Name"},
+            {"accession":"LAB:alpha","name":"laboratory role","unit":"LAB:hours","value":[1,2]}]}));
         let xml = c.xml(&[]);
-        assert_eq!(read_from(xml.as_bytes()).unwrap()[0].index_json(0).unwrap(), stored);
-        item["parameters"][0]["value"] = "Different".into();
-        assert!(as_contact(&item).index_json(0).unwrap_err().to_string().contains("conflicting"));
+        assert_eq!(read_from(xml.as_bytes()).unwrap()[0].index_json(), stored);
+        let mut conflicting = item.clone();
+        conflicting["parameters"][0]["value"] = "Different".into();
+        let c = as_contact(&conflicting);
+        assert_eq!(c.params.iter().filter(|p| p.accession.as_deref() == Some(NAME)).count(), 2, "{c:#?}");
+        let mut malformed = item.clone();
+        malformed["contact_name"] = json!(17);
+        assert!(from_index(Some(&json!({"contacts":[malformed]}))).unwrap_err().to_string().contains("must be a string"));
     }
 
     #[test]
@@ -328,18 +318,15 @@ mod tests {
             <userParam name="Rôle" value="Correspondant"/>
             </contact></fileDescription></mzML>"#;
         let contact = read_from(source.as_bytes()).unwrap().remove(0);
-        let stored = contact.index_json(0).unwrap();
-        assert_eq!(stored["contact_name"], "E. Auteur");
-        assert_eq!(stored["parameters"].as_array().unwrap().len(), 1);
-        assert_eq!(stored[LEGACY_PARAMETERS], json!([{"field":"contact_name",
-            "attributes":{"name":"Nom du contact"}}]));
-        let serialized = stored.to_string();
-        assert!(!serialized.contains(NAME));
-        assert_eq!(serialized.matches("E. Auteur").count(), 1);
+        let stored = contact.index_json();
+        assert_eq!(stored["parameters"].as_array().unwrap().len(), 2);
+        assert_eq!((stored["parameters"][0]["name"].as_str(), stored["parameters"][0]["value"].as_str()), (Some("Nom du contact"), Some("E. Auteur")));
+        assert!(stored.get(LEGACY_PARAMETERS).is_none());
+        assert_eq!(stored.to_string().matches("E. Auteur").count(), 1);
         let out = from_index(Some(&json!({"contacts":[stored]}))).unwrap()[0].xml(&[]);
         assert!(out.contains(r#"accession="MS:1000586" name="Nom du contact" value="E. Auteur""#), "{out}");
         assert!(out.contains(r#"<userParam name="Rôle" value="Correspondant"/>"#), "{out}");
-        assert_eq!(read_from(out.as_bytes()).unwrap()[0].index_json(0).unwrap(), stored);
+        assert_eq!(read_from(out.as_bytes()).unwrap()[0].index_json(), stored);
     }
 
     /// A header without a contact, and one whose text ends before the file description does.

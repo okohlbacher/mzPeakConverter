@@ -510,10 +510,10 @@ is_a: UO:0000000
         ontology = check_draft6.SignalOntology([obo])
         rule = next(r for r in self.spec.schemas["semantic_rules"]["cv_mapping_rule_list"]
                     if r["id"] == "contact_must")
-        for params, error in [([], False), ([{"accession": "MS:1000586"}], True),
-                              ([{"accession": "MS:1000586"}, {"accession": "MS:1000590"}], True)]:
+        for params in [[], [{"accession": "MS:1000586"}],
+                       [{"accession": "MS:1000586"}, {"accession": "MS:1000590"}]]:
             with self.subTest(params=params):
-                contact = {"contact_name": "Name", "contact_affiliation": "Institute", "parameters": params}
+                contact = {"parameters": params}
                 index = {"metadata": {"file_description": {"contacts": [contact]}}}
                 rep = check_draft6.Report("contact")
                 ontology.check_file_rules(index, [rule], rep)
@@ -521,7 +521,7 @@ is_a: UO:0000000
                 idx = build(path, {})
                 idx["metadata"]["file_description"] = {"contents": [], "source_files": [], "contacts": [contact]}
                 build(path, {}, index=idx)
-                self.assertEqual("contact_dedicated_fields" in self.codes(check_draft6.check_archive(path, self.spec)), error)
+                self.assertNotIn("contact_dedicated_fields", self.codes(check_draft6.check_archive(path, self.spec)))
                 self.assertEqual([w["code"] for w in rep.warnings], ["contact_mapping_conflict"])
                 self.assertIn(f"satisfied={len(params) == 2}", rep.warnings[0]["message"])
 

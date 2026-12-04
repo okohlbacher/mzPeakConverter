@@ -219,8 +219,11 @@ class SignalOntology:
                     logic = rule["cv_terms_combination_logic"]
                     satisfied = {"AND": all(result), "OR": any(result), "XOR": sum(result) == 1}[logic]
                     if rule_id == "contact_must":
+                        # Draft 6's rule asks for name AND affiliation; the spec revision of
+                        # 2026-11-29 (parameters-only contacts) asks for one descendant of
+                        # MS:1000585. Reported, not failed: the pinned rule is the stricter one.
                         rep.warn("contact_mapping_conflict", "mzpeak_index.json",
-                                 f"{path}: dedicated-field and contact parameter requirements conflict; "
+                                 f"{path}: Draft 6 contact_must and the 2026-11-29 contact rule differ; "
                                  f"literal contact_must satisfied={satisfied}")
                     elif not satisfied:
                         code = "software_name_cardinality" if rule_id == "software_must" else "file_cv_rule"
@@ -504,12 +507,8 @@ def _check(arc, spec, rep, ontology, deep_ctx=None):
         return
     files = [f for f in idx.get("files", []) if isinstance(f, dict) and isinstance(f.get("name"), str)]
     meta = idx.get("metadata") if isinstance(idx.get("metadata"), dict) else {}
-    for contact, path in _mapping_values(idx, ["metadata", "file_description", "contacts[]"]):
-        repeated = sorted({accession for accession, _ in _mapping_values(contact, ["parameters[]", "accession"])
-                           if isinstance(accession, str) and accession in {"MS:1000586", "MS:1000590"}})
-        if repeated:
-            rep.error("contact_dedicated_fields", "mzpeak_index.json",
-                      f"{path}: {repeated} must use dedicated contact fields")
+    # Contacts are parameters only since the spec revision of 2026-11-29 (file_description.md):
+    # MS:1000586/MS:1000590 belong in `parameters`, and Draft 6's dedicated fields are not checked.
     if ontology is not None:
         ontology.check_file_rules(idx, spec.schemas["semantic_rules"]["cv_mapping_rule_list"], rep)
 

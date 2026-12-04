@@ -29,7 +29,10 @@ pub struct AuxiliaryArray {
     pub items: i64,
     pub unit: Option<CURIE>,
     pub parameters: Vec<Param>,
-    pub data_processing_ref: Option<Box<str>>,
+    /// The spec's `data_processing_id` (upstream's field name; the serialized struct reads the
+    /// converter's former field name too).
+    #[serde(alias = "data_processing_ref")]
+    pub data_processing_id: Option<Box<str>>,
 }
 
 impl From<AuxiliaryArray> for DataArray {
@@ -86,7 +89,7 @@ impl AuxiliaryArray {
         let mut result = DataArray::wrap(&name, dtype, data);
         result.compression = chosen_compression;
         result.unit = self.unit.map(|c| Unit::from_curie(&c)).unwrap_or_default();
-        result.set_data_processing_reference(self.data_processing_ref);
+        result.set_data_processing_reference(self.data_processing_id);
         if !self.parameters.is_empty() {
             result.params = Some(Box::new(
                 self.parameters.into_iter().map(Param::from).collect(),
@@ -101,7 +104,7 @@ impl AuxiliaryArray {
         let mut source = source.clone();
         source.decode_and_store()?;
         let items = (source.data.len() / source.dtype.size_of()) as i64;
-        let data_processing_ref = source.data_processing_reference().map(Into::into);
+        let data_processing_id = source.data_processing_reference().map(Into::into);
         let data = source.data;
 
         let compression = BinaryCompressionType::NoCompression
@@ -128,7 +131,7 @@ impl AuxiliaryArray {
             items,
             unit,
             parameters: Default::default(),
-            data_processing_ref,
+            data_processing_id,
         };
         if let Some(params) = source.params {
             this.parameters.extend(params.iter().cloned());

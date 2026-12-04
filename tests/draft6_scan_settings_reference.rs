@@ -270,7 +270,7 @@ fn run_parameters_and_legacy_scan_settings_survive_rewrite_and_mzml_export() {
     assert_eq!(expected[2]["value"], 4);
     let given_setting = &meta["scan_settings_list"][0];
     assert_eq!(
-        given_setting["source_file_references"],
+        given_setting["source_file_ids"],
         serde_json::json!(["sf_parameters"])
     );
 
@@ -302,7 +302,7 @@ fn run_parameters_and_legacy_scan_settings_survive_rewrite_and_mzml_export() {
         given_setting["targets"]
     );
     assert_eq!(
-        rewritten["scan_settings_list"][0]["source_file_references"],
+        rewritten["scan_settings_list"][0]["source_file_ids"],
         serde_json::json!(["sf_parameters", "tiny1.yep"])
     );
     assert!(

@@ -2353,7 +2353,7 @@ impl StructVisitor<AuxiliaryArray> for AuxiliaryArrayBuilder {
         self.unit.append_option(item.unit.as_ref());
         self.parameters.append_value(&item.parameters.as_slice());
         self.data_processing_ref
-            .append_option(item.data_processing_ref.as_ref());
+            .append_option(item.data_processing_id.as_ref());
         true
     }
 }
