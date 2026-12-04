@@ -6,7 +6,8 @@
 //! lane built the published native SciEX corpus archives. What it decides without the glue lives in
 //! `src/sciex_run.rs`, tested on every host, and `tests/sciex_abi_pin.rs` holds this file and
 //! `glue/sciex/Glue.cs` to one ABI. Not yet run on Windows: the precursor read (glue ABI 2), the
-//! value-change counts (ABI 3), the version handshake and the once-per-process boot.
+//! value-change counts (ABI 3), the f64 intensity handover (ABI 4), the version handshake and the
+//! once-per-process boot.
 //!
 //! ## How it works
 //!
@@ -84,6 +85,15 @@
 //!
 //! sciex_data_free(handle: i64, mz_ptr: *const f64, int_ptr: *const f32)
 //!     // release the pins handed out by the immediately preceding sciex_spectrum_data.
+//!
+//! sciex_spectrum_data_v3(handle, index, out_mz_ptr: *mut *const f64,
+//!                        out_int_ptr: *mut *const f64, out_len, out_changes) -> i32
+//!     // ABI 4: the same as v2, with the intensities as the f64 Clearcore2 returns (NaN still set
+//!     // to 0, ±Inf to ±f32::MAX, both counted). The lane narrows them to f32 itself and counts
+//!     // the rounding (`sciex_run::narrow_intensities`); v2 narrowed in the glue, uncounted.
+//!
+//! sciex_data_free_v3(handle: i64, mz_ptr: *const f64, int_ptr: *const f64)
+//!     // release the pins handed out by sciex_spectrum_data_v3.
 //!
 //! LastError(buf: *mut u16, cap: i32) -> i32
 //!     // best-effort diagnostics: copy the glue's stashed last-error message (UTF-16, NOT
@@ -221,8 +231,8 @@ const _: () = assert!(std::mem::size_of::<SciexValueChanges>() == 24);
 
 /// ABI generation this binary requires from the glue DLL. 1 = the glue before the handshake (no
 /// `SciexAbiVersion` export); 2 = + `SpectrumMetaV2` (precursor facts); 3 = + `SpectrumDataV2`
-/// (value-change counts).
-const REQUIRED_ABI_VERSION: i32 = 3;
+/// (value-change counts); 4 = + `SpectrumDataV3` / `DataFreeV3` (f64 intensities).
+const REQUIRED_ABI_VERSION: i32 = 4;
 
 // Function-pointer signatures for the glue's `[UnmanagedCallersOnly]` exports. The
 // `extern "system"` calling convention matches what `UnmanagedCallersOnly` emits and what
@@ -238,6 +248,9 @@ type SciexSpectrumData =
 type SciexSpectrumDataV2 =
     extern "system" fn(i64, i64, *mut *const f64, *mut *const f32, *mut i64, *mut SciexValueChanges) -> i32;
 type SciexDataFree = extern "system" fn(i64, *const f64, *const f32);
+type SciexSpectrumDataV3 =
+    extern "system" fn(i64, i64, *mut *const f64, *mut *const f64, *mut i64, *mut SciexValueChanges) -> i32;
+type SciexDataFreeV3 = extern "system" fn(i64, *const f64, *const f64);
 /// `LastError(buf: *mut u16, cap: i32) -> i32` — fill-buffer diagnostics getter. Copies the
 /// glue's stashed last-error message (UTF-16, NOT NUL-terminated unless room) into `buf` for up
 /// to `cap` code units, and returns the FULL length in UTF-16 code units so the caller can detect
@@ -255,8 +268,8 @@ struct GlueApi {
     close: SciexClose,
     spectrum_count: SciexSpectrumCount,
     spectrum_meta_v2: SciexSpectrumMetaV2Fn,
-    spectrum_data_v2: SciexSpectrumDataV2,
-    data_free: SciexDataFree,
+    spectrum_data_v3: SciexSpectrumDataV3,
+    data_free_v3: SciexDataFreeV3,
     last_error: SciexLastError,
     run_info: SciexRunInfoFn,
     run_string: SciexRunStringFn,
@@ -387,15 +400,25 @@ impl GlueApi {
                 pdcstr!("SpectrumData"),
             )
             .map_err(|e| anyhow!("resolving glue export SpectrumData: {e}"))?;
-        let spectrum_data_v2 = *loader
+        // Like the V1 exports: resolved by name, never called since ABI 4.
+        let _spectrum_data_v2: SciexSpectrumDataV2 = *loader
             .get_function_with_unmanaged_callers_only::<SciexSpectrumDataV2>(
                 ty,
                 pdcstr!("SpectrumDataV2"),
             )
             .map_err(|e| anyhow!("resolving glue export SpectrumDataV2: {e}"))?;
-        let data_free = *loader
+        let _data_free: SciexDataFree = *loader
             .get_function_with_unmanaged_callers_only::<SciexDataFree>(ty, pdcstr!("DataFree"))
             .map_err(|e| anyhow!("resolving glue export DataFree: {e}"))?;
+        let spectrum_data_v3 = *loader
+            .get_function_with_unmanaged_callers_only::<SciexSpectrumDataV3>(
+                ty,
+                pdcstr!("SpectrumDataV3"),
+            )
+            .map_err(|e| anyhow!("resolving glue export SpectrumDataV3: {e}"))?;
+        let data_free_v3 = *loader
+            .get_function_with_unmanaged_callers_only::<SciexDataFreeV3>(ty, pdcstr!("DataFreeV3"))
+            .map_err(|e| anyhow!("resolving glue export DataFreeV3: {e}"))?;
         let last_error = *loader
             .get_function_with_unmanaged_callers_only::<SciexLastError>(ty, pdcstr!("LastError"))
             .map_err(|e| anyhow!("resolving glue export LastError: {e}"))?;
@@ -413,8 +436,8 @@ impl GlueApi {
             close,
             spectrum_count,
             spectrum_meta_v2,
-            spectrum_data_v2,
-            data_free,
+            spectrum_data_v3,
+            data_free_v3,
             last_error,
             run_info,
             run_string,
@@ -461,6 +484,8 @@ pub struct SciexReader {
     /// The glue's value changes, summed over the spectra read since the last
     /// [`take_value_changes`](Self::take_value_changes).
     value_changes: std::cell::Cell<crate::sciex_run::GlueValueChanges>,
+    /// Intensities [`SciexReader::spectrum`] stored as another float32 than Clearcore2's double.
+    rounded_to_f32: std::cell::Cell<u64>,
     /// The managed handle / runtime is not known to be thread-safe and FFI calls through it
     /// must not happen concurrently. A raw-pointer marker makes [`SciexReader`] neither `Send`
     /// nor `Sync`, so the type system prevents cross-thread sharing. Sound for the existing
@@ -526,6 +551,7 @@ impl SciexReader {
             selected: None,
             collision_only_instrument: false,
             value_changes: Default::default(),
+            rounded_to_f32: Default::default(),
             _not_thread_safe: PhantomData,
         };
         let instrument = reader.run_string(1);
@@ -697,19 +723,19 @@ impl SciexReader {
         Ok(meta)
     }
 
-    /// Fetch one spectrum's `(m/z f64, intensity f32)` arrays via the glue, copying them into
-    /// owned `Vec`s and releasing the managed pins. Both arrays share one length.
-    fn peaks(&self, i: usize) -> Result<(Vec<f64>, Vec<f32>)> {
+    /// Fetch one spectrum's `(m/z f64, intensity f64)` arrays via the glue (`SpectrumDataV3`),
+    /// copying them into owned `Vec`s and releasing the managed pins. Both arrays share one length.
+    fn peaks(&self, i: usize) -> Result<(Vec<f64>, Vec<f64>)> {
         let index = i64::try_from(i).map_err(|_| anyhow!("SciEX index {i} does not fit in i64"))?;
         let mut mz_ptr: *const f64 = std::ptr::null();
-        let mut int_ptr: *const f32 = std::ptr::null();
+        let mut int_ptr: *const f64 = std::ptr::null();
         let mut len: i64 = 0;
         let mut changes = SciexValueChanges::default();
 
         // SAFETY: all four out-params are valid writable locals. On success the glue writes two
         // pinned array pointers, a shared length and its value-change counts; we own the
         // obligation to call `data_free` afterwards (done unconditionally below).
-        let rc = (self.api.spectrum_data_v2)(
+        let rc = (self.api.spectrum_data_v3)(
             self.handle,
             index,
             &mut mz_ptr as *mut _,
@@ -719,7 +745,7 @@ impl SciexReader {
         );
         if rc != 0 {
             bail!(
-                "SciEX glue SpectrumDataV2 failed for index {i} (rc {rc}): {}",
+                "SciEX glue SpectrumDataV3 failed for index {i} (rc {rc}): {}",
                 self.api.last_error().unwrap_or_default()
             );
         }
@@ -735,14 +761,14 @@ impl SciexReader {
             api: &'a GlueApi,
             handle: i64,
             mz_ptr: *const f64,
-            int_ptr: *const f32,
+            int_ptr: *const f64,
             armed: bool,
         }
         impl Drop for PinGuard<'_> {
             fn drop(&mut self) {
                 if self.armed {
                     // Passing a null pointer is a no-op on the glue side.
-                    (self.api.data_free)(self.handle, self.mz_ptr, self.int_ptr);
+                    (self.api.data_free_v3)(self.handle, self.mz_ptr, self.int_ptr);
                 }
             }
         }
@@ -783,14 +809,43 @@ impl SciexReader {
         // disarm so Drop doesn't double-free — data_free already removed the entry, but disarming
         // keeps the contract single-call).
         guard.armed = false;
-        (self.api.data_free)(self.handle, mz_ptr, int_ptr);
+        (self.api.data_free_v3)(self.handle, mz_ptr, int_ptr);
 
         Ok((mz, intensity))
     }
 
-    /// Build the mzdata spectrum for spectrum `i` (0-based reader order). Built identically to
-    /// [`crate::bruker_tsf::TsfReader::spectrum`].
+    /// Spectrum `i` with its intensities narrowed to the f32 the lanes store ([`Self::narrow`]), as
+    /// the glue handed them over through ABI 3: what `--to mzml` writes. The archive lane reads
+    /// [`Self::spectrum_f64`] and narrows itself, counting the rounding.
     pub fn spectrum(&self, i: usize) -> Result<MultiLayerSpectrum> {
+        let mut spec = self.spectrum_f64(i)?;
+        let rounded = self.narrow(&mut spec)?;
+        self.rounded_to_f32.set(self.rounded_to_f32.get() + rounded);
+        Ok(spec)
+    }
+
+    /// Narrow `spec`'s f64 intensity array to f32 ([`crate::sciex_run::narrow_intensities`]): a
+    /// value beyond the f32 range is clamped and counted with the glue's clamps
+    /// (`sciex:clamp-intensity-to-f32`); returns how many stored values differ from Clearcore2's
+    /// (`intensity-f32-rounding`, for the lane to count).
+    pub fn narrow(&self, spec: &mut MultiLayerSpectrum) -> Result<u64> {
+        let Some(arrays) = spec.arrays.as_mut() else { return Ok(0) };
+        let n = crate::sciex_run::narrow_intensities(arrays)?;
+        let mut tally = self.value_changes.get();
+        tally.add(0, i64::try_from(n.clamped).unwrap_or(i64::MAX), 0);
+        self.value_changes.set(tally);
+        Ok(n.rounded)
+    }
+
+    /// How many intensities [`Self::spectrum`] stored as a float32 that is another value than
+    /// Clearcore2's double, since the last call; resets the count.
+    pub fn take_rounded_to_f32(&self) -> u64 {
+        self.rounded_to_f32.take()
+    }
+
+    /// Build the mzdata spectrum for spectrum `i` (0-based reader order), its intensities the f64
+    /// Clearcore2 returned. Built like [`crate::bruker_tsf::TsfReader::spectrum`] otherwise.
+    pub fn spectrum_f64(&self, i: usize) -> Result<MultiLayerSpectrum> {
         if i >= self.len() {
             bail!("SciEX spectrum index {i} out of range (len {})", self.len());
         }
@@ -807,7 +862,7 @@ impl SciexReader {
         arrays.add(mz_da);
         let mut int_da = DataArray::wrap(
             &ArrayType::IntensityArray,
-            BinaryDataArrayType::Float32,
+            BinaryDataArrayType::Float64,
             Vec::new(),
         );
         int_da

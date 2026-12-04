@@ -14,6 +14,55 @@ use mzdata::meta::DissociationMethodTerm;
 use mzdata::params::{Param, ParamDescribed, Unit};
 use mzdata::spectrum::{Activation, IsolationWindow, IsolationWindowState, Precursor, SelectedIon};
 
+/// What narrowing one spectrum's 64-bit intensities to the 32-bit floats the lanes store changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Narrowed {
+    /// Values whose stored float32 is another value than the double Clearcore2 returned
+    /// (`(x as f32) as f64 != x`), the clamped ones included: `intensity-f32-rounding`.
+    pub rounded: u64,
+    /// Finite values beyond ±`f32::MAX`, stored as ±`f32::MAX`: `sciex:clamp-intensity-to-f32`.
+    pub clamped: u64,
+}
+
+/// Narrow the 64-bit float intensity array of `arrays` (what the glue hands over since ABI 4,
+/// `SpectrumDataV3`) to the 32-bit floats both SciEX lanes store, and count what that changed.
+/// Through ABI 3 the glue narrowed before handing over, so the lane could not count the rounding
+/// (BACKLOG, the 0.17.0 audit). A value beyond the float32 range is clamped (the glue's ABI 3
+/// rule); NaN cannot arrive (the glue maps it to 0) and is kept. Any other array, or no intensity
+/// array, is left alone.
+pub fn narrow_intensities(arrays: &mut mzdata::spectrum::BinaryArrayMap) -> anyhow::Result<Narrowed> {
+    use mzdata::prelude::*;
+    use mzdata::spectrum::bindata::{ArrayType, BinaryDataArrayType, DataArray};
+    let mut out = Narrowed::default();
+    let Some(array) = arrays.get_mut(&ArrayType::IntensityArray) else { return Ok(out) };
+    if array.dtype != BinaryDataArrayType::Float64 {
+        return Ok(out);
+    }
+    let wide = array.to_f64().map_err(|e| anyhow::anyhow!("decoding SciEX intensity: {e}"))?;
+    let narrow: Vec<f32> = wide
+        .iter()
+        .map(|&x| {
+            let y = if x > f64::from(f32::MAX) {
+                out.clamped += 1;
+                f32::MAX
+            } else if x < -f64::from(f32::MAX) {
+                out.clamped += 1;
+                -f32::MAX
+            } else {
+                x as f32
+            };
+            out.rounded += u64::from(!x.is_nan() && f64::from(y) != x);
+            y
+        })
+        .collect();
+    let mut stored = DataArray::wrap(&ArrayType::IntensityArray, BinaryDataArrayType::Float32, Vec::new());
+    stored.update_buffer(narrow.as_slice()).map_err(|e| anyhow::anyhow!("encoding SciEX intensity: {e}"))?;
+    stored.unit = array.unit;
+    stored.params = array.params.take();
+    *array = stored;
+    Ok(out)
+}
+
 /// Run-level counts the glue gathered while indexing the file.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SciexRunInfo {
@@ -255,6 +304,32 @@ mod tests {
     use mzdata::params::{ParamDescribed, Unit};
     use mzdata::spectrum::IsolationWindowState;
     use std::path::Path;
+
+    /// Clearcore2's doubles reach the lane (glue ABI 4) and are narrowed there, counted: a value a
+    /// float32 holds is kept bit for bit, one it does not is rounded and counted, one beyond the
+    /// float32 range is clamped and counted twice (rounded and clamped). Through ABI 3 the glue
+    /// narrowed them before the lane saw them, so none was counted.
+    #[test]
+    fn the_lane_narrows_the_glues_doubles_and_counts_what_changed() {
+        use mzdata::prelude::*;
+        use mzdata::spectrum::bindata::{ArrayType, BinaryDataArrayType, DataArray};
+        use mzdata::spectrum::BinaryArrayMap;
+        let values = [0.0, 1.5, 16_777_217.0, 0.1, 1e39, -1e39, 3.0e38];
+        let mut arrays = BinaryArrayMap::new();
+        let mut a = DataArray::wrap(&ArrayType::IntensityArray, BinaryDataArrayType::Float64, Vec::new());
+        a.update_buffer(&values[..]).unwrap();
+        a.unit = Unit::DetectorCounts;
+        arrays.add(a);
+        let n = super::narrow_intensities(&mut arrays).unwrap();
+        // 16,777,217 (2^24 + 1), 0.1 and 3.0e38 round; ±1e39 are clamped (and so not the source value).
+        assert_eq!(n, super::Narrowed { rounded: 5, clamped: 2 });
+        let stored = arrays.get(&ArrayType::IntensityArray).unwrap();
+        assert_eq!((stored.dtype, stored.unit), (BinaryDataArrayType::Float32, Unit::DetectorCounts));
+        let got = stored.to_f32().unwrap().to_vec();
+        assert_eq!(got, [0.0, 1.5, 16_777_216.0, 0.1f32, f32::MAX, -f32::MAX, 3.0e38f32]);
+        // An array that is already 32-bit (the ABI 3 shape) is left alone, uncounted.
+        assert_eq!(super::narrow_intensities(&mut arrays).unwrap(), super::Narrowed::default());
+    }
 
     fn refuse(info: SciexRunInfo, sample: Option<u32>) -> Option<String> {
         refusal(Path::new("x.wiff"), &info, sample, "MRM", "a\u{1F}b", "boom")

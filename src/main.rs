@@ -2872,6 +2872,10 @@ fn convert_to_mzml(
         if let Some(msg) = r.take_value_changes().warning() {
             log::warn!("{msg}; mzML has no transformations list to declare them in");
         }
+        let rounded = r.take_rounded_to_f32();
+        if rounded > 0 {
+            log::warn!("{rounded} intensities are written as the nearest 32-bit float of a Clearcore2 double no 32-bit float holds");
+        }
         return Ok(());
     }
     #[cfg(windows)]
@@ -9723,8 +9727,14 @@ fn convert_sciex_grid(
     let len = max_spectra().map_or(total, |m| m.min(total));
     let (mut n_grid, mut n_f64) = (0usize, 0usize);
     let mut max_ppm = 0.0f64;
+    // What the lane stores of Clearcore2's doubles: the points, and the intensities its float32
+    // rows round (glue ABI 4 hands the doubles over; through ABI 3 the glue narrowed them, uncounted).
+    let mut source_tally = fidelity::SourceTally::new(false);
     for i in 0..len {
-        let spec = reader.spectrum(i)?;
+        let mut spec = reader.spectrum_f64(i)?;
+        source_tally.observe_points(&spec);
+        let rounded = reader.narrow(&mut spec)?;
+        source_tally.add_intensity_rounded(rounded);
         let mz: Vec<f64> = spec
             .arrays
             .as_ref()
@@ -9781,15 +9791,17 @@ fn convert_sciex_grid(
     // The per-spectrum fit is accepted within a ppm bound (`max_ppm` is this run's worst case; it
     // has run at ~5 ppm on the published MSV000095995 archive), and the archive says so. No
     // `tof_calibration` block since the chunk-grid layout: the model rides on every grid row.
-    // The lane does not count its source (Clearcore2's arrays are the glue's choice), so its
-    // fidelity block holds only what the fits measured: `max_ppm`, the worst accepted fit.
-    let mut lane_fidelity = None;
+    // The lane's fidelity block: the points it read and the intensities its float32 rows round
+    // (`finish_archive` declares `intensity-f32-rounding` from it), and with a gridded spectrum the
+    // worst accepted fit (`max_ppm`).
+    let mut lane_fidelity = source_tally.block();
     if n_grid > 0 {
         let entry = format!("tof-grid:{}ppm", tof_grid::ppm_tol());
         let observed = fidelity::ObservedMzError { max_abs: None, max_rel_ppm: max_ppm };
-        lane_fidelity = Some(fidelity::with_observed((fidelity::BLOCK.to_string(), serde_json::json!({})), &entry, observed));
+        lane_fidelity = fidelity::with_observed(lane_fidelity, &entry, observed);
         applied.push(entry);
     }
+    let lane_fidelity = Some(lane_fidelity);
     applied.extend(value_changes.transformations());
     let index_blocks: Vec<(String, serde_json::Value)> = acquisition_block
         .into_iter()

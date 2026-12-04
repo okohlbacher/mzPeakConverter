@@ -471,8 +471,11 @@ rebuilt once more by the release. Decisions the audit raised are D11–D18 in
 - **Left open by the audit, converter side:** ~~a spectrum that states no scan time is stored as time
   0 and exported so on the archive route (D14)~~ — closed on `feat/null-scan-time` (unreleased): a
   scan without a stated start time is stored null, a spectrum's `time` is the earliest stated one
-  (null when none), and the export, `--rt` and the summed TIC/BPC skip what is null; the SciEX glue narrows Clearcore2's doubles to
-  float32 before the lane counts them (count `(float)x != x` in the glue); `--lossless` refuses
+  (null when none), and the export, `--rt` and the summed TIC/BPC skip what is null; ~~the SciEX glue narrows Clearcore2's doubles to
+  float32 before the lane counts them (count `(float)x != x` in the glue)~~ implemented on
+  `feat/backlog-dec`, **untested on Windows**: glue ABI 4 (`SpectrumDataV3` / `DataFreeV3`) hands
+  the doubles over, `sciex_run::narrow_intensities` narrows and counts on the Rust side, the lane
+  feeds a `SourceTally` (`intensity-f32-rounding`); needs a glue rebuild and a run on the box; `--lossless` refuses
   whenever `MZPC_MAX_SPECTRA` is set, even a cap that would not bite; the native SciEX lane logs one
   vendored "Failed to construct satisfactory model" WARN per spectrum kept as f64 (771 on
   `08_SWATH_1E_1H`) — noise, since tolerance `Da(0.0)` only passes an exact fit. Closed by 0.17.0:

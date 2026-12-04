@@ -27,6 +27,14 @@ All notable changes to this project are documented here. The format follows
   none; the level rule cleared that only on a run without MS1, so a run opening with a full scan
   linked every SRM spectrum to it. Declared as `thermo:invalid-precursor-reference-dropped`;
   PXD057269 `LD401_001fmol_r1` (SRM only) is byte-identical.
+- 🚨 **`SciexGlue` ABI 3 → 4** (`SpectrumDataV3`, `DataFreeV3`): the glue hands Clearcore2's
+  intensities over as the doubles they are, and the native SciEX lane narrows them to float32 itself
+  and counts what that rounds — declared as `intensity-f32-rounding`, counted in the `fidelity`
+  block (a finite value beyond the float32 range is clamped there, `sciex:clamp-intensity-to-f32`).
+  Through ABI 3 the glue narrowed them before anything could count them. Rebuild the glue
+  (`dotnet build -c Release` in `glue/sciex`) with the binary. **Not compiled or run on Windows
+  yet**; macOS and Linux builds are unaffected (the lane is Windows-only; the narrowing is tested
+  on every host).
 
 ## [0.19.4] — 2026-12-04
 

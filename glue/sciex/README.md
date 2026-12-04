@@ -21,7 +21,7 @@ mzPeakConverter (Rust, src/sciex.rs — Windows build, no feature flag)
 SciexGlue.dll  (this project)   ── reflection (Assembly.LoadFrom) ──►  Clearcore2*.dll
         ▲                                                                   (from pwiz)
         │  C ABI: SciexAbiVersion / Open / Close / SpectrumCount / SpectrumMetaV2 /
-        │         SpectrumDataV2 / DataFree / RunInfo / RunString / LastError
+        │         SpectrumDataV3 / DataFreeV3 / RunInfo / RunString / LastError
         └─ [UnmanagedCallersOnly] static exports in SciexGlue.Exports
 ```
 
@@ -96,12 +96,15 @@ binaries.
   Not yet run against a WIFF. Clearcore2 reports no fragmentation mode: the method is beam-type CID
   (pwiz's assumption) on instruments that can only fragment by collision, and unstated on a ZenoTOF,
   which can also fragment by EAD. A precursor-ion scan's fixed mass, a product, is not carried.
-- Intensities are narrowed from Clearcore2 `double` to `float` to match the mzPeak schema. On the
-  way, NaN becomes 0 and a value beyond ±`float.MaxValue` (±Inf included) is clamped to it, and an
-  m/z / intensity pair of unequal length is cut to the shorter one (M9). Each is counted per
-  spectrum (`SpectrumDataV2`) and, when it happened, declared in the archive's `transformations`
-  as `sciex:nan-intensity-to-zero`, `sciex:clamp-intensity-to-f32` or
-  `sciex:truncate-unequal-arrays`; `--to mzml` logs it instead.
+- Intensities leave the glue as the Clearcore2 `double`s (`SpectrumDataV3`, ABI 4; untested on
+  Windows as of `feat/backlog-dec`) and are narrowed to `float` on the Rust side
+  (`sciex_run::narrow_intensities`), which counts every value the `float` does not hold: the archive
+  declares `intensity-f32-rounding` and its `fidelity` block counts them. Through ABI 3 the glue
+  narrowed them itself, uncounted. NaN becomes 0 and ±Inf ±`float.MaxValue` in the glue, a finite
+  value beyond ±`float.MaxValue` is clamped to it on the Rust side, and an m/z / intensity pair of
+  unequal length is cut to the shorter one (M9). Each is counted per spectrum and, when it
+  happened, declared in the archive's `transformations` as `sciex:nan-intensity-to-zero`,
+  `sciex:clamp-intensity-to-f32` or `sciex:truncate-unequal-arrays`; `--to mzml` logs it instead.
 - Retention time from Clearcore2 is in **minutes**; the glue converts to seconds at the ABI,
   and the Rust side converts back to minutes for mzdata. (Net: mzdata gets minutes.)
 - Polarity is mapped 0 = positive, 1 = negative, other = unknown.
