@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.19.4] — 2026-12-04
 
 - A scan that states no start time is stored with a null `scan_start_time` instead of mzdata's
   default 0 (owner decision; BACKLOG D14). An mzML or imzML scan without `MS:1000016` is found in
