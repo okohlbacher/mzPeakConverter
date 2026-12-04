@@ -2882,6 +2882,10 @@ fn convert_to_mzml(
         if let Some(msg) = r.take_value_changes().warning() {
             log::warn!("{msg}; mzML has no transformations list to declare them in");
         }
+        let rounded = r.take_rounded_to_f32();
+        if rounded > 0 {
+            log::warn!("{rounded} intensities are written as the nearest 32-bit float of a Clearcore2 double no 32-bit float holds");
+        }
         return Ok(());
     }
     #[cfg(windows)]
@@ -3178,6 +3182,16 @@ fn convert_to_mzml(
     // (owner decision D6, `imaging::ms_level_zero_as_one`); mzML has no transformations list, so
     // the warning after the loop is the declaration.
     let mut ms_level_raised = 0usize;
+    // An mzML's arrays are read as their source text (base64 of the source's compression) and
+    // decoded only where a value is needed (the summed TIC and base peak, an empty array, a type to
+    // widen): mzdata's writer copies the payload of an array already in the compression it writes
+    // (zlib) as it is, instead of inflating it on read and deflating it again on write — 55 % of
+    // this lane's time (BACKLOG, the wave-5 merge). The decoded values are the same; the payload is
+    // the source's own zlib stream, so `encodedLength`, the offsets and the checksum follow it. An
+    // array in another compression (numpress, none) is still decoded and written as zlib.
+    if matches!(reader, MZReaderType::MzML(_)) {
+        reader.set_detail_level(mzdata::io::DetailLevel::Lazy);
+    }
     for (i, mut spec) in reader.iter().enumerate() {
         if cap.is_some_and(|m| i >= m) {
             if let Some(a) = tdf_points.as_mut() {
@@ -4539,14 +4553,49 @@ fn schema_sample_chromatogram(chrom: Chromatogram) -> Chromatogram {
     chrom
 }
 
+/// `transformations` entry: the chromatogram facet's detector-counts `intensity` column, which the
+/// source's chromatograms type as 32-bit integers, is 64-bit floats, so it holds the TIC and
+/// base-peak chromatograms summed over the spectra ([`chromatogram_schema_samples`]). Every 32-bit
+/// integer is a 64-bit float, so no stored value changes; the type does.
+const CHROMATOGRAM_INTENSITY_WIDENED: &str = "chromatogram-intensity-widened";
+
 /// Sample the source's first ten chromatograms and ensure that the schema has a detector-counts
 /// intensity column available for synthesized TIC/BPC. A source intensity in a different unit
 /// gets its own column. Without any samples, the writer already uses its default counts column.
+///
+/// With `synth` (a TIC or base-peak chromatogram may be summed over the spectra) a counts column
+/// the samples type as 32-bit integers is sampled as 64-bit floats instead, unless the samples
+/// already hold both a TIC and a base-peak chromatogram (nothing to sum): a summed value is a
+/// 32-bit float of any size, fractional on float spectra, and a summed base peak of 64-bit integer
+/// spectra reached 4.6e18, which an Int32 column clamped (stored as nulls before the writer
+/// clamped). Every 32-bit integer of the source's chromatograms is held exactly. Returns the
+/// samples and whether the column was widened ([`CHROMATOGRAM_INTENSITY_WIDENED`]). A 64-bit
+/// integer column is left as it is: a 64-bit float does not hold every value of the source's.
 fn chromatogram_schema_samples(
     reader: &mut MZReaderType<fs::File, CentroidPeak, DeconvolutedPeak>,
     read_path: &Path,
-) -> impl Iterator<Item = Chromatogram> {
+    synth: bool,
+) -> (Vec<Chromatogram>, bool) {
     let mut samples: Vec<Chromatogram> = chromatograms_by_index_noting(reader, read_path, false).take(10).map(schema_sample_chromatogram).collect();
+    let carries = |kind: ChromatogramType| samples.iter().any(|c| c.chromatogram_type() == kind);
+    let mut widened = false;
+    if synth && !(carries(ChromatogramType::TotalIonCurrentChromatogram) && carries(ChromatogramType::BasePeakChromatogram)) {
+        // The first sample of the counts column types it (the writer keeps the first field of a name).
+        if let Some(a) = samples.iter_mut().find_map(|c| {
+            c.arrays.get_mut(&ArrayType::IntensityArray).filter(|a| a.unit == Unit::DetectorCounts || a.unit == Unit::Unknown)
+        }) {
+            if a.dtype == BinaryDataArrayType::Int32 {
+                let mut wide = DataArray::wrap(&ArrayType::IntensityArray, BinaryDataArrayType::Float64, Vec::new());
+                wide.unit = a.unit;
+                *a = wide;
+                widened = true;
+                log::info!(
+                    "the source's chromatograms store 32-bit integer intensities: their column is 64-bit floats, which hold \
+                     them and the summed TIC and base-peak chromatograms (declared as {CHROMATOGRAM_INTENSITY_WIDENED})"
+                );
+            }
+        }
+    }
     if !samples.is_empty() && !samples.iter().any(|c| {
         c.arrays.get(&ArrayType::IntensityArray).is_some_and(|a| a.unit == Unit::DetectorCounts)
     }) {
@@ -4558,7 +4607,7 @@ fn chromatogram_schema_samples(
         }
         samples.push(Chromatogram::new(ChromatogramDescription::default(), arrays));
     }
-    samples.into_iter()
+    (samples, widened)
 }
 
 /// Pass a source's chromatograms through to an mzML — every one of them, its TIC and base-peak
@@ -4872,7 +4921,8 @@ fn convert_file_tof_grid(
     // Derive the chromatogram schema (intensity/time dtypes) from the source chromatograms so the
     // facet matches what we write (the synthesized TIC/base-peak are f64 — sampling f64 source
     // chromatograms keeps the schema f64 and avoids an f32/f64 record-batch mismatch).
-    builder = builder.sample_array_types_from_chromatograms(chromatogram_schema_samples(&mut reader, read_path));
+    let (chromatogram_samples, chromatogram_widened) = chromatogram_schema_samples(&mut reader, read_path, synth_chroms);
+    builder = builder.sample_array_types_from_chromatograms(chromatogram_samples.into_iter());
     let mut writer = builder.try_build(handle, !keep_zero_runs())?;
     writer.copy_metadata_from(&reader);
     let mut source_refs = None;
@@ -5002,6 +5052,9 @@ fn convert_file_tof_grid(
         .or_else(|| mzml_start_time(&mut writer, source_refs.as_ref().and_then(|r| r.start_time_stamp()), reader_format(&reader)));
     let mut applied = base_transformations(&writer);
     applied.extend(chromatogram_transforms);
+    if chromatogram_widened {
+        declare(&mut applied, CHROMATOGRAM_INTENSITY_WIDENED);
+    }
     if out_of_window.is_some() {
         declare(&mut applied, bruker_native::OUT_OF_WINDOW_DROPPED);
     }
@@ -6212,7 +6265,8 @@ fn convert_file(
     } else {
         builder.sample_array_types_for_peaks_from_spectrum_source(&mut reader)
     };
-    builder = builder.sample_array_types_from_chromatograms(chromatogram_schema_samples(&mut reader, read_path));
+    let (chromatogram_samples, chromatogram_widened) = chromatogram_schema_samples(&mut reader, read_path, synth_chroms);
+    builder = builder.sample_array_types_from_chromatograms(chromatogram_samples.into_iter());
 
     // The zero-run mask, unless `--keep-zero-runs` / `--lossless` keeps every profile point, or
     // the input is a continuous-mode imzML (`mask_off`, above).
@@ -6828,6 +6882,9 @@ fn convert_file(
                 declare(&mut applied, EXTERNAL_REFERENCE_USI);
             }
             applied.extend(chromatogram_transforms);
+            if chromatogram_widened {
+                declare(&mut applied, CHROMATOGRAM_INTENSITY_WIDENED);
+            }
             applied
         })))
         .chain(std::iter::once(source_tally.block()))
@@ -9690,8 +9747,14 @@ fn convert_sciex_grid(
     let len = max_spectra().map_or(total, |m| m.min(total));
     let (mut n_grid, mut n_f64) = (0usize, 0usize);
     let mut max_ppm = 0.0f64;
+    // What the lane stores of Clearcore2's doubles: the points, and the intensities its float32
+    // rows round (glue ABI 4 hands the doubles over; through ABI 3 the glue narrowed them, uncounted).
+    let mut source_tally = fidelity::SourceTally::new(false);
     for i in 0..len {
-        let spec = reader.spectrum(i)?;
+        let mut spec = reader.spectrum_f64(i)?;
+        source_tally.observe_points(&spec);
+        let rounded = reader.narrow(&mut spec)?;
+        source_tally.add_intensity_rounded(rounded);
         let mz: Vec<f64> = spec
             .arrays
             .as_ref()
@@ -9748,15 +9811,17 @@ fn convert_sciex_grid(
     // The per-spectrum fit is accepted within a ppm bound (`max_ppm` is this run's worst case; it
     // has run at ~5 ppm on the published MSV000095995 archive), and the archive says so. No
     // `tof_calibration` block since the chunk-grid layout: the model rides on every grid row.
-    // The lane does not count its source (Clearcore2's arrays are the glue's choice), so its
-    // fidelity block holds only what the fits measured: `max_ppm`, the worst accepted fit.
-    let mut lane_fidelity = None;
+    // The lane's fidelity block: the points it read and the intensities its float32 rows round
+    // (`finish_archive` declares `intensity-f32-rounding` from it), and with a gridded spectrum the
+    // worst accepted fit (`max_ppm`).
+    let mut lane_fidelity = source_tally.block();
     if n_grid > 0 {
         let entry = format!("tof-grid:{}ppm", tof_grid::ppm_tol());
         let observed = fidelity::ObservedMzError { max_abs: None, max_rel_ppm: max_ppm };
-        lane_fidelity = Some(fidelity::with_observed((fidelity::BLOCK.to_string(), serde_json::json!({})), &entry, observed));
+        lane_fidelity = fidelity::with_observed(lane_fidelity, &entry, observed);
         applied.push(entry);
     }
+    let lane_fidelity = Some(lane_fidelity);
     applied.extend(value_changes.transformations());
     let index_blocks: Vec<(String, serde_json::Value)> = acquisition_block
         .into_iter()

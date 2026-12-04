@@ -437,6 +437,28 @@ Open:
 2. Upstream `mzpeak_prototyping` and mzdata's `as_param` still use the placeholders; follow when they
    switch.
 
+## `--mz` and the summed chromatograms
+
+- ~~`--mz` copies the chromatograms unchanged, so a TIC or base-peak chromatogram the converter
+  summed over the spectra no longer matches them~~ Done (unreleased, `feat/backlog-dec`):
+  `filter::summed_chromatograms` finds the converter's sums (data processing = the
+  `mzpeak_convert_conversion` step, points one for one the MS1 spectra with a time, in time order,
+  values matching their stored TIC / base peak) and rewrites their intensities from the refreshed
+  metadata; anything else keeps the warning. Test `the_summed_chromatograms_follow_the_cut`.
+
+## Census info items (validator census of 2026-12-03, `HANDOFF-corpus-census.md` §2b Info)
+
+- **`scan_window_lower_below_upper` — checked, no converter change (`feat/backlog-dec`).** Every
+  window the census lists is in the source the archive was written from, and the converter copies
+  it as stated: ABI Enolase `-srmSpectra` (101 × `[0, 0]`), Waters `DDA_IsolationWindow` and
+  `-ddaProcessing` (2 × `[1, 1]`) and the Shimadzu scheduled `-srmSpectra-centroid` mzML (21 windows
+  stated reversed, e.g. lower 487.3 / upper 347.25 — not swapped by us) are ProteoWizard's text;
+  FM_01_Pos (`--via-msconvert`) has lower = upper on 3 one-point spectra (99.92), the measured range
+  ProteoWizard's Agilent reader states for them, beside neighbours at 99.918 – 1101.7 (not re-run:
+  msconvert/MHDAC need Windows). A scan without `<scanWindowList>` gets no window on any route
+  (test `scan_windows_are_stored_as_stated_and_none_is_made_up`). Dropping a stated `[0, 0]` as
+  ProteoWizard's "unknown" would be a policy change (an owner decision), not a fix.
+
 ## Corpus rebuild with the 0.17.0 release candidates (2026-10-01)
 
 The corpus (200 units) was rebuilt in place with `0.17.0-rc.1` (waves 1–3) and `0.17.0-rc.2`
@@ -449,8 +471,11 @@ rebuilt once more by the release. Decisions the audit raised are D11–D18 in
 - **Left open by the audit, converter side:** ~~a spectrum that states no scan time is stored as time
   0 and exported so on the archive route (D14)~~ — closed on `feat/null-scan-time` (unreleased): a
   scan without a stated start time is stored null, a spectrum's `time` is the earliest stated one
-  (null when none), and the export, `--rt` and the summed TIC/BPC skip what is null; the SciEX glue narrows Clearcore2's doubles to
-  float32 before the lane counts them (count `(float)x != x` in the glue); `--lossless` refuses
+  (null when none), and the export, `--rt` and the summed TIC/BPC skip what is null; ~~the SciEX glue narrows Clearcore2's doubles to
+  float32 before the lane counts them (count `(float)x != x` in the glue)~~ implemented on
+  `feat/backlog-dec`, **untested on Windows**: glue ABI 4 (`SpectrumDataV3` / `DataFreeV3`) hands
+  the doubles over, `sciex_run::narrow_intensities` narrows and counts on the Rust side, the lane
+  feeds a `SourceTally` (`intensity-f32-rounding`); needs a glue rebuild and a run on the box; `--lossless` refuses
   whenever `MZPC_MAX_SPECTRA` is set, even a cap that would not bite; the native SciEX lane logs one
   vendored "Failed to construct satisfactory model" WARN per spectrum kept as f64 (771 on
   `08_SWATH_1E_1H`) — noise, since tolerance `Da(0.0)` only passes an exact fit. Closed by 0.17.0:
@@ -463,7 +488,9 @@ rebuilt once more by the release. Decisions the audit raised are D11–D18 in
   time column lookup through the column mapping; mzdata's mzML writer orders a shared
   `referenceableParamGroup` by hash (four runs, four orders) and sets every array's
   `dataProcessingRef` from the list default; mzdata assigns `scan=1` as the precursor of every Thermo
-  SRM spectrum unconditionally; thermorawfilereader's `Lib.cs` (`ExtractPrecursorAndTrailerMetadata`)
+  SRM spectrum unconditionally (converter side handled: the level rule clears it on an SRM-only run
+  since 0.17.0, and `thermo_isolation::is_srm` clears any reference of an SRM scan without a
+  positive `Master Scan Number` on `feat/backlog-dec`; the upstream report stands); thermorawfilereader's `Lib.cs` (`ExtractPrecursorAndTrailerMetadata`)
   takes a `Master Scan Number` trailer of 0 as index 0 (it subtracts one only from a positive number
   and falls back to `FindPreviousPrecursor` only for a missing trailer), so every MS2 of a Thermo DIA
   run (Astral, PXD076001/PXD079445) names scan 1 — the converter clears those references
@@ -486,17 +513,27 @@ merge verifier left open, none of it blocking the release:
   numpress only; the TSF lane also tries the point layout, which on sparse centroid data beats exact
   delta (SZB8102938 3,323,120 B delta vs 3,154,925 B `--layout point`, −5.1 %, m/z bit-identical).
   Adding the arm changes the default layout of ordinary mzML archives — its own measurement pass.
-- **Direct mzML → mzML lane speed:** still +35–50 % against 0.16.0, now per spectrum (zlib deflate
+- ~~**Direct mzML → mzML lane speed:** still +35–50 % against 0.16.0, now per spectrum (zlib deflate
   55 %, byte sinks 7 %, SHA-1 4 % of the profile). Candidates: pass a source array's compressed
-  payload through when type and compression match; hash while writing.
+  payload through when type and compression match; hash while writing.~~ Done for the first
+  (unreleased, `feat/backlog-dec`): the spectrum pass reads mzML arrays `DetailLevel::Lazy`, so
+  mzdata's writer copies a zlib payload as it is (12.4 → 4.1 s on 2013_30_Amrutha, 19.8 → 3.3 s on
+  QC01; decoded arrays and all other text identical, the payload bytes are the source's). Hashing
+  while writing is already what `mzml_index::IndexFixes` does; the other SHA-1 is mzdata's own
+  checksum inside its writer (vendored, not changed here). Open: chromatograms are still decoded
+  (read before the spectra, Full); a numpress or uncompressed source array is still re-encoded.
 - **Direct lane and integer intensities:** the direct lane writes a source's integer intensity
   arrays as held (manual §4.1), while the archive route exports them as 64-bit floats since 0.17.0 —
   widen there too, or stay faithful? Open.
-- **Chromatogram column type vs the summed BPC (mzML lane, pre-existing):** an int32 chromatogram
+- ~~**Chromatogram column type vs the summed BPC (mzML lane, pre-existing):** an int32 chromatogram
   column typed from the source's chromatograms cannot hold the synthesized BPC (values to 4.6e18):
   stored as 44 nulls, exported with a time array and no intensity array. Type the column from the
   summaries too, or declare and clamp like the TIC (reproducer: an i64-intensity mzML → `--lossless`
-  → export).
+  → export).~~ Done (unreleased, `feat/backlog-dec`): 0.19.4 clamped them to 2^31 − 1; an Int32
+  counts column is sampled as Float64 when a summary may be written, declared as
+  `chromatogram-intensity-widened` (test `a_summed_base_peak_chromatogram_fits_a_column_typed_from_32_bit_integers`).
+  An Int64 column stays (a Float64 does not hold every source value); the summed points themselves
+  stay 32-bit floats on every lane (2^31 − 1 sums to 2^31).
 - **Chromatogram placeholder row:** removing it (both footers 0) needs a vendored-writer change (the
   facet is emitted only with a row; the vendored reader returns two chromatograms when the member is
   absent) and a HUPO Python reader that indexes an empty frame — or the validator's
@@ -505,9 +542,14 @@ merge verifier left open, none of it blocking the release:
   `spectra_data`'s schema is still sampled from every spectrum, so a centroid spectrum's intensity
   type or extra per-peak arrays can type or add data-facet columns the facet never fills; the same
   skip-routed-spectra fix applies but changes the schemas of existing archives.
-- **timsTOF archive export fails XSD validation (pre-existing, identical in rc.2):** `componentList`
+- ~~**timsTOF archive export fails XSD validation (pre-existing, identical in rc.2):** `componentList`
   writes `<analyzer>` where `mzML1.1.2_idx.xsd` expects `<source>` first; write a `<source>`
-  component or an empty list.
+  component or an empty list.~~ Done (unreleased, `feat/backlog-dec`): an empty list is not valid
+  either (`ComponentListType` needs at least one source, analyzer and detector), so a list without
+  all three kinds is left out with a warning and a complete one is put in the schema's order
+  (`mzml_header::schema_component_lists`); the same export also failed on every `<activation>`
+  (`collision energy` after the ion mobility userParams), reordered in place by
+  `mzml_isolation`. timsTOF, Thermo, SCIEX, imzML and mzML-lane exports (direct and archive) validate.
 - **Filter lane re-pack of a native TDF archive:** a plain re-pack re-encodes
   `spectra_peaks.parquet` 4,966,199 → 5,115,676 B (+150 KB) while the other members move ±1 KB;
   pre-existing.

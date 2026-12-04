@@ -751,6 +751,49 @@ fn mz_composes_with_rt_and_ms_level() {
     assert!(assert_summaries(&ms1, &out) > 0);
 }
 
+/// The base-peak chromatogram the converter summed over tiny's MS1 spectra follows the cut: its
+/// points are the cut spectra's base peaks (as the 32-bit floats it is stored in), in time order.
+/// The source's own TIC is not a sum the converter made and is copied unchanged, with the warning;
+/// the `filter.mz` block names what was recomputed. Through 0.19.4 every chromatogram was copied
+/// and the summed one no longer matched the spectra.
+#[test]
+fn the_summed_chromatograms_follow_the_cut() {
+    let dir = scratch("mz_summed");
+    let src = source(TINY, &dir, &[]);
+    let out = dir.join("out.mzpeak");
+    let r = convert(&src, &out, &["--mz", "5-12"]);
+    ok(&r);
+    let log = stderr(&r);
+    assert!(log.contains("the summed chromatograms BPC are recomputed"), "{log}");
+    assert!(log.contains("chromatogram(s) tic are not sums this converter made"), "{log}");
+    assert_eq!(index(&out)["metadata"]["filter"]["mz"]["summed_chromatograms_recomputed"], serde_json::json!(["BPC"]));
+    // Each chromatogram's intensities, by id.
+    let points = |archive: &Path| -> HashMap<String, Vec<f64>> {
+        let meta = table(archive, "chromatograms_metadata.parquet");
+        let ids: Vec<String> = meta.column_by_name("id").unwrap().as_string::<i64>().iter().map(|s| s.unwrap().to_string()).collect();
+        let index = u64_col(&meta, "index");
+        let data = table(archive, "chromatograms_data.parquet");
+        let point = data.column_by_name("point").unwrap().as_struct();
+        let at = arrow::compute::cast(point.column_by_name("chromatogram_index").unwrap(), &DataType::UInt64).unwrap();
+        let at = at.as_primitive::<UInt64Type>();
+        let value = arrow::compute::cast(point.column_by_name("intensity").unwrap(), &DataType::Float64).unwrap();
+        let value = value.as_primitive::<Float64Type>();
+        ids.iter().zip(index).map(|(id, i)| (id.clone(), (0..at.len()).filter(|&k| Some(at.value(k)) == i).map(|k| value.value(k)).collect())).collect()
+    };
+    let (before, after) = (points(&src), points(&out));
+    assert_eq!(after["tic"], before["tic"], "the source's TIC, unchanged");
+    assert_eq!(after["sic"], before["sic"], "a selected ion chromatogram, unchanged");
+    // The cut MS1 spectra's base peaks, in time order.
+    let meta = table(&out, "spectra_metadata.parquet");
+    let (level, time, base) = (u64_col(&meta, "ms_level"), f64_col(&meta, "time"), f64_col(&meta, "base_peak_intensity"));
+    let mut ms1: Vec<(f64, f64)> = (0..meta.num_rows()).filter(|&r| level[r] == Some(1) && time[r].is_some()).map(|r| (time[r].unwrap(), base[r].unwrap_or(0.0))).collect();
+    ms1.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let want: Vec<f64> = ms1.iter().map(|m| m.1 as f32 as f64).collect();
+    assert_eq!(after["BPC"], want, "the summed BPC is the cut spectra's");
+    assert_ne!(after["BPC"], before["BPC"], "the cut changed a base peak");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An embedded mzQC describes the spectra before the cut: the run says so.
 #[test]
 fn an_embedded_mzqc_is_flagged_after_the_cut() {

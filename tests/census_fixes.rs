@@ -309,3 +309,43 @@ fn unmapped_and_selection_typed_chromatograms_fill_the_type_column() {
     let applied: Vec<&str> = md["metadata"]["transformations"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     assert!(applied.contains(&"chromatogram-type-from-selections"), "{applied:?}");
 }
+
+/// `scan_window_lower_below_upper` (info): a scan window is stored as the source states it and
+/// never made up. A scan without `<scanWindowList>` gets no window in the archive or in either mzML
+/// export (no `[0, 0]`), and one the source states reversed — ProteoWizard's Shimadzu scheduled-SRM
+/// mzML states all 21 so, e.g. 487.3 / 347.25 — keeps its bounds as stated, not swapped. The
+/// census's `[0, 0]` (ABI `-srmSpectra`), `[1, 1]` (Waters `DDA_IsolationWindow`) and reversed
+/// windows are all in those ProteoWizard mzMLs' text; the converter copies them.
+#[test]
+fn scan_windows_are_stored_as_stated_and_none_is_made_up() {
+    let dir = tmp("scan-windows");
+    let first = "              <scanWindowList count=\"1\">\n                <scanWindow>\n                  <cvParam cvRef=\"MS\" accession=\"MS:1000501\" name=\"scan window lower limit\" value=\"400\" unitCvRef=\"MS\" unitAccession=\"MS:1000040\" unitName=\"m/z\"/>\n                  <cvParam cvRef=\"MS\" accession=\"MS:1000500\" name=\"scan window upper limit\" value=\"1800\" unitCvRef=\"MS\" unitAccession=\"MS:1000040\" unitName=\"m/z\"/>\n                </scanWindow>\n              </scanWindowList>\n";
+    let input = edited_fixture(
+        &dir,
+        "tiny.pwiz.1.1.mzML",
+        "windows.mzML",
+        &[
+            (first, ""),
+            ("name=\"scan window lower limit\" value=\"110\"", "name=\"scan window lower limit\" value=\"905\""),
+            ("name=\"scan window upper limit\" value=\"905\"", "name=\"scan window upper limit\" value=\"110\""),
+        ],
+    );
+    let archive = convert(&input, &dir);
+    let mut reader = mzpeak_prototyping::MzPeakReader::new(&archive).unwrap();
+    let windows: Vec<Vec<(f32, f32)>> = (0..reader.len())
+        .map(|i| {
+            let s = reader.get_spectrum(i).unwrap();
+            s.description.acquisition.scans.iter().flat_map(|scan| scan.scan_windows.iter().map(|w| (w.lower_bound, w.upper_bound))).collect()
+        })
+        .collect();
+    assert_eq!(windows, [vec![], vec![(905.0, 110.0)], vec![], vec![(100.0, 1000.0)]], "as the source states them");
+    for (route, from) in [("direct", input.as_path()), ("export", archive.as_path())] {
+        let out = dir.join(format!("{route}.mzML"));
+        run(&[from.as_os_str(), "-o".as_ref(), out.as_os_str(), "--force".as_ref()]);
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(text.matches("<scanWindowList").count(), 2, "{route}");
+        assert!(text.contains("name=\"scan window lower limit\" value=\"905\""), "{route}: the reversed window as stated");
+        assert!(!text.contains("name=\"scan window lower limit\" value=\"0\""), "{route}: no made-up window");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

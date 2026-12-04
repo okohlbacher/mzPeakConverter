@@ -786,9 +786,13 @@ it writes both), else `spectra_peaks` — and is cut with that facet's points (i
 it). One whose length is not that facet's point count, or that states no length, is kept whole with
 a warning; one of one value per point stored encoded is refused. A spectrum with no point left **stays**, with zero
 points, a total ion current of 0 and no base peak or observed range (`--ms-level` and `--rt` are the
-filters that remove spectra). The footers' point counts follow. Left as they are: precursors,
-selected ions and isolation windows, the scan windows, the wavelength spectra, the chromatograms
-(not recomputed: a TIC or base-peak chromatogram summed over the spectra **no longer matches** the
+filters that remove spectra). The footers' point counts follow. The TIC and base-peak
+chromatograms the converter summed over the MS1 spectra (marked by its conversion step as their
+data processing, one point per MS1 spectrum that states a time) are **recomputed** from the cut
+spectra's `total_ion_current` and `base_peak_intensity`, and named in the `filter` block's
+`summed_chromatograms_recomputed`. Left as they are: precursors,
+selected ions and isolation windows, the scan windows, the wavelength spectra, every other
+chromatogram (a TIC or base-peak chromatogram the source carried **no longer matches** the
 filtered spectra, and the run warns), and an embedded mzQC, which still describes the spectra
 before the filter (the run warns; drop it, or replace it with `--mzqc`).
 
@@ -1736,6 +1740,7 @@ The vocabulary:
 | `thermo:invalid-precursor-reference-dropped` | at least one precursor named, as the spectrum it was selected from, the spectrum itself or a spectrum whose MS level is not below its own, and the reference was cleared (`precursor_id` and `precursor_index` null). mzdata names the reader library's parent index on every scan, and the library reports index 0 where a scan has no parent: on a run without MS1 (SRM) every spectrum named scan 1, scan 1 included. Also cleared: a reference to scan 1 from a scan whose `Master Scan Number` trailer is 0 (the library reads the 0 as scan 1; Thermo DIA runs state it on every MS2, which all named scan 1); no parent is guessed in its place. The run's warning gives the count | Thermo `.raw` (`--to mzml` applies the same rule, with no list to declare it in) |
 | `bruker:trace-unit-rescale` | a HyStar device trace recorded in a unit mzdata cannot state (bar, mbar, kPa, MPa, mL/min, nL/min, mAU, kV, mV, µs, h, Å) was multiplied by the exact factor into one it can, as 64-bit floats | Bruker `.d` with `chromatography-data.sqlite` |
 | `bruker:trace-sort-dedup` | a HyStar device trace was stored out of time order or with repeated samples (overlapping chunks), and was written in time order with each exact (time, value) repeat once | Bruker `.d` with `chromatography-data.sqlite` |
+| `chromatogram-intensity-widened` | the source's chromatograms store 32-bit integer intensities and a TIC or base-peak chromatogram may be summed over the spectra: the chromatogram facet's detector-counts `intensity` column is 64-bit floats, which hold every source value and every summed one (an Int32 column clamped a summed base peak of 64-bit integer spectra). No value changes, the stored type does | mzML/imzML with integer chromatograms |
 | `chromatogram-type-from-selections` | at least one chromatogram had no chromatogram type but a precursor, and was typed selected reaction monitoring (`MS:1001473`, with a product) or selected ion monitoring (`MS:1001472`, without) | mzML |
 | `obsolete-term-as-user-parameter:<accession>` | an obsolete PSI-MS term without replacement (`MS:1000095` linear, `MS:1000498` full scan, `MS:1000843` wavelength) was written as a user parameter, its name, value and unit kept; one entry per accession | imzML, mzML |
 | `chromatogram-untyped-to-proprietary` | at least one chromatogram had no chromatogram type (a child of `MS:1000626`), by its terms, its unit or its name, and is kept in `vendor_device_traces.parquet` instead of the chromatogram facets (§7) | every lane with chromatograms: Bruker `.d` HyStar traces, mzML |

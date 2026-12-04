@@ -961,6 +961,111 @@ public static unsafe class Exports
         return FillData(handle, index, outMzPtr, outIntPtr, outLen, outChanges);
     }
 
+    // ABI 4: the intensities as the doubles Clearcore2 returns, so the lane sees every value and counts
+    // what its float32 storage rounds (the V1/V2 exports narrowed here, before anything could be
+    // counted). NaN is still mapped to 0 and ±Inf clamped to ±float.MaxValue, each counted as before;
+    // every finite double passes unchanged. Released with DataFreeV3.
+    [UnmanagedCallersOnly(EntryPoint = "SpectrumDataV3")]
+    public static int SpectrumDataV3(
+        long handle,
+        long index,
+        double** outMzPtr,
+        double** outIntPtr,
+        long* outLen,
+        SciexValueChanges* outChanges)
+    {
+        GCHandle mzPin = default;
+        GCHandle intPin = default;
+        bool ownershipTransferred = false;
+        try
+        {
+            if (outMzPtr == null || outIntPtr == null || outLen == null || outChanges == null)
+            {
+                return 1;
+            }
+            *outMzPtr = null;
+            *outIntPtr = null;
+            *outLen = 0;
+            *outChanges = default;
+
+            var session = Get(handle);
+            if (session == null)
+            {
+                return 2;
+            }
+            if (index < 0 || index >= session.Index.Count)
+            {
+                return 3;
+            }
+
+            var addr = session.Index[(int)index];
+            var api = ApiOrThrow();
+            var (mz, intensityDouble, truncated) = api.GetData(session, addr);
+            int n = mz.Length;
+            var changes = new SciexValueChanges { TruncatedPoints = truncated };
+            if (n == 0)
+            {
+                *outChanges = changes;
+                return 0; // empty spectrum: null pointers, zero length
+            }
+
+            // A copy: GetData's array may be Clearcore2's own.
+            var intensity = new double[n];
+            for (int i = 0; i < n; i++)
+            {
+                double v = intensityDouble[i];
+                if (double.IsNaN(v))
+                {
+                    intensity[i] = 0.0;
+                    changes.NanToZero++;
+                }
+                else if (double.IsPositiveInfinity(v))
+                {
+                    intensity[i] = float.MaxValue;
+                    changes.ClampedToF32++;
+                }
+                else if (double.IsNegativeInfinity(v))
+                {
+                    intensity[i] = -float.MaxValue;
+                    changes.ClampedToF32++;
+                }
+                else
+                {
+                    intensity[i] = v;
+                }
+            }
+
+            mzPin = GCHandle.Alloc(mz, GCHandleType.Pinned);
+            intPin = GCHandle.Alloc(intensity, GCHandleType.Pinned);
+            IntPtr mzAddr = mzPin.AddrOfPinnedObject();
+            IntPtr intAddr = intPin.AddrOfPinnedObject();
+            lock (_gate)
+            {
+                _pins[new PinKey(handle, mzAddr, intAddr)] = (mzPin, intPin);
+            }
+            ownershipTransferred = true;
+
+            *outChanges = changes;
+            *outMzPtr = (double*)mzAddr;
+            *outIntPtr = (double*)intAddr;
+            *outLen = n;
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            RecordError(ex);
+            return 4;
+        }
+        finally
+        {
+            if (!ownershipTransferred)
+            {
+                if (mzPin.IsAllocated) { mzPin.Free(); }
+                if (intPin.IsAllocated) { intPin.Free(); }
+            }
+        }
+    }
+
     // Shared by SpectrumData and SpectrumDataV2: an [UnmanagedCallersOnly] method cannot be called from
     // managed code. outChanges is null for the V1 export.
     private static int FillData(
@@ -1088,16 +1193,30 @@ public static unsafe class Exports
     [UnmanagedCallersOnly(EntryPoint = "DataFree")]
     public static void DataFree(long handle, double* mzPtr, float* intPtr)
     {
+        ReleasePins(handle, (IntPtr)mzPtr, (IntPtr)intPtr);
+    }
+
+    // The pins SpectrumDataV3 handed out (double intensities).
+    [UnmanagedCallersOnly(EntryPoint = "DataFreeV3")]
+    public static void DataFreeV3(long handle, double* mzPtr, double* intPtr)
+    {
+        ReleasePins(handle, (IntPtr)mzPtr, (IntPtr)intPtr);
+    }
+
+    // Shared by DataFree and DataFreeV3 (an [UnmanagedCallersOnly] method cannot be called from
+    // managed code).
+    private static void ReleasePins(long handle, IntPtr mzPtr, IntPtr intPtr)
+    {
         try
         {
             // A null m/z pointer (empty spectrum) is a no-op. The pin is identified by the exact
             // (handle, mzPtr, intPtr) triple SpectrumData returned, so a stale/mismatched pair
             // cannot free the wrong pins. See finding #4.
-            if (mzPtr == null)
+            if (mzPtr == IntPtr.Zero)
             {
                 return;
             }
-            var key = new PinKey(handle, (IntPtr)mzPtr, (IntPtr)intPtr);
+            var key = new PinKey(handle, mzPtr, intPtr);
             (GCHandle mz, GCHandle intensity) pins;
             lock (_gate)
             {
@@ -1125,7 +1244,7 @@ public static unsafe class Exports
     /// and each side asserts only its own struct sizes. A layout change therefore gets a new versioned
     /// entry point and a bump here, never a wider struct behind an old name.</summary>
     [UnmanagedCallersOnly(EntryPoint = "SciexAbiVersion")]
-    public static int SciexAbiVersion() => 3;   // 3: + SpectrumDataV2 (value changes); 2: + SpectrumMetaV2; 1: no handshake
+    public static int SciexAbiVersion() => 4;   // 4: + SpectrumDataV3 / DataFreeV3 (double intensities); 3: + SpectrumDataV2 (value changes); 2: + SpectrumMetaV2; 1: no handshake
 
     /// <summary>
     /// Run-level counts: [sampleCount, unreadableSamples, dwellExperiments, scanExperiments,

@@ -270,6 +270,44 @@ fn the_direct_mzml_lane_writes_the_sources_arrays() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The direct lane passes a zlib array's payload through: every spectrum `<binary>` of the
+/// zlib-compressed PASEF fixture is in the export as the source wrote it (the arrays are read lazily and mzdata's
+/// writer copies a payload already in the compression it writes), so nothing is inflated and
+/// deflated again — 55 % of this lane's time through 0.19.4 (2013_30_Amrutha 12.4 s → 4.1 s,
+/// Waters QC01 19.8 s → 3.3 s). `tiny`'s uncompressed arrays are still written as zlib, and both
+/// decode to the source's values (`the_direct_mzml_lane_writes_the_sources_arrays`).
+#[test]
+fn the_direct_mzml_lane_passes_zlib_payloads_through() {
+    let dir = scratch("passthrough");
+    // The spectra's payloads (the chromatograms are read before the spectra, decoded).
+    let payloads = |text: &str| -> Vec<String> {
+        let spectra = text.split("<chromatogramList").next().unwrap();
+        elements(spectra, "binaryDataArray").iter().filter_map(|a| Some(a.split_once("<binary>")?.1.split_once("</binary>")?.0.to_string())).collect()
+    };
+    let out = dir.join("pasef.mzML");
+    let log = convert(Path::new(PASEF), &out, &[], &[]);
+    let (source, export) = (std::fs::read_to_string(PASEF).unwrap(), std::fs::read_to_string(&out).unwrap());
+    let (want, got) = (payloads(&source), payloads(&export));
+    assert_eq!(want.len(), 3);
+    for p in &want {
+        assert!(got.contains(p), "a source payload is not in the export: {}…", &p[..p.len().min(40)]);
+    }
+    assert_well_formed("pasef", &export, &log);
+    // Uncompressed in the source: written as zlib, the values unchanged.
+    let out = dir.join("tiny.mzML");
+    convert(Path::new(TINY), &out, &[], &[]);
+    let export = std::fs::read_to_string(&out).unwrap();
+    // The two left uncompressed are a spectrum's empty arrays ([`with_empty_arrays_uncompressed`]).
+    assert_eq!(count(&export, "MS:1000576"), 2, "only the empty arrays are left uncompressed");
+    let (want, got) = (arrays_of(Path::new(TINY)), arrays_of(&out));
+    for (w, g) in want.iter().zip(&got) {
+        for (name, (_, values)) in w {
+            assert!(g[name].1 == *values, "{name}: values changed");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An archive that stores 64-bit intensities in its peak facet — a `--lossless` one, which keeps a
 /// centroid spectrum's own arrays — exports them as stored. The reader's peak list holds a 32-bit
 /// float, so the export of an archive holding 15.1 wrote 15.100000381 (0.17.0-rc.1, and each wave-4
@@ -518,6 +556,48 @@ fn a_lossless_archive_exports_its_integer_intensities() {
             assert!(loads, "{tag}: OpenMS FileInfo does not load {}", export.display());
         }
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `--lossless` archive of a source whose spectra hold 64-bit integer intensities (to 2^62,
+/// about 4.6e18) and whose own TIC is 32-bit integers stores the base-peak chromatogram it sums
+/// over those spectra. Through 0.19.4 the chromatogram facet's `intensity` column was typed from the
+/// source's chromatograms alone, Int32, and could not hold the summed values: every point was
+/// stored as a null, and the export wrote `BPC` with a time array and no intensity array (the
+/// wave-5 merge's open point; 0.19.4 clamped them to 2^31 − 1). The column is widened to 64-bit floats, which hold every 32-bit
+/// integer and every summed value, and declared (`chromatogram-intensity-widened`).
+#[test]
+fn a_summed_base_peak_chromatogram_fits_a_column_typed_from_32_bit_integers() {
+    use mzdata::spectrum::bindata::{ArrayType, DataArray};
+    let dir = scratch("bpc-int32");
+    let mz = |n: usize| -> Vec<f64> { (0..n).map(|k| 100.0 + 1.5 * k as f64).collect() };
+    let int64 = |v: &[i64]| {
+        let mut a = DataArray::wrap(&ArrayType::IntensityArray, BinaryDataArrayType::Int64, Vec::new());
+        a.update_buffer(v).unwrap();
+        a
+    };
+    let mut tic = DataArray::wrap(&ArrayType::IntensityArray, BinaryDataArrayType::Int32, Vec::new());
+    tic.update_buffer(&[2_000_000_000i32, 7, 3]).unwrap();
+    let spectra = [(mz(3), int64(&[1 << 62, 5, 1 << 40])), (mz(2), int64(&[3, 7])), (mz(1), int64(&[2_147_483_647]))];
+    let source = dir.join("int64.mzML");
+    write_typed_mzml(&source, &spectra, BinaryDataArrayType::Float64, Some(&tic));
+    let (archive, export) = (dir.join("int64.mzpeak"), dir.join("int64-export.mzML"));
+    convert(&source, &archive, &["--lossless"], &[]);
+    let log = convert(&archive, &export, &[], &[]);
+    let text = std::fs::read_to_string(&export).unwrap();
+    let chroms = chromatograms(&text);
+    let bpc = chroms.iter().find(|c| c.id() == "BPC").expect("the summed base-peak chromatogram");
+    let intensity = bpc.arrays.get(&ArrayType::IntensityArray).expect("the BPC's intensity array");
+    // A summed point is a 32-bit float (`synth_chromatogram`), as on every lane: 2^31 − 1 is 2^31.
+    assert_eq!(intensity.to_f64().unwrap().to_vec(), [(1u64 << 62) as f64, 7.0, 2_147_483_647f32 as f64], "the base peaks, value for value");
+    let tic = chroms.iter().find(|c| c.id() == "TIC").expect("the source's TIC is carried");
+    assert_eq!(tic.arrays.get(&ArrayType::IntensityArray).unwrap().to_f64().unwrap().to_vec(), [2_000_000_000.0, 7.0, 3.0], "the source's TIC, as it is");
+    let index: serde_json::Value = {
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&archive).unwrap()).unwrap();
+        serde_json::from_reader(zip.by_name("mzpeak_index.json").unwrap()).unwrap()
+    };
+    assert!(index.to_string().contains("chromatogram-intensity-widened"), "declared: {index}");
+    assert_well_formed("bpc-int32", &text, &log);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
