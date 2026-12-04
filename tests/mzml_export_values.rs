@@ -270,6 +270,44 @@ fn the_direct_mzml_lane_writes_the_sources_arrays() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The direct lane passes a zlib array's payload through: every spectrum `<binary>` of the
+/// zlib-compressed PASEF fixture is in the export as the source wrote it (the arrays are read lazily and mzdata's
+/// writer copies a payload already in the compression it writes), so nothing is inflated and
+/// deflated again — 55 % of this lane's time through 0.19.4 (2013_30_Amrutha 12.4 s → 4.1 s,
+/// Waters QC01 19.8 s → 3.3 s). `tiny`'s uncompressed arrays are still written as zlib, and both
+/// decode to the source's values (`the_direct_mzml_lane_writes_the_sources_arrays`).
+#[test]
+fn the_direct_mzml_lane_passes_zlib_payloads_through() {
+    let dir = scratch("passthrough");
+    // The spectra's payloads (the chromatograms are read before the spectra, decoded).
+    let payloads = |text: &str| -> Vec<String> {
+        let spectra = text.split("<chromatogramList").next().unwrap();
+        elements(spectra, "binaryDataArray").iter().filter_map(|a| Some(a.split_once("<binary>")?.1.split_once("</binary>")?.0.to_string())).collect()
+    };
+    let out = dir.join("pasef.mzML");
+    let log = convert(Path::new(PASEF), &out, &[], &[]);
+    let (source, export) = (std::fs::read_to_string(PASEF).unwrap(), std::fs::read_to_string(&out).unwrap());
+    let (want, got) = (payloads(&source), payloads(&export));
+    assert_eq!(want.len(), 3);
+    for p in &want {
+        assert!(got.contains(p), "a source payload is not in the export: {}…", &p[..p.len().min(40)]);
+    }
+    assert_well_formed("pasef", &export, &log);
+    // Uncompressed in the source: written as zlib, the values unchanged.
+    let out = dir.join("tiny.mzML");
+    convert(Path::new(TINY), &out, &[], &[]);
+    let export = std::fs::read_to_string(&out).unwrap();
+    // The two left uncompressed are a spectrum's empty arrays ([`with_empty_arrays_uncompressed`]).
+    assert_eq!(count(&export, "MS:1000576"), 2, "only the empty arrays are left uncompressed");
+    let (want, got) = (arrays_of(Path::new(TINY)), arrays_of(&out));
+    for (w, g) in want.iter().zip(&got) {
+        for (name, (_, values)) in w {
+            assert!(g[name].1 == *values, "{name}: values changed");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An archive that stores 64-bit intensities in its peak facet — a `--lossless` one, which keeps a
 /// centroid spectrum's own arrays — exports them as stored. The reader's peak list holds a 32-bit
 /// float, so the export of an archive holding 15.1 wrote 15.100000381 (0.17.0-rc.1, and each wave-4

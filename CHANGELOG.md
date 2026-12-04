@@ -35,6 +35,12 @@ All notable changes to this project are documented here. The format follows
   (`dotnet build -c Release` in `glue/sciex`) with the binary. **Not compiled or run on Windows
   yet**; macOS and Linux builds are unaffected (the lane is Windows-only; the narrowing is tested
   on every host).
+- The direct mzML → mzML lane reads a source's spectrum arrays lazily and lets mzdata's writer
+  copy a zlib payload through instead of inflating and deflating it again: 2013_30_Amrutha (182 MB)
+  12.4 s → 4.1 s, Waters QC01 (86 MB) 19.8 s → 3.3 s. **Output change:** a zlib array's `<binary>`
+  is now the source's own stream (its `encodedLength`, and with it the offsets and the checksum,
+  follow); every decoded value and all other text are identical (checked on both files). Arrays in
+  another compression, and the chromatograms, are written as before.
 
 ## [0.19.4] — 2026-12-04
 

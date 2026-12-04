@@ -513,9 +513,15 @@ merge verifier left open, none of it blocking the release:
   numpress only; the TSF lane also tries the point layout, which on sparse centroid data beats exact
   delta (SZB8102938 3,323,120 B delta vs 3,154,925 B `--layout point`, −5.1 %, m/z bit-identical).
   Adding the arm changes the default layout of ordinary mzML archives — its own measurement pass.
-- **Direct mzML → mzML lane speed:** still +35–50 % against 0.16.0, now per spectrum (zlib deflate
+- ~~**Direct mzML → mzML lane speed:** still +35–50 % against 0.16.0, now per spectrum (zlib deflate
   55 %, byte sinks 7 %, SHA-1 4 % of the profile). Candidates: pass a source array's compressed
-  payload through when type and compression match; hash while writing.
+  payload through when type and compression match; hash while writing.~~ Done for the first
+  (unreleased, `feat/backlog-dec`): the spectrum pass reads mzML arrays `DetailLevel::Lazy`, so
+  mzdata's writer copies a zlib payload as it is (12.4 → 4.1 s on 2013_30_Amrutha, 19.8 → 3.3 s on
+  QC01; decoded arrays and all other text identical, the payload bytes are the source's). Hashing
+  while writing is already what `mzml_index::IndexFixes` does; the other SHA-1 is mzdata's own
+  checksum inside its writer (vendored, not changed here). Open: chromatograms are still decoded
+  (read before the spectra, Full); a numpress or uncompressed source array is still re-encoded.
 - **Direct lane and integer intensities:** the direct lane writes a source's integer intensity
   arrays as held (manual §4.1), while the archive route exports them as 64-bit floats since 0.17.0 —
   widen there too, or stay faithful? Open.

@@ -3172,6 +3172,16 @@ fn convert_to_mzml(
     // (owner decision D6, `imaging::ms_level_zero_as_one`); mzML has no transformations list, so
     // the warning after the loop is the declaration.
     let mut ms_level_raised = 0usize;
+    // An mzML's arrays are read as their source text (base64 of the source's compression) and
+    // decoded only where a value is needed (the summed TIC and base peak, an empty array, a type to
+    // widen): mzdata's writer copies the payload of an array already in the compression it writes
+    // (zlib) as it is, instead of inflating it on read and deflating it again on write — 55 % of
+    // this lane's time (BACKLOG, the wave-5 merge). The decoded values are the same; the payload is
+    // the source's own zlib stream, so `encodedLength`, the offsets and the checksum follow it. An
+    // array in another compression (numpress, none) is still decoded and written as zlib.
+    if matches!(reader, MZReaderType::MzML(_)) {
+        reader.set_detail_level(mzdata::io::DetailLevel::Lazy);
+    }
     for (i, mut spec) in reader.iter().enumerate() {
         if cap.is_some_and(|m| i >= m) {
             if let Some(a) = tdf_points.as_mut() {
