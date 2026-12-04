@@ -12,6 +12,11 @@ All notable changes to this project are documented here. The format follows
   `<activation>`'s cvParams come before its userParams (mzdata wrote `collision energy` after the
   ion mobility window's userParams). Every timsTOF archive's export failed `mzML1.1.2_idx.xsd` on
   both; it validates now. Exports that were valid are byte-identical.
+- An mzML whose chromatograms store 32-bit integer intensities gets a 64-bit float chromatogram
+  intensity column when a TIC or base-peak chromatogram may be summed over its spectra, declared as
+  `chromatogram-intensity-widened`: the Int32 column clamped the summed base peaks of 64-bit integer
+  spectra (2^62 stored as 2^31 − 1; earlier releases stored nulls) and cut fractional ones. The
+  source's integer values are held exactly.
 
 ## [0.19.4] — 2026-12-04
 

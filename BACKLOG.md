@@ -492,11 +492,15 @@ merge verifier left open, none of it blocking the release:
 - **Direct lane and integer intensities:** the direct lane writes a source's integer intensity
   arrays as held (manual §4.1), while the archive route exports them as 64-bit floats since 0.17.0 —
   widen there too, or stay faithful? Open.
-- **Chromatogram column type vs the summed BPC (mzML lane, pre-existing):** an int32 chromatogram
+- ~~**Chromatogram column type vs the summed BPC (mzML lane, pre-existing):** an int32 chromatogram
   column typed from the source's chromatograms cannot hold the synthesized BPC (values to 4.6e18):
   stored as 44 nulls, exported with a time array and no intensity array. Type the column from the
   summaries too, or declare and clamp like the TIC (reproducer: an i64-intensity mzML → `--lossless`
-  → export).
+  → export).~~ Done (unreleased, `feat/backlog-dec`): 0.19.4 clamped them to 2^31 − 1; an Int32
+  counts column is sampled as Float64 when a summary may be written, declared as
+  `chromatogram-intensity-widened` (test `a_summed_base_peak_chromatogram_fits_a_column_typed_from_32_bit_integers`).
+  An Int64 column stays (a Float64 does not hold every source value); the summed points themselves
+  stay 32-bit floats on every lane (2^31 − 1 sums to 2^31).
 - **Chromatogram placeholder row:** removing it (both footers 0) needs a vendored-writer change (the
   facet is emitted only with a row; the vendored reader returns two chromatograms when the member is
   absent) and a HUPO Python reader that indexes an empty frame — or the validator's
