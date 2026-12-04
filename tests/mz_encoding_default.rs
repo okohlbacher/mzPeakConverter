@@ -238,7 +238,9 @@ fn thirty_two_bit_mz_take_delta_without_a_trial_and_decode_exactly() {
     let meta = metadata(&out);
     let block = &meta["encoding_prescan"];
     assert_eq!((&block["chosen"]["mz"], &block["basis"]), (&Value::from("delta"), &Value::from(THIRTY_TWO_BIT)), "{block:#}");
-    assert!(block.get("measured_bytes").is_none(), "no trial was needed: {block:#}");
+    assert!(block["measured_bytes"].get("mz").is_none(), "no m/z trial was needed: {block:#}");
+    // The intensity arm is measured on the same sample (size policy, 2026-12-04).
+    assert!(block["measured_bytes"]["intensity"].is_object() && block["chosen"]["intensity"].is_string(), "{block:#}");
     assert_eq!(block["sample"]["spectra"], 8, "{block:#}");
     let applied = transformations(&out);
     assert!(!applied.iter().any(|t| t == "numpress-linear" || t == "delta-ulp"), "{applied:?}");
@@ -347,12 +349,20 @@ fn the_rule_is_skipped_on_request_and_an_explicit_choice_is_not_measured() {
     assert!(meta.get("encoding_prescan").is_none(), "{meta:#}");
     assert!(transformations(&out).contains(&"numpress-linear".to_string()), "{:?}", transformations(&out));
 
-    // The user's own choice: written as asked, no block.
+    // The user's own choice: written as asked, the m/z arm not measured. `--no-numpress` still
+    // measures the intensity arm (size policy, 2026-12-04), so its block states that alone; the
+    // point layout has no chunk and no block.
     for (tag, args) in [("delta", &["--no-numpress"][..]), ("point", &["--layout", "point"][..])] {
         let out = dir.join(format!("{tag}.mzpeak"));
         convert(&input, &out, args, &[]);
         let meta = metadata(&out);
-        assert!(meta.get("encoding_prescan").is_none(), "{tag}: {meta:#}");
+        if tag == "delta" {
+            let block = &meta["encoding_prescan"];
+            assert!(block["chosen"].get("mz").is_none() && block["measured_bytes"].get("mz").is_none(), "{tag}: {block:#}");
+            assert!(block["chosen"]["intensity"].is_string(), "{tag}: {block:#}");
+        } else {
+            assert!(meta.get("encoding_prescan").is_none(), "{tag}: {meta:#}");
+        }
         assert!(!transformations(&out).contains(&"numpress-linear".to_string()), "{tag}: {:?}", transformations(&out));
         assert_eq!(meta["fidelity"]["spectra_data"]["layout"], if tag == "point" { "point" } else { "chunked" }, "{tag}");
         for (d, (mz, _)) in decoded(&out, spectra.len()).iter().zip(&spectra) {

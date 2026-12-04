@@ -10705,17 +10705,31 @@ fn choose_mz_encoding<S: Into<VendorSpectrum>>(
     }
     // The intensity arm, on the chosen m/z arm: the writer's rule (measured above, or now) against
     // the dictionary. Columns compress independently, so the m/z arm does not move these bytes.
-    let writer_bytes = match writer_intensity {
-        Some(b) => b,
-        None => {
-            let (m, _) = prescan_trial(&sample, probes, trial_of(chosen_mz, ColumnEncoding::Writer), width, level, keep_zero_runs, output, k)
-                .with_context(|| format!("intensity encoding trial {k} (byte-stream split)"))?;
-            k += 1;
-            m.intensity
+    // The trial is an optimisation: one the scratch writer refuses (it is built from the sample
+    // alone, without the run's metadata, so e.g. a run-level term of a vocabulary the archive
+    // declares only from its header) leaves the writer's rule in place instead of failing the run.
+    let measured = (|| -> Result<(u64, u64)> {
+        let writer_bytes = match writer_intensity {
+            Some(b) => b,
+            None => {
+                let (m, _) = prescan_trial(&sample, probes, trial_of(chosen_mz, ColumnEncoding::Writer), width, level, keep_zero_runs, output, k)
+                    .with_context(|| format!("intensity encoding trial {k} (byte-stream split)"))?;
+                k += 1;
+                m.intensity
+            }
+        };
+        let (m, _) = prescan_trial(&sample, probes, trial_of(chosen_mz, ColumnEncoding::Dictionary), width, level, keep_zero_runs, output, k)
+            .with_context(|| format!("intensity encoding trial {k} (dictionary)"))?;
+        Ok((writer_bytes, m.intensity))
+    })();
+    let (writer_bytes, dictionary_bytes) = match measured {
+        Ok(b) => b,
+        Err(e) => {
+            log::warn!("intensity encoding: the trial failed ({e:#}); byte-stream split, the writer's rule, is kept");
+            return Ok((chosen_chunk, block, ColumnEncoding::Writer));
         }
     };
-    let (m, _) = prescan_trial(&sample, probes, trial_of(chosen_mz, ColumnEncoding::Dictionary), width, level, keep_zero_runs, output, k)
-        .with_context(|| format!("intensity encoding trial {k} (dictionary)"))?;
+    let m = encoding_prescan::Measured { intensity: dictionary_bytes, ..Default::default() };
     let chosen_intensity = encoding_prescan::pick_intensity(writer_bytes, m.intensity);
     log::info!(
         "intensity encoding ({} spectra, {points} points): byte-stream split {writer_bytes} B, dictionary {} B — {}",
@@ -15694,7 +15708,8 @@ mod tests {
         // The default (the rule) and `--no-numpress` alike store the fixture's m/z as delta chunks:
         // the codec entry goes — the list follows the choice, not the lane — and delta declares
         // nothing, since every value is a 32-bit one (`mz_values_32bit`), though the chunks span
-        // more than a factor of two. The rule says why; the explicit flag writes no block.
+        // more than a factor of two. The rule says why; under the explicit flag the block states the
+        // intensity trial alone (size policy: the intensity arm is measured on these lanes either way).
         for (tag, flag, env) in [("default", None, &[][..]), ("flag", Some("--no-numpress"), &[("MZPC_ENCODING_PRESCAN", "1")][..])] {
             let out2 = dir.join(format!("tiny-delta-{tag}.mzpeak"));
             let mut args: Vec<&std::ffi::OsStr> = vec![TINY.as_ref(), "-o".as_ref(), out2.as_os_str(), "--force".as_ref()];
@@ -15713,9 +15728,12 @@ mod tests {
             if flag.is_none() {
                 let block = block.expect("the rule states its choice");
                 assert_eq!((&block["chosen"]["mz"], &block["basis"]), (&serde_json::json!("delta"), &serde_json::json!(super::encoding_prescan::Basis::ThirtyTwoBit.label())), "{block:#}");
-                assert!(block.get("measured_bytes").is_none(), "no trial was needed: {block:#}");
+                assert!(block["measured_bytes"].get("mz").is_none(), "no m/z trial was needed: {block:#}");
+                assert!(block["measured_bytes"]["intensity"].is_object() && block["chosen"]["intensity"].is_string(), "{block:#}");
             } else {
-                assert!(block.is_none(), "{tag}: an explicit choice is not a measured one: {meta:#}");
+                let block = block.expect("the intensity trial states its choice");
+                assert!(block["chosen"].get("mz").is_none() && block.get("basis").is_none(), "{tag}: an explicit m/z choice is not a measured one: {block:#}");
+                assert!(block["chosen"]["intensity"].is_string(), "{block:#}");
             }
         }
         let _ = fs::remove_dir_all(&dir);
@@ -17830,7 +17848,8 @@ mod tests {
         assert!(m["file_description"].get("contacts").is_none(), "{:#}", m["file_description"]);
         assert!(log.contains("the header's <contact> (Thorsten Schramm) is not carried") && log.contains("--keep-contact carries it"), "{log}");
 
-        // --keep-contact: the dedicated fields, remaining parameters and decoded umlaut.
+        // --keep-contact: every parameter as stated, in order (spec revision 2026-11-29: no dedicated
+        // fields), the umlaut decoded.
         let kept = dir.join("kept.mzpeak");
         let log = run(&kept, &["--keep-contact"], &[]);
         assert!(log.contains("--keep-contact: 1 contact(s) of the header carried (Thorsten Schramm)"), "{log}");
@@ -17838,9 +17857,10 @@ mod tests {
         let contacts = m["file_description"]["contacts"].as_array().unwrap_or_else(|| panic!("{:#}", m["file_description"]));
         assert_eq!(contacts.len(), 1);
         let c = &contacts[0];
-        assert_eq!((c["contact_name"].as_str(), c["contact_affiliation"].as_str()), (Some("Thorsten Schramm"), Some(AFFILIATION)), "{c:#}");
-        assert_eq!(accessions(c), ["MS:1000587", "MS:1000588", "MS:1000589"]);
-        assert_eq!(c["parameters"][2]["value"], "thorsten.schramm@example.org");
+        assert!(c.get("contact_name").is_none() && c.get("contact_affiliation").is_none(), "{c:#}");
+        assert_eq!(accessions(c), ["MS:1000586", "MS:1000590", "MS:1000587", "MS:1000588", "MS:1000589"]);
+        assert_eq!((c["parameters"][0]["value"].as_str(), c["parameters"][1]["value"].as_str()), (Some("Thorsten Schramm"), Some(AFFILIATION)), "{c:#}");
+        assert_eq!(c["parameters"][4]["value"], "thorsten.schramm@example.org");
         // The rest of the block is the writer's, untouched.
         assert!(m["file_description"]["contents"].as_array().is_some_and(|c| !c.is_empty()) && m["file_description"]["source_files"].as_array().is_some_and(|s| s.len() == 2), "{:#}", m["file_description"]);
         // The config key.
@@ -17893,7 +17913,7 @@ mod tests {
         let back = dir.join("back.mzpeak");
         let (ok, _, err) = run_bin(&[direct.as_os_str(), "-o".as_ref(), back.as_os_str(), "--force".as_ref(), "--keep-contact".as_ref()], &[]);
         assert!(ok, "{err}");
-        assert_eq!(index_metadata(&back)["file_description"]["contacts"][0]["contact_name"], "Thorsten Schramm");
+        assert_eq!(index_metadata(&back)["file_description"]["contacts"][0]["parameters"][0]["value"], "Thorsten Schramm");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
