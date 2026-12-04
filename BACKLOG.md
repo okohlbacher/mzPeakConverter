@@ -437,6 +437,19 @@ Open:
 2. Upstream `mzpeak_prototyping` and mzdata's `as_param` still use the placeholders; follow when they
    switch.
 
+## Census info items (validator census of 2026-12-03, `HANDOFF-corpus-census.md` §2b Info)
+
+- **`scan_window_lower_below_upper` — checked, no converter change (`feat/backlog-dec`).** Every
+  window the census lists is in the source the archive was written from, and the converter copies
+  it as stated: ABI Enolase `-srmSpectra` (101 × `[0, 0]`), Waters `DDA_IsolationWindow` and
+  `-ddaProcessing` (2 × `[1, 1]`) and the Shimadzu scheduled `-srmSpectra-centroid` mzML (21 windows
+  stated reversed, e.g. lower 487.3 / upper 347.25 — not swapped by us) are ProteoWizard's text;
+  FM_01_Pos (`--via-msconvert`) has lower = upper on 3 one-point spectra (99.92), the measured range
+  ProteoWizard's Agilent reader states for them, beside neighbours at 99.918 – 1101.7 (not re-run:
+  msconvert/MHDAC need Windows). A scan without `<scanWindowList>` gets no window on any route
+  (test `scan_windows_are_stored_as_stated_and_none_is_made_up`). Dropping a stated `[0, 0]` as
+  ProteoWizard's "unknown" would be a policy change (an owner decision), not a fix.
+
 ## Corpus rebuild with the 0.17.0 release candidates (2026-10-01)
 
 The corpus (200 units) was rebuilt in place with `0.17.0-rc.1` (waves 1–3) and `0.17.0-rc.2`
