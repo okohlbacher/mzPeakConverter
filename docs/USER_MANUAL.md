@@ -786,9 +786,13 @@ it writes both), else `spectra_peaks` — and is cut with that facet's points (i
 it). One whose length is not that facet's point count, or that states no length, is kept whole with
 a warning; one of one value per point stored encoded is refused. A spectrum with no point left **stays**, with zero
 points, a total ion current of 0 and no base peak or observed range (`--ms-level` and `--rt` are the
-filters that remove spectra). The footers' point counts follow. Left as they are: precursors,
-selected ions and isolation windows, the scan windows, the wavelength spectra, the chromatograms
-(not recomputed: a TIC or base-peak chromatogram summed over the spectra **no longer matches** the
+filters that remove spectra). The footers' point counts follow. The TIC and base-peak
+chromatograms the converter summed over the MS1 spectra (marked by its conversion step as their
+data processing, one point per MS1 spectrum that states a time) are **recomputed** from the cut
+spectra's `total_ion_current` and `base_peak_intensity`, and named in the `filter` block's
+`summed_chromatograms_recomputed`. Left as they are: precursors,
+selected ions and isolation windows, the scan windows, the wavelength spectra, every other
+chromatogram (a TIC or base-peak chromatogram the source carried **no longer matches** the
 filtered spectra, and the run warns), and an embedded mzQC, which still describes the spectra
 before the filter (the run warns; drop it, or replace it with `--mzqc`).
 

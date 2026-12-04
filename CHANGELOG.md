@@ -17,6 +17,11 @@ All notable changes to this project are documented here. The format follows
   `chromatogram-intensity-widened`: the Int32 column clamped the summed base peaks of 64-bit integer
   spectra (2^62 stored as 2^31 − 1; earlier releases stored nulls) and cut fractional ones. The
   source's integer values are held exactly.
+- `--mz` recomputes the TIC and base-peak chromatograms the converter summed over the MS1 spectra
+  (marked by the conversion step as their data processing and checked point for point against the
+  spectra) from the cut spectra, and names them in `filter.mz.summed_chromatograms_recomputed`; a
+  TIC or base-peak chromatogram the source carried is copied unchanged, with the warning naming it.
+  Through 0.19.4 every chromatogram was copied and the summed ones no longer matched the spectra.
 
 ## [0.19.4] — 2026-12-04
 

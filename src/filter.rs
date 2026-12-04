@@ -545,6 +545,18 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
     }
     let mz_changed = mz_data.iter().chain(&mz_peaks).any(crate::mz_cut::FacetPlan::any);
     let mz_refresh = mz_changed.then(|| MzStep::Refresh(mz_data.as_ref(), mz_peaks.as_ref()));
+    // The TIC and base-peak chromatograms this converter summed over the spectra follow the cut.
+    let summed = if mz_changed {
+        summed_chromatograms(&mut archive, &orig_files, mz_data.as_ref(), mz_peaks.as_ref())
+            .context("--mz: recomputing the summed TIC and base-peak chromatograms")?
+    } else {
+        SummedChromatograms::default()
+    };
+    let chrom_data_name = find_member(&orig_files, EntityType::Chromatogram, DataKind::DataArray).map(|e| e.name.clone());
+    let summed_step = (!summed.values.is_empty()).then(|| MzStep::Summed(&summed.values));
+    if !summed.ids.is_empty() {
+        log::info!("--mz: the summed chromatograms {} are recomputed from the m/z-filtered spectra", summed.ids.join(", "));
+    }
 
     // ── write the output archive ────────────────────────────────────────────────────────────────
     if let Some(parent) = output.parent() {
@@ -599,7 +611,9 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
                 .with_context(|| format!("writing member {name}"))?;
             continue;
         }
-        let mz_here = mz_refresh.filter(|_| spectrum_meta.as_deref() == Some(name.as_str()));
+        let mz_here = mz_refresh
+            .filter(|_| spectrum_meta.as_deref() == Some(name.as_str()))
+            .or(summed_step.filter(|_| chrom_data_name.as_deref() == Some(name.as_str())));
         let possible_table = spectra.is_some() && matches!(fe.entity_type, EntityType::Spectrum)
             && (matches!(&fe.data_kind, DataKind::Other(kind) if kind != "other")
                 || (fe.data_kind == DataKind::Proprietary
@@ -727,7 +741,7 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
     if grid_migrated {
         declare_grid_upgrade(&mut index)?;
     }
-    let mz_outcome = MzOutcome { data: mz_data.as_ref(), peaks: mz_peaks.as_ref(), changed: mz_changed };
+    let mz_outcome = MzOutcome { data: mz_data.as_ref(), peaks: mz_peaks.as_ref(), changed: mz_changed, summed: &summed };
     if mz_changed {
         // An mzQC carried from the source measured the spectra before the cut.
         if let Some(qc) = crate::mzqc::find_entry(&index).and_then(|e| e["name"].as_str()).filter(|n| !dropped.iter().any(|d| d == n)) {
@@ -736,10 +750,12 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
                  match this archive (drop it with --drop-aux {qc}, or replace it with --mzqc)"
             );
         }
-        if find_member(&orig_files, EntityType::Chromatogram, DataKind::DataArray).is_some() {
+        if !summed.kept.is_empty() {
             log::warn!(
-                "--mz: the chromatograms are copied unchanged; a TIC or base-peak chromatogram summed over the \
-                 spectra no longer matches the m/z-filtered spectra (the index's `filter.mz` block says so)"
+                "--mz: the TIC or base-peak chromatogram(s) {} are not sums this converter made over these spectra \
+                 and are copied unchanged; they no longer match the m/z-filtered spectra (the index's `filter.mz` \
+                 block says so)",
+                summed.kept.join(", ")
             );
         }
     }
@@ -812,6 +828,8 @@ struct MzOutcome<'a> {
     peaks: Option<&'a crate::mz_cut::FacetPlan>,
     /// A point was removed from some spectrum.
     changed: bool,
+    /// The summed chromatograms recomputed, and the TIC / base-peak ones copied unchanged.
+    summed: &'a SummedChromatograms,
 }
 
 /// Check the `--add-file` members before anything is written: not into a signed archive (a member no
@@ -1429,6 +1447,8 @@ fn process_parquet(
     // The rows whose reference to a filtered-out spectrum was nulled, over the whole facet: counted
     // per batch, it was reported once per 1024 rows (24 times on a Thermo run under --ms-level 2).
     let nulled = &Cell::new(0usize);
+    // How many points of each summed chromatogram the batches so far held ([`MzStep::Summed`]).
+    let summed_at = &std::cell::RefCell::new(HashMap::<u64, usize>::new());
     let (map, mode): (BatchMap, CountMode) = match (class, spectra, wavelength) {
         (Facet::RunGlobal, _, _) => return repair.copy_or_repair(bytes), // verbatim
         (Facet::WavelengthMeta | Facet::WavelengthSecondary | Facet::WavelengthData(_), _, None) => return repair.copy_or_repair(bytes),
@@ -1486,7 +1506,20 @@ fn process_parquet(
         (Facet::ChromatogramData(field), _, _) => {
             let (rt, f) = (opts.rt, field.clone());
             let axis = ChromTimeAxis::from_facet(&ParquetRecordBatchReaderBuilder::try_new(bytes_of(bytes))?, &field)?;
+            let summed = match mz {
+                Some(MzStep::Summed(values)) => Some(values),
+                _ => None,
+            };
             let map: BatchMap = Box::new(move |batch| {
+                // The summed chromatograms' new intensities first, at the source's point positions.
+                let replaced;
+                let batch = match summed {
+                    Some(values) => {
+                        replaced = replace_summed_points(batch, &f, &axis.intensity, values, &mut summed_at.borrow_mut())?;
+                        &replaced
+                    }
+                    None => batch,
+                };
                 let Some(rt) = rt else { return Ok(Some(batch.clone())) };
                 let data = struct_col(batch, &f).ok_or_else(|| anyhow!("expected {f} struct column"))?;
                 let Some(mask) = axis.mask(data, rt) else { return Ok(Some(batch.clone())) };
@@ -1505,6 +1538,7 @@ fn process_parquet(
     };
     let out = reencode(bytes, map, mode, repair, || {
         nulled.set(0);
+        summed_at.borrow_mut().clear();
         if let Some(MzStep::Cut(cutter)) = mz {
             cutter.reset();
         }
@@ -1525,6 +1559,206 @@ fn process_parquet(
 enum MzStep<'a> {
     Cut(&'a crate::mz_cut::Cutter<'a>),
     Refresh(Option<&'a crate::mz_cut::FacetPlan>, Option<&'a crate::mz_cut::FacetPlan>),
+    /// The chromatogram data facet: the intensities of the summed TIC and base-peak chromatograms,
+    /// recomputed from the cut spectra ([`summed_chromatograms`]), by chromatogram index in point order.
+    Summed(&'a HashMap<u64, Vec<f64>>),
+}
+
+/// The TIC and base-peak chromatograms of an archive that this converter summed over its MS1
+/// spectra, with their intensities recomputed from what `--mz` leaves of those spectra.
+#[derive(Default)]
+struct SummedChromatograms {
+    /// New intensities by chromatogram index, one per point in stored order.
+    values: HashMap<u64, Vec<f64>>,
+    /// Their ids, for the `filter.mz` block.
+    ids: Vec<String>,
+    /// TIC and base-peak chromatograms that are not such a sum (the source's own, or one whose
+    /// points do not match the spectra): copied unchanged.
+    kept: Vec<String>,
+}
+
+/// Find the summed chromatograms ([`SummedChromatograms`]) and recompute them. A converter-summed
+/// TIC or base-peak chromatogram is marked by its data processing — the conversion step of
+/// mzpeak-convert (`mzpeak_convert_conversion`, or `…_2` …), which every lane sets on the pair it
+/// sums and on nothing it carries from a source — and is taken as one only when its points are,
+/// one for one, the archive's MS1 spectra that state a time, in time order: each point's time that
+/// spectrum's `time`, its intensity that spectrum's `total_ion_current` (TIC) or
+/// `base_peak_intensity` (base peak) as the column holds it. Its new intensities are those columns
+/// as `--mz` refreshes them ([`crate::mz_cut::refresh_metadata`]; a spectrum left without a point
+/// sums to 0, as the converter sums an empty one). Every other TIC or base-peak chromatogram is
+/// left as it is.
+fn summed_chromatograms(
+    archive: &mut RewriteInput,
+    files: &HashMap<String, FileEntry>,
+    data: Option<&crate::mz_cut::FacetPlan>,
+    peaks: Option<&crate::mz_cut::FacetPlan>,
+) -> Result<SummedChromatograms> {
+    use arrow::array::AsArray;
+    const TIC: &str = "MS:1000235";
+    const BPC: &str = "MS:1000628";
+    let mut out = SummedChromatograms::default();
+    let (Some(meta), Some(chrom_meta), Some(chrom_data)) = (
+        find_member(files, EntityType::Spectrum, DataKind::Metadata),
+        find_member(files, EntityType::Chromatogram, DataKind::Metadata),
+        find_member(files, EntityType::Chromatogram, DataKind::DataArray),
+    ) else {
+        return Ok(out);
+    };
+    // The TIC and base-peak chromatograms: (index, id, is TIC, summed by this converter).
+    let bytes = archive.read(&chrom_meta.name)?;
+    let mut candidates: Vec<(u64, String, bool, bool)> = Vec::new();
+    for batch in ParquetRecordBatchReaderBuilder::try_new(bytes_of(&bytes))?.build()? {
+        let batch = batch?;
+        let (Some(index), Some(kind)) = (batch.column_by_name("index").and_then(to_u64), batch.column_by_name("chromatogram_type")) else {
+            return Ok(out);
+        };
+        let kind = arrow::compute::cast(kind, &DataType::LargeUtf8)?;
+        let kind = kind.as_string::<i64>();
+        let text = |name: &str| -> Result<Option<arrow::array::LargeStringArray>> {
+            batch.column_by_name(name).map(|c| Ok(arrow::compute::cast(c, &DataType::LargeUtf8)?.as_string::<i64>().clone())).transpose()
+        };
+        let (id, processing) = (text("id")?, text("data_processing_id")?);
+        for r in 0..batch.num_rows() {
+            if !(index.is_valid(r) && kind.is_valid(r) && matches!(kind.value(r), TIC | BPC)) {
+                continue;
+            }
+            let id = id.as_ref().filter(|a| a.is_valid(r)).map_or_else(String::new, |a| a.value(r).to_string());
+            let ours = processing.as_ref().filter(|a| a.is_valid(r)).is_some_and(|a| crate::is_numbered_id(a.value(r), crate::CONVERSION_PROCESSING_ID));
+            candidates.push((index.value(r), id, kind.value(r) == TIC, ours));
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(out);
+    }
+    // The MS1 spectra that state a time, in index order: time, and (TIC, base peak) before and after.
+    let bytes = archive.read(&meta.name)?;
+    let mut ms1: Vec<(u64, f64, [Option<f64>; 2], [Option<f64>; 2])> = Vec::new();
+    let f64_col = |b: &RecordBatch, name: &str| -> Result<Option<Float64Array>> {
+        b.column_by_name(name).map(|c| Ok(arrow::compute::cast(c, &DataType::Float64)?.as_primitive::<arrow::datatypes::Float64Type>().clone())).transpose()
+    };
+    for batch in ParquetRecordBatchReaderBuilder::try_new(bytes_of(&bytes))?.build()? {
+        let batch = batch?;
+        let refreshed = crate::mz_cut::refresh_metadata(&batch, data, peaks)?;
+        let (Some(index), Some(level), Some(time)) = (
+            batch.column_by_name("index").and_then(to_u64),
+            batch.column_by_name("ms_level").and_then(to_u64),
+            f64_col(&batch, "time")?,
+        ) else {
+            return Ok(out);
+        };
+        let (tic, bpi) = (f64_col(&batch, "total_ion_current")?, f64_col(&batch, "base_peak_intensity")?);
+        let (new_tic, new_bpi) = (f64_col(&refreshed, "total_ion_current")?, f64_col(&refreshed, "base_peak_intensity")?);
+        let at = |a: &Option<Float64Array>, r: usize| a.as_ref().filter(|a| a.is_valid(r)).map(|a| a.value(r));
+        for r in 0..batch.num_rows() {
+            if index.is_valid(r) && level.is_valid(r) && level.value(r) == 1 && time.is_valid(r) {
+                ms1.push((index.value(r), time.value(r), [at(&tic, r), at(&bpi, r)], [at(&new_tic, r), at(&new_bpi, r)]));
+            }
+        }
+    }
+    // The writer stores a chromatogram's points in time order, so the spectra are taken in that order
+    // (index order among equal times).
+    ms1.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+    // Each candidate's points, as stored: (time, intensity as f64).
+    let bytes = archive.read(&chrom_data.name)?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes_of(&bytes))?;
+    let Facet::ChromatogramData(field) = classify_facet(&bytes, chrom_data)? else { return Ok(out) };
+    let axis = ChromTimeAxis::from_facet(&builder, &field)?;
+    let Some(time_name) = axis.point.clone() else { return Ok(out) };
+    let wanted: HashSet<u64> = candidates.iter().filter(|c| c.3).map(|c| c.0).collect();
+    let mut points: HashMap<u64, Vec<(f64, Option<f64>)>> = HashMap::new();
+    for batch in builder.build()? {
+        let batch = batch?;
+        let Some(data) = struct_col(&batch, &field) else { return Ok(out) };
+        let (Some(index), Some(time)) = (data.column_by_name(CHROMATOGRAM_INDEX_KEY).and_then(to_u64), float_child(data, &time_name)) else {
+            return Ok(out);
+        };
+        let intensity = data.column_by_name(&axis.intensity).map(|c| arrow::compute::cast(c, &DataType::Float64)).transpose()?;
+        let intensity = intensity.as_ref().map(|c| c.as_primitive::<arrow::datatypes::Float64Type>());
+        for r in 0..data.len() {
+            if index.is_valid(r) && wanted.contains(&index.value(r)) && time.is_valid(r) {
+                let value = intensity.filter(|a| a.is_valid(r)).map(|a| a.value(r));
+                points.entry(index.value(r)).or_default().push((time.value(r), value));
+            }
+        }
+    }
+    // The column's type, to compare a stored point with the value the converter summed: a 32-bit
+    // float column holds the float32 of the sum.
+    let stored_f32 = match builder_type(&bytes, &field) {
+        DataType::Struct(fields) => fields.iter().any(|f| f.name() == &axis.intensity && f.data_type() == &DataType::Float32),
+        _ => false,
+    };
+    let as_stored = |v: f64| if stored_f32 { v as f32 as f64 } else { v };
+    // Within a 32-bit float's rounding of either side, relative.
+    let close = |a: f64, b: f64| a == b || (a - b).abs() <= 1e-6 * a.abs().max(b.abs());
+    for (index, id, tic, ours) in candidates {
+        let column = usize::from(!tic);
+        let own = points.get(&index).filter(|p| {
+            ours && p.len() == ms1.len()
+                && p.iter().zip(&ms1).all(|((t, v), m)| close(*t, m.1) && close(v.unwrap_or(f64::NAN), as_stored(m.2[column].unwrap_or(0.0))))
+        });
+        match own {
+            Some(_) => {
+                out.values.insert(index, ms1.iter().map(|m| m.3[column].unwrap_or(0.0)).collect());
+                out.ids.push(id);
+            }
+            None => out.kept.push(id),
+        }
+    }
+    Ok(out)
+}
+
+/// The data type of the `field` struct of a chromatogram data facet's schema.
+fn builder_type(bytes: &[u8], field: &str) -> DataType {
+    ParquetRecordBatchReaderBuilder::try_new(bytes_of(bytes))
+        .ok()
+        .and_then(|b| b.schema().field_with_name(field).ok().map(|f| f.data_type().clone()))
+        .unwrap_or(DataType::Null)
+}
+
+/// The chromatogram index key of a chromatogram data facet's struct.
+const CHROMATOGRAM_INDEX_KEY: &str = "chromatogram_index";
+
+/// One batch of the chromatogram data facet with the `intensity` of every point of a chromatogram in
+/// `values` replaced by its new value, in the column's own type; `at` counts the points each
+/// chromatogram held in the batches before.
+fn replace_summed_points(
+    batch: &RecordBatch,
+    field: &str,
+    intensity: &str,
+    values: &HashMap<u64, Vec<f64>>,
+    at: &mut HashMap<u64, usize>,
+) -> Result<RecordBatch> {
+    let data = struct_col(batch, field).ok_or_else(|| anyhow!("expected {field} struct column"))?;
+    let index = data.column_by_name(CHROMATOGRAM_INDEX_KEY).and_then(to_u64).ok_or_else(|| anyhow!("{field} has no chromatogram_index"))?;
+    let Some(pos) = data.fields().iter().position(|f| f.name() == intensity) else { return Ok(batch.clone()) };
+    let old = arrow::compute::cast(data.column(pos), &DataType::Float64)?;
+    let old = old.as_any().downcast_ref::<Float64Array>().ok_or_else(|| anyhow!("{field}.{intensity} is not numeric"))?;
+    let mut changed = false;
+    let new: Float64Array = (0..data.len())
+        .map(|r| {
+            let own = index.is_valid(r).then(|| index.value(r)).and_then(|i| Some((i, values.get(&i)?)));
+            match own {
+                Some((i, v)) => {
+                    let k = at.entry(i).or_insert(0);
+                    let value = v.get(*k).copied();
+                    *k += 1;
+                    changed = true;
+                    value.or_else(|| old.is_valid(r).then(|| old.value(r)))
+                }
+                None => old.is_valid(r).then(|| old.value(r)),
+            }
+        })
+        .collect();
+    if !changed {
+        return Ok(batch.clone());
+    }
+    let mut columns = data.columns().to_vec();
+    columns[pos] = arrow::compute::cast(&(Arc::new(new) as ArrayRef), data.fields()[pos].data_type())?;
+    let rebuilt = StructArray::try_new(data.fields().clone(), columns, data.nulls().cloned())?;
+    let mut cols = batch.columns().to_vec();
+    let top = batch.schema().index_of(field)?;
+    cols[top] = Arc::new(rebuilt);
+    Ok(RecordBatch::try_new(batch.schema(), cols)?)
 }
 
 /// How to recompute the per-facet count KVs after filtering.
@@ -3425,9 +3659,18 @@ fn carry_index_metadata(
             "number_of_data_points", "number_of_peaks", "total_ion_current", "base_peak_mz",
             "base_peak_intensity", "lowest_observed_mz", "highest_observed_mz", "auxiliary_arrays"
         ]);
-        block["unchanged"] = "precursors, selected ions and isolation windows; the scan windows; wavelength \
+        block["unchanged"] = if mz.summed.ids.is_empty() {
+            "precursors, selected ions and isolation windows; the scan windows; wavelength \
             spectra; the chromatograms, so a TIC or base-peak chromatogram summed over the spectra no longer \
-            matches the m/z-filtered spectra; an embedded mzQC, which describes the spectra before the filter".into();
+            matches the m/z-filtered spectra; an embedded mzQC, which describes the spectra before the filter".into()
+        } else {
+            // The converter's own sums follow the cut; what else the archive holds does not.
+            block["summed_chromatograms_recomputed"] = mz.summed.ids.clone().into();
+            "precursors, selected ions and isolation windows; the scan windows; wavelength \
+            spectra; the chromatograms other than the TIC and base-peak chromatograms this converter summed over \
+            the spectra (`summed_chromatograms_recomputed`), so another TIC or base-peak chromatogram no longer \
+            matches the m/z-filtered spectra; an embedded mzQC, which describes the spectra before the filter".into()
+        };
         provenance["mz"] = block;
     }
     if !dropped_blocks.is_empty() {

@@ -437,6 +437,15 @@ Open:
 2. Upstream `mzpeak_prototyping` and mzdata's `as_param` still use the placeholders; follow when they
    switch.
 
+## `--mz` and the summed chromatograms
+
+- ~~`--mz` copies the chromatograms unchanged, so a TIC or base-peak chromatogram the converter
+  summed over the spectra no longer matches them~~ Done (unreleased, `feat/backlog-dec`):
+  `filter::summed_chromatograms` finds the converter's sums (data processing = the
+  `mzpeak_convert_conversion` step, points one for one the MS1 spectra with a time, in time order,
+  values matching their stored TIC / base peak) and rewrites their intensities from the refreshed
+  metadata; anything else keeps the warning. Test `the_summed_chromatograms_follow_the_cut`.
+
 ## Census info items (validator census of 2026-12-03, `HANDOFF-corpus-census.md` §2b Info)
 
 - **`scan_window_lower_below_upper` — checked, no converter change (`feat/backlog-dec`).** Every
