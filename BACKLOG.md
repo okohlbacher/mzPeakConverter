@@ -505,9 +505,14 @@ merge verifier left open, none of it blocking the release:
   `spectra_data`'s schema is still sampled from every spectrum, so a centroid spectrum's intensity
   type or extra per-peak arrays can type or add data-facet columns the facet never fills; the same
   skip-routed-spectra fix applies but changes the schemas of existing archives.
-- **timsTOF archive export fails XSD validation (pre-existing, identical in rc.2):** `componentList`
+- ~~**timsTOF archive export fails XSD validation (pre-existing, identical in rc.2):** `componentList`
   writes `<analyzer>` where `mzML1.1.2_idx.xsd` expects `<source>` first; write a `<source>`
-  component or an empty list.
+  component or an empty list.~~ Done (unreleased, `feat/backlog-dec`): an empty list is not valid
+  either (`ComponentListType` needs at least one source, analyzer and detector), so a list without
+  all three kinds is left out with a warning and a complete one is put in the schema's order
+  (`mzml_header::schema_component_lists`); the same export also failed on every `<activation>`
+  (`collision energy` after the ion mobility userParams), reordered in place by
+  `mzml_isolation`. timsTOF, Thermo, SCIEX, imzML and mzML-lane exports (direct and archive) validate.
 - **Filter lane re-pack of a native TDF archive:** a plain re-pack re-encodes
   `spectra_peaks.parquet` 4,966,199 → 5,115,676 B (+150 KB) while the other members move ±1 KB;
   pre-existing.

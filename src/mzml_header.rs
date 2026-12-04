@@ -367,6 +367,87 @@ fn drop_empty_elements(text: &mut String) {
             from = inside;
         }
     }
+    schema_component_lists(text);
+}
+
+/// The kinds of `<componentList>` child, in the order the schema has them.
+const COMPONENT_KINDS: [&str; 3] = ["source", "analyzer", "detector"];
+
+/// Bring each non-empty `<componentList>` into the schema's form: its sources, then its analyzers,
+/// then its detectors (`ComponentListType` is that sequence, at least one of each), each kind in the
+/// order written and every `order` attribute as stated. mzdata writes the components in the order
+/// it holds them. A list that lacks one of the three kinds has no schema-valid form and is left
+/// out, lines and all, with a warning: the archive lanes state only what a file states, and a Bruker
+/// or Agilent `.d` states its analyzers and no ion source or detector (an archive's export failed
+/// `mzML1.1.2_idx.xsd` on `<analyzer>` where `<source>` comes first). A list already in the
+/// schema's form is not touched.
+fn schema_component_lists(text: &mut String) {
+    const OPEN: &str = "<componentList ";
+    const END: &str = "</componentList>";
+    let mut from = 0;
+    while let Some(at) = text[from..].find(OPEN).map(|i| from + i) {
+        let Some(inside) = text[at..].find('>').map(|i| at + i + 1) else { return };
+        let Some(end) = text[inside..].find(END).map(|i| inside + i) else { return };
+        let Some(children) = component_children(&text[inside..end]) else {
+            from = end;
+            continue;
+        };
+        let kinds: Vec<usize> = children.iter().map(|(kind, _)| *kind).collect();
+        if COMPONENT_KINDS.iter().enumerate().any(|(k, _)| !kinds.contains(&k)) {
+            let stated: Vec<&str> = kinds.iter().map(|&k| COMPONENT_KINDS[k]).collect();
+            log::warn!(
+                "an instrument configuration states the components [{}] and no {}: mzML's schema \
+                 takes a component list only with a source, an analyzer and a detector, so the export \
+                 has none (the archive keeps what it states)",
+                stated.join(", "),
+                COMPONENT_KINDS.iter().enumerate().filter(|(k, _)| !kinds.contains(k)).map(|(_, n)| *n).collect::<Vec<_>>().join(" or ")
+            );
+            remove_with_line(text, at, end + END.len());
+            from = at;
+            continue;
+        }
+        if kinds.windows(2).all(|w| w[0] <= w[1]) {
+            from = end;
+            continue;
+        }
+        // Each child keeps the whitespace before it, so the list keeps its layout and its length.
+        let mut sorted = children;
+        sorted.sort_by_key(|(kind, _)| *kind);
+        let body: String = sorted.iter().map(|(_, child)| child.as_str()).collect::<String>() + &trailing_blank(&text[inside..end]);
+        text.replace_range(inside..end, &body);
+        from = inside + body.len();
+    }
+}
+
+/// The child elements of one component list's content, each as its kind (an index into
+/// [`COMPONENT_KINDS`]) and its text with the whitespace before it. `None` when the content holds
+/// anything else (a comment, text, an unknown element): such a list is left as it is.
+fn component_children(content: &str) -> Option<Vec<(usize, String)>> {
+    let mut out = Vec::new();
+    let mut rest = content;
+    loop {
+        let blank = rest.len() - rest.trim_start().len();
+        let body = &rest[blank..];
+        if body.is_empty() {
+            return Some(out);
+        }
+        let kind = COMPONENT_KINDS.iter().position(|k| body.starts_with(&format!("<{k} ")) || body.starts_with(&format!("<{k}>")))?;
+        let name = COMPONENT_KINDS[kind];
+        let tag_end = body.find('>')? + 1;
+        let len = if body[..tag_end].ends_with("/>") {
+            tag_end
+        } else {
+            let close = format!("</{name}>");
+            body.find(&close)? + close.len()
+        };
+        out.push((kind, rest[..blank + len].to_string()));
+        rest = &body[len..];
+    }
+}
+
+/// The whitespace at the end of `content`.
+fn trailing_blank(content: &str) -> String {
+    content[content.trim_end().len()..].to_string()
 }
 
 /// Remove `from..to` of `text`, and with it the line it stands on when nothing else does: the
@@ -654,6 +735,41 @@ mod tests {
             w.write(&spec).unwrap();
         }
         w.close().unwrap();
+    }
+
+    /// A component list in the schema's form is left alone; one written out of order is sorted
+    /// into sources, analyzers, detectors (each kind as written, `order` as stated, same length); one
+    /// without a source or detector (a timsTOF archive's analyzer only) is left out, lines and all.
+    #[test]
+    fn component_lists_take_the_schemas_form_or_are_left_out() {
+        let list = |children: &[(&str, u8)]| {
+            let mut s = format!("    <instrumentConfiguration id=\"IC1\">\n      <componentList count=\"{}\">\n", children.len());
+            for (kind, order) in children {
+                s += &format!("        <{kind} order=\"{order}\">\n          <cvParam accession=\"MS:1\" name=\"{kind}{order}\"/>\n        </{kind}>\n");
+            }
+            s + "      </componentList>\n      <softwareRef ref=\"x\"/>\n    </instrumentConfiguration>\n"
+        };
+        let fixed = |text: &str| {
+            let mut t = text.to_string();
+            drop_empty_elements(&mut t);
+            t
+        };
+        let good = list(&[("source", 1), ("analyzer", 2), ("analyzer", 3), ("detector", 4)]);
+        assert_eq!(fixed(&good), good);
+        let mixed = list(&[("analyzer", 2), ("source", 1), ("detector", 4), ("analyzer", 3)]);
+        let sorted = fixed(&mixed);
+        assert_eq!(sorted.len(), mixed.len());
+        let at = |name: &str| sorted.find(name).unwrap();
+        assert!(at("source1") < at("analyzer2") && at("analyzer2") < at("analyzer3") && at("analyzer3") < at("detector4"), "{sorted}");
+        assert_eq!(fixed(&sorted), sorted);
+        let analyzer_only = list(&[("analyzer", 1)]);
+        let out = fixed(&analyzer_only);
+        assert_eq!(out, "    <instrumentConfiguration id=\"IC1\">\n      <softwareRef ref=\"x\"/>\n    </instrumentConfiguration>\n");
+        // Two configurations: each on its own.
+        let both = format!("{analyzer_only}{mixed}");
+        let out = fixed(&both);
+        assert_eq!(out.matches("<componentList ").count(), 1);
+        assert!(out.find("source1").unwrap() < out.find("analyzer2").unwrap(), "{out}");
     }
 
     /// mzdata states the run as `<run id="1">` with the lowest configuration and the first source

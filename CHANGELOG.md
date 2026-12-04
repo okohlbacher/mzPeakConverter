@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+- mzML export: an instrument configuration's `<componentList>` is written in the schema's form —
+  sources, analyzers, detectors, each kind in its stated order — and left out, with a warning,
+  when it lacks a source or a detector (a Bruker or Agilent `.d` states its analyzers only), and an
+  `<activation>`'s cvParams come before its userParams (mzdata wrote `collision energy` after the
+  ion mobility window's userParams). Every timsTOF archive's export failed `mzML1.1.2_idx.xsd` on
+  both; it validates now. Exports that were valid are byte-identical.
+
 ## [0.19.4] — 2026-12-04
 
 - A scan that states no start time is stored with a null `scan_start_time` instead of mzdata's
