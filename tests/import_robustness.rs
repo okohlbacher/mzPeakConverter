@@ -564,8 +564,9 @@ fn a_source_of_device_traces_alone_leaves_the_intensity_column_in_place() {
 fn a_run_that_states_no_scan_time_gets_no_synthesized_chromatogram() {
     let dir = scratch("timeless");
     let (archive, _) = convert(Path::new(IMZML), &dir, "out.mzpeak");
-    assert_eq!(strings(&archive, "chromatograms_metadata.parquet", "id"), Vec::<Option<String>>::new(), "no row, no placeholder");
-    assert_eq!(batches(&archive, "chromatograms_data.parquet").iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+    // No chromatogram, so no chromatogram facet (owner decision 2026-12-04): no row, no placeholder.
+    let names: Vec<String> = zip::ZipArchive::new(File::open(&archive).unwrap()).unwrap().file_names().map(str::to_string).collect();
+    assert!(!names.iter().any(|n| n.starts_with("chromatograms_")), "{names:?}");
     assert_eq!(metadata(&archive)["imaging"]["provenance"]["time"], "not stated by the source; index is the source list order");
 
     const POSITION: &str = "<cvParam cvRef=\"IMS\" accession=\"IMS:1000050\" name=\"position x\" value=\"1\"/>\n            <cvParam cvRef=\"IMS\" accession=\"IMS:1000051\" name=\"position y\" value=\"1\"/>";

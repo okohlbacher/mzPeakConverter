@@ -237,13 +237,12 @@ fn chromatogram_data_count_is_zero_when_nothing_was_written() {
         .expect("failed to run mzpeak-convert");
     assert!(status.success(), "conversion failed: {status}");
     let _ = std::fs::remove_file(&input);
-    assert_eq!(facet(&archive, "chromatograms_data.parquet", "chromatogram_count"), (0, 0));
-    assert_eq!(facet(&archive, "chromatograms_data.parquet", "chromatogram_data_point_count"), (0, 0));
-    // The metadata facet counts its rows (the validator's `chromatogram_count_agreement`, an
-    // error): 0, the facet present and empty. Through 0.18.x it held one placeholder row (empty id,
-    // a `placeholder chromatogram` userParam) and declared 1, which any other reader counted as a
-    // chromatogram (audit #4).
-    assert_eq!(facet(&archive, "chromatograms_metadata.parquet", "chromatogram_count"), (0, 0));
+    // No chromatogram facet at all (owner decision 2026-12-04): 0.19.0-0.19.4 wrote both present
+    // with zero rows and counts of 0; through 0.18.x the metadata facet held one placeholder row
+    // (empty id, a `placeholder chromatogram` userParam) and declared 1, which any other reader
+    // counted as a chromatogram (audit #4).
+    let names: Vec<String> = zip::ZipArchive::new(std::fs::File::open(&archive).unwrap()).unwrap().file_names().map(str::to_string).collect();
+    assert!(!names.iter().any(|n| n.starts_with("chromatograms_")), "{names:?}");
     {
         let mut reader = mzpeak_prototyping::MzPeakReader::new(&archive).unwrap();
         assert_eq!(reader.len_chromatograms(), 0);
@@ -251,6 +250,6 @@ fn chromatogram_data_count_is_zero_when_nothing_was_written() {
     }
     let out = Command::new(env!("CARGO_BIN_EXE_mzpeak-convert")).arg(&archive).output().expect("failed to run mzpeak-convert");
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success() && stdout.contains("chromatograms: 0\n") && !stdout.contains("placeholder"), "{stdout}");
+    assert!(out.status.success() && stdout.contains("chromatograms: 0 (no chromatogram facet)") && !stdout.contains("placeholder"), "{stdout}");
     let _ = std::fs::remove_file(&archive);
 }
