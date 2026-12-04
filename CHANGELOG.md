@@ -22,6 +22,11 @@ All notable changes to this project are documented here. The format follows
   spectra) from the cut spectra, and names them in `filter.mz.summed_chromatograms_recomputed`; a
   TIC or base-peak chromatogram the source carried is copied unchanged, with the warning naming it.
   Through 0.19.4 every chromatogram was copied and the summed ones no longer matched the spectra.
+- Thermo: an SRM scan (filter scan mode `SRM`) without a positive `Master Scan Number` names no
+  precursor spectrum. The reader library names the previous full scan, or scan 1 when there is
+  none; the level rule cleared that only on a run without MS1, so a run opening with a full scan
+  linked every SRM spectrum to it. Declared as `thermo:invalid-precursor-reference-dropped`;
+  PXD057269 `LD401_001fmol_r1` (SRM only) is byte-identical.
 
 ## [0.19.4] — 2026-12-04
 

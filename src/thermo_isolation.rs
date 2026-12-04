@@ -25,7 +25,10 @@
 //! for when the parent is not in the archive. So is a reference to scan 1 from a scan whose
 //! `Master Scan Number` trailer is 0 (the library reads that 0 as index 0; Thermo DIA runs state it
 //! on every MS2, [`unstated_master`]); a missing trailer leaves the library's previous lower-level
-//! scan, the link of every DDA run.
+//! scan, the link of every DDA run. An SRM scan ([`is_srm`]) has no parent spectrum at all — Q1
+//! selects its precursor from the beam — so its reference is cleared unless a positive `Master Scan
+//! Number` states one: the library named the last full scan before it, or scan 1 (mzdata's "scan=1
+//! for every SRM spectrum"), which the level rule above catches only on a run without MS1.
 
 use std::path::Path;
 
@@ -60,6 +63,20 @@ fn unstated_master(descr: &mut SpectrumDescription) -> usize {
         }
     }
     n
+}
+
+/// Whether `descr` is a selected reaction monitoring scan: its Thermo filter string (`MS:1000512`)
+/// has the scan mode `SRM` (`+ c ESI SRM ms2 485.200 [300.100-300.300]`).
+fn is_srm(descr: &SpectrumDescription) -> bool {
+    use mzdata::prelude::*;
+    descr.acquisition.scans.iter().any(|scan| {
+        scan.params().iter().any(|p| p.name == "filter string" && p.value.to_string().split_whitespace().any(|token| token == "SRM"))
+    })
+}
+
+/// Clear every precursor reference of `descr`; how many there were.
+fn clear_references(descr: &mut SpectrumDescription) -> usize {
+    descr.precursor.iter_mut().filter_map(|p| p.precursor_id.take()).count()
 }
 
 /// Whether the library's window rests on a width the vendor stated.
@@ -142,8 +159,14 @@ impl UnstatedWidthGuard {
         let width = trailers
             .as_ref()
             .and_then(|t| stated_width(t.iter().map(|kv| (kv.label, kv.value)), descr.ms_level));
-        if trailers.as_ref().and_then(|t| master_scan(t.iter().map(|kv| (kv.label, kv.value)))).is_some_and(|m| m <= 0) {
+        let master = trailers.as_ref().and_then(|t| master_scan(t.iter().map(|kv| (kv.label, kv.value))));
+        if master.is_some_and(|m| m <= 0) {
             self.parents.dropped += unstated_master(descr);
+        }
+        // An SRM scan's precursor is selected from the beam, not from a spectrum: without a stated
+        // master the library's previous lower-level scan (scan 1 when there is none) is no parent.
+        if is_srm(descr) && !master.is_some_and(|m| m > 0) {
+            self.parents.dropped += clear_references(descr);
         }
         for precursor in descr.precursor.iter_mut() {
             let window = &mut precursor.isolation_window;
@@ -170,8 +193,9 @@ impl UnstatedWidthGuard {
         if self.parents.dropped > 0 {
             log::warn!(
                 "{} Thermo precursor reference(s) named the spectrum itself, a spectrum whose MS level \
-                 is not below its own, or scan 1 for a scan whose 'Master Scan Number' states none (the \
-                 reader library names scan 1 for a scan without a parent): not written",
+                 is not below its own, scan 1 for a scan whose 'Master Scan Number' states none, or any \
+                 spectrum for an SRM scan without a stated master (the reader library names scan 1 or \
+                 the previous full scan for a scan without a parent): not written",
                 self.parents.dropped
             );
         }
@@ -251,6 +275,46 @@ mod tests {
         descr.precursor.push(Precursor { precursor_id: Some("controllerType=0 controllerNumber=1 scan=4".into()), ..Default::default() });
         assert_eq!(unstated_master(&mut descr), 1);
         assert_eq!(descr.precursor.iter().map(|p| p.precursor_id.clone()).collect::<Vec<_>>(), [None, Some("controllerType=0 controllerNumber=1 scan=4".into())]);
+    }
+
+    /// An SRM scan selects its precursor in Q1 from the ion beam, not from a spectrum, and states no
+    /// master scan: the library's reference (its previous lower-level scan, or index 0 = scan 1 when
+    /// there is none) is no parent. On a run with no MS1 the rule above clears it already
+    /// (PXD057269's 9,600); one that opens with a full scan named that MS1 scan 1 on every SRM
+    /// spectrum. Cleared unless a positive `Master Scan Number` states a master; a DDA MS2
+    /// (filter `Full ms2`) keeps the library's choice.
+    #[test]
+    fn an_srm_scan_without_a_stated_master_has_no_parent() {
+        use mzdata::params::Param;
+        use mzdata::prelude::*;
+        let id = |n: usize| format!("controllerType=0 controllerNumber=1 scan={n}");
+        let scan = |n: usize, ms_level: u8, filter: &str, parent: Option<usize>| {
+            let mut d = SpectrumDescription { id: id(n), index: n - 1, ms_level, ..Default::default() };
+            let mut event = mzdata::spectrum::ScanEvent::default();
+            let mut p = Param::new_key_value("filter string", filter);
+            p.accession = Some(1000512);
+            p.controlled_vocabulary = Some(mzdata::params::ControlledVocabulary::MS);
+            event.add_param(p);
+            d.acquisition.scans.push(event);
+            if let Some(parent) = parent {
+                d.precursor.push(Precursor { precursor_id: Some(id(parent)), ..Default::default() });
+            }
+            d
+        };
+        let mut guard = UnstatedWidthGuard { handle: None, rewritten: 0, parents: Parents::default() };
+        let mut run = [
+            scan(1, 1, "+ c ESI Full ms [100.000-1500.000]", None),
+            scan(2, 2, "+ c ESI SRM ms2 485.200 [300.100-300.300, 420.200-420.400]", Some(1)),
+            scan(3, 2, "+ c ESI SRM ms2 512.300 [200.000-200.200]", Some(1)),
+            scan(4, 2, "FTMS + p NSI d Full ms2 445.12@hcd30.00 [100.00-1000.00]", Some(1)),
+        ];
+        run.iter_mut().for_each(|d| guard.apply(d));
+        let parent_of = |d: &SpectrumDescription| d.precursor.first().and_then(|p| p.precursor_id.clone());
+        assert_eq!(parent_of(&run[1]), None, "an SRM scan names no parent");
+        assert_eq!(parent_of(&run[2]), None);
+        assert_eq!(parent_of(&run[3]), Some(id(1)), "a DDA MS2 keeps the library's link");
+        assert_eq!(guard.invalid_parents(), 2);
+        assert!(is_srm(&run[1]) && !is_srm(&run[3]) && !is_srm(&run[0]));
     }
 
     #[test]

@@ -485,7 +485,9 @@ rebuilt once more by the release. Decisions the audit raised are D11–D18 in
   time column lookup through the column mapping; mzdata's mzML writer orders a shared
   `referenceableParamGroup` by hash (four runs, four orders) and sets every array's
   `dataProcessingRef` from the list default; mzdata assigns `scan=1` as the precursor of every Thermo
-  SRM spectrum unconditionally; thermorawfilereader's `Lib.cs` (`ExtractPrecursorAndTrailerMetadata`)
+  SRM spectrum unconditionally (converter side handled: the level rule clears it on an SRM-only run
+  since 0.17.0, and `thermo_isolation::is_srm` clears any reference of an SRM scan without a
+  positive `Master Scan Number` on `feat/backlog-dec`; the upstream report stands); thermorawfilereader's `Lib.cs` (`ExtractPrecursorAndTrailerMetadata`)
   takes a `Master Scan Number` trailer of 0 as index 0 (it subtracts one only from a positive number
   and falls back to `FindPreviousPrecursor` only for a missing trailer), so every MS2 of a Thermo DIA
   run (Astral, PXD076001/PXD079445) names scan 1 — the converter clears those references
