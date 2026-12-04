@@ -649,7 +649,7 @@ pub trait AbstractMzPeakWriter {
                             writer
                                 .buffers()
                                 .include_time()
-                                .then(|| spectrum.start_time()),
+                                .then(|| crate::spectrum::stated_start_time(spectrum.acquisition())).flatten(),
                             series_index,
                         )?;
                         let entry_writer = self.wavelength_entry_buffer_mut();
@@ -728,7 +728,7 @@ pub trait AbstractMzPeakWriter {
         let is_profile = spectrum.signal_continuity() == SignalContinuity::Profile;
         let include_time = self.spectrum_data_buffer_mut().include_time();
         let spectrum_time = if include_time {
-            Some(spectrum.start_time())
+            crate::spectrum::stated_start_time(spectrum.acquisition())
         } else {
             None
         };
@@ -1033,7 +1033,7 @@ pub trait AbstractMzPeakWriter {
         let peaks = spectrum.peaks();
 
         let spectrum_time = if self.spectrum_data_buffer_mut().include_time() {
-            Some(spectrum.start_time())
+            crate::spectrum::stated_start_time(spectrum.acquisition())
         } else {
             None
         };

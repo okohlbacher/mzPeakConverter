@@ -472,7 +472,8 @@ fn an_ion_current_in_another_intensity_unit_stays_the_intensity() {
     let (archive, _) = convert(&cps, &dir, "cps.mzpeak");
     let signal = |id: &str, unit: &str, points| (id.to_owned(), [(Some(unit.to_owned()), points)].into_iter().collect(), 0);
     assert_eq!(chromatogram_intensity_units(&archive), [
-        signal("BPC", "MS:1000131", 3), signal("tic", "MS:1000814", 15), signal("sic", "MS:1000814", 10)
+        // Two BPC points: tiny's `scan=21` states no time and has none (through 0.19: 3, one at 0).
+        signal("BPC", "MS:1000131", 2), signal("tic", "MS:1000814", 15), signal("sic", "MS:1000814", 10)
     ]);
     let unit = |archive: &Path| -> Vec<Option<String>> { parameter(archive, "chromatograms_metadata.parquet", "intensity array unit").into_iter().map(|(_, v)| v).collect() };
     assert_eq!(unit(&archive), [None, None, None]);
@@ -547,7 +548,8 @@ fn a_source_of_device_traces_alone_leaves_the_intensity_column_in_place() {
     let (archive, _) = convert(&traces, &dir, "traces.mzpeak");
     assert_eq!(
         chromatogram_values(&archive),
-        [("TIC".to_string(), 3, 0), ("BPC".to_string(), 3, 0), ("tic".to_string(), 0, 1), ("sic".to_string(), 0, 1)],
+        // Two points each: tiny's `scan=21` states no time and has none (through 0.19: 3, one at 0).
+        [("TIC".to_string(), 2, 0), ("BPC".to_string(), 2, 0), ("tic".to_string(), 0, 1), ("sic".to_string(), 0, 1)],
         "the synthesized pair in the intensity column, each trace in its auxiliary array"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -556,7 +558,8 @@ fn a_source_of_device_traces_alone_leaves_the_intensity_column_in_place() {
 /// The synthetic imzML states no scan start time: mzdata stores 0 for each, and a TIC and a
 /// base-peak chromatogram summed over its spectra had every point at time 0. None is synthesized;
 /// the facet is present and empty (through 0.18.x it held one id-less placeholder row). With a
-/// time on one spectrum of nine the chromatograms are back and the marker says how many state one.
+/// time on one spectrum of nine the chromatograms are back, with that spectrum's point alone (the
+/// other eight have a null time), and the marker says how many state one.
 #[test]
 fn a_run_that_states_no_scan_time_gets_no_synthesized_chromatogram() {
     let dir = scratch("timeless");
@@ -569,8 +572,9 @@ fn a_run_that_states_no_scan_time_gets_no_synthesized_chromatogram() {
     let timed = format!("{POSITION}\n            <cvParam cvRef=\"MS\" accession=\"MS:1000016\" name=\"scan start time\" value=\"12\" unitCvRef=\"UO\" unitAccession=\"UO:0000010\" unitName=\"second\"/>");
     let one = imzml_variant(&dir, "one", &[(POSITION, &timed)]);
     let (archive, _) = convert(&one, &dir, "one.mzpeak");
-    assert_eq!(metadata(&archive)["imaging"]["provenance"]["time"], "stated on 1 of 9 spectra; the others are stored as 0");
+    assert_eq!(metadata(&archive)["imaging"]["provenance"]["time"], "stated on 1 of 9 spectra; the others are stored without a time (null)");
     assert_eq!(strings(&archive, "chromatograms_metadata.parquet", "id"), [Some("TIC".to_string()), Some("BPC".to_string())]);
+    assert_eq!(batches(&archive, "chromatograms_data.parquet").iter().map(RecordBatch::num_rows).sum::<usize>(), 2, "one point each");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

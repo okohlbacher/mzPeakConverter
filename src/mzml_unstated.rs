@@ -135,8 +135,11 @@ pub fn mark_start_times(descr: &mut SpectrumDescription, stated: Zeros) {
 fn mark_scans(descr: &mut SpectrumDescription, stated: Zeros, injection_times: bool) {
     for scan in descr.acquisition.scans.iter_mut() {
         // A scan that only refers to another spectrum, with both times 0: the writer states neither
-        // time (`write_scan_list`), and a NaN here would make it state both.
-        if scan.spectrum_reference.is_some() && scan.start_time == 0.0 && scan.injection_time == 0.0 {
+        // time (`write_scan_list`), and a NaN here would make it state both. An archive hands such a
+        // scan's unstated start time over as NaN (its null): it is 0 again for the writer, which
+        // then states neither, as the export of an archive that stored 0 did.
+        if scan.spectrum_reference.is_some() && (scan.start_time == 0.0 || scan.start_time.is_nan()) && scan.injection_time == 0.0 {
+            scan.start_time = 0.0;
             continue;
         }
         if scan.start_time == 0.0 && !stated.states(Zeros::START_TIME) {
@@ -144,6 +147,73 @@ fn mark_scans(descr: &mut SpectrumDescription, stated: Zeros, injection_times: b
         }
         if injection_times && scan.injection_time == 0.0 && !stated.states(Zeros::INJECTION_TIME) {
             scan.injection_time = f32::NAN;
+        }
+    }
+}
+
+/// The conversion of an mzML or imzML into an archive: which scans state no start time. mzdata's
+/// model gives such a scan the time 0, and through 0.19 the archive stored that 0 as the scan's time
+/// (a spectrum's `time` was its first scan's); a reader could not tell it from a measured 0. Here a
+/// scan whose time is 0 is NaN afterwards — the writer stores it null and leaves it out of the
+/// spectrum's `time`, the earliest time the scans state (`stated_start_time`) — unless the spectrum
+/// states a `scan start time` of 0 in its own text, or through a param group ([`StatedZeros`], per
+/// spectrum like the export's marks). Any time other than 0 is stated. The source's text is read
+/// once, at the first scan whose time is 0 ([`SourceText`]); a run all of whose scans have their
+/// time never reads it. A source that cannot be read counts every 0 as stated: the archive is
+/// written as through 0.19, with a warning.
+pub struct SourceTimes {
+    path: std::path::PathBuf,
+    zeros: Option<StatedZeros>,
+    /// Scans stored without a time, and spectra none of whose scans states one.
+    pub scans: usize,
+    pub spectra: usize,
+}
+
+impl SourceTimes {
+    pub fn new(path: &Path) -> Self {
+        Self { path: path.to_path_buf(), zeros: None, scans: 0, spectra: 0 }
+    }
+
+    /// Mark the scans of `descr` that state no start time. A wavelength spectrum keeps its scans as
+    /// read: its facet's times are not this change's.
+    pub fn mark(&mut self, descr: &mut SpectrumDescription) {
+        if descr.spectrum_type().is_some_and(|t| !t.is_mass_spectrum()) {
+            return;
+        }
+        if descr.acquisition.scans.is_empty() {
+            self.spectra += 1;
+            return;
+        }
+        if !descr.acquisition.scans.iter().any(|scan| scan.start_time == 0.0) {
+            return;
+        }
+        let path = &self.path;
+        let zeros = self.zeros.get_or_insert_with(|| {
+            SourceText::read(path, []).map(|text| text.zeros).unwrap_or_else(|e| {
+                log::warn!("{}: not read for the scans that state no start time ({e}); every start time of 0 is stored as 0", path.display());
+                StatedZeros::everything()
+            })
+        });
+        if zeros.spectrum(&descr.id).states(Zeros::START_TIME) {
+            return;
+        }
+        let mut marked = 0;
+        for scan in descr.acquisition.scans.iter_mut().filter(|scan| scan.start_time == 0.0) {
+            scan.start_time = f64::NAN;
+            marked += 1;
+        }
+        self.scans += marked;
+        self.spectra += usize::from(descr.acquisition.scans.iter().all(|scan| scan.start_time.is_nan()));
+    }
+
+    /// One line for the run, when a scan was stored without a time.
+    pub fn report(&self) {
+        if self.scans > 0 {
+            log::info!(
+                "{} scan(s) state no scan start time (MS:1000016): stored with a null scan_start_time; {} spectra state none on any scan and have a null time",
+                self.scans,
+                self.spectra
+            );
         }
     }
 }

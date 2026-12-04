@@ -1366,7 +1366,8 @@ fn the_filter_lane_carries_the_block_or_drops_it() {
     assert!(block["spectra_data"]["stored_points"].as_u64().unwrap() > 0 && block["spectra_peaks"]["stored_points"].as_u64().unwrap() > 0, "{block}");
 
     let all = dir.join("all.mzpeak");
-    convert(&src, &all, &["--rt", "0-100000"]);
+    // Every level, not a time window: tiny's `scan=21` states no time, which no `--rt` window holds.
+    convert(&src, &all, &["--ms-level", "1,2"]);
     let meta = metadata(&all);
     assert_eq!(meta["fidelity"], block, "a filter that kept every spectrum changed the block");
     assert!(meta["filter"].get("dropped_index_blocks").is_none(), "{}", meta["filter"]);

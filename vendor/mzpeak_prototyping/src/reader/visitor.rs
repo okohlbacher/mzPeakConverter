@@ -1690,7 +1690,13 @@ impl<'a> MzScanVisitor<'a> {
 
     fn visit_scan_start_time(&mut self, spec_arr: &StructArray, index: usize, units: UnitCollection<'_>) {
         let arr = spec_arr.column(index);
+        // A null start time is one the scan does not state: NaN, where mzdata's model would hold its
+        // default 0, a time of its own. Archives written before 0.20 store a 0 there instead, which
+        // reads as before.
         if arr.null_count() == arr.len() {
+            for (_, Indexed(_, descr)) in self.offsets.iter().zip(self.descriptions.iter_mut()) {
+                descr.start_time = f64::NAN;
+            }
             return;
         }
         let mut warned = false;
@@ -1715,6 +1721,7 @@ impl<'a> MzScanVisitor<'a> {
                     .zip(self.descriptions.iter_mut())
                 {
                     if $arr.is_null(i) {
+                        descr.start_time = f64::NAN;
                         continue;
                     };
                     descr.start_time = $arr.value(i) as f64 * scalar(units.value(i));
@@ -3215,11 +3222,18 @@ mod marker_and_scan_unit_tests {
             Some("UO:0000010"),
         ]));
         let path = PathOrCURIE::Path(vec!["scan_start_time_unit".into()]);
-        // A row without a unit is read in minutes; a null time stays unset.
-        assert_eq!(scan_start_times(path, Some(units)), [2.0, 2.0, 1.5, 1.0, -1.0]);
+        // A row without a unit is read in minutes; a null time, one the scan does not state, reads
+        // as NaN (not mzdata's default 0).
+        let same = |got: Vec<f64>, want: [f64; 5]| {
+            assert_eq!(got.len(), 5);
+            for (g, w) in got.iter().zip(want) {
+                assert!(g == &w || (g.is_nan() && w.is_nan()), "{got:?} != {want:?}");
+            }
+        };
+        same(scan_start_times(path, Some(units)), [2.0, 2.0, 1.5, 1.0, f64::NAN]);
 
         let seconds = PathOrCURIE::CURIE(curie!(UO:0000010));
-        assert_eq!(scan_start_times(seconds, None), [2.0 / 60.0, 2.0, 1.5 / 60.0, 1000.0, -1.0]);
-        assert_eq!(scan_start_times(PathOrCURIE::None, None), [2.0, 120.0, 1.5, 60000.0, -1.0]);
+        same(scan_start_times(seconds, None), [2.0 / 60.0, 2.0, 1.5 / 60.0, 1000.0, f64::NAN]);
+        same(scan_start_times(PathOrCURIE::None, None), [2.0, 120.0, 1.5, 60000.0, f64::NAN]);
     }
 }

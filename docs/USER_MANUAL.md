@@ -342,8 +342,9 @@ MS1 spectra states a start time (§7: every point would sit at time 0; an imagin
 times, and an mzML without any in its direct export). When it has no other
 chromatogram, the export has no `chromatogramList` and no chromatogram index (the schema lets a run
 go without the list, not the list without a member); through 0.17.0-rc.1 such a run got a pair
-summed over whatever spectra it held. A summed point takes its spectrum's start time; where only
-some spectra state one, the others sit at 0, as in the archive. Every precursor, a spectrum's or a
+summed over whatever spectra it held. A summed point takes its spectrum's start time, the earliest
+its scans state; a spectrum that states none has no point, as in the archive (through 0.19 it sat at
+0). Every precursor, a spectrum's or a
 chromatogram's, keeps its isolation window, dissociation method and collision energy; 1/K0 is
 MS:1002815 `inverse reduced ion mobility`, once per element. Different by design: a spectrum's total ion current, base peak and
 observed m/z range are the archive's, computed from the stored peaks (a timsTOF `.d` states each
@@ -395,10 +396,11 @@ of a collision cross section, and a unit the source spells by a name mzdata does
 four filed upstream with mzdata; a
 `collision energy`, `peak intensity` or `ion injection time` of 0 that an mzML states in its own
 text is kept by its direct export and absent from its archive's, which stores a 0 of these three as
-null; and a scan of an mzML that states no start time has none in the direct export and
-`scan start time` 0 in the archive's, which stores a time for every spectrum (an imaging archive
-excepted, below) — so the export of an archive that is not an imaging one still sums a TIC and
-base-peak pair, at time 0, over a run none of whose spectra stated a time. Not in any archive yet,
+null; and a scan of an mzML that states no start time has none in the direct export and, from an
+archive written by 0.20 or later, which stores its time null, none in the archive's either; an
+archive written through 0.19 stored 0 for it, and its export states that 0 (an imaging archive
+excepted, below) and still sums a TIC and base-peak pair, at time 0, over a run none of whose
+spectra stated a time. Not in any archive yet,
 so not in its export: an SRM trace's product (Q3) window and a spectrum's `sum of spectra`
 combination.
 
@@ -407,8 +409,8 @@ is unknown gets no polarity term (the run says how many, in one warning); a scan
 `ion injection time`, a selected ion a `peak intensity` and an activation a `collision energy` only
 where one is known — a vendor reader's or an archive's 0 means "not stated", and only an mzML that
 writes the 0 itself keeps it. A scan gets a `scan start time` where one is stated: a vendor reader's
-and an archive's time is the scan's, 0 included; a scan of an mzML or imzML that states no time gets
-none in the direct export; and an imaging archive whose marker says that its source stated no time
+time is the scan's, 0 included, and so is an archive's stored time, while a null `scan_start_time`
+(0.20 on) is none; a scan of an mzML or imzML that states no time gets none in the direct export; and an imaging archive whose marker says that its source stated no time
 (`imaging.provenance.time`, §8) is exported without any. The direct export of an mzML or imzML reads
 which spectra and chromatograms state which of these four, in a `cvParam` of their own or of a
 `referenceableParamGroup` they refer to, in one extra pass over the source's text (the same pass
@@ -425,8 +427,9 @@ opening the file, the text pass, the header and the close) is 0.13–0.31 s on t
 0.17.0-rc.1 every export stated `positive scan`, the three zeros and a start time regardless: a
 negative-mode imaging run was exported as positive, every pixel of an imaging run without times as
 acquired at 0 min, and a reader could not tell a 0 from a measurement. Still written whatever the
-source says: `scan start time` 0 by the export of an archive that is not an imaging one, for a scan
-whose source stated no time (the archive stores 0, and nothing in it says which scans stated one),
+source says: `scan start time` 0 by the export of an archive written through 0.19 that is not an
+imaging one, for a scan whose source stated no time (such an archive stores 0, and nothing in it
+says which scans stated one),
 and `base peak m/z` and `base peak intensity` 0 on a spectrum without a peak. A spectrum without a
 point is written with an m/z and an intensity array of length 0 and no observed m/z range; every
 array of length 0, a chromatogram's included, is declared `no compression` and has an empty
@@ -516,6 +519,10 @@ mzpeak-convert run.mzpeak -o ms2_5to6.mzpeak --ms-level 2 --rt 5-6
 mzpeak-convert run.mzpeak -o slim.mzpeak --drop-aux 'vendor/*.tdf_bin'
 mzpeak-convert run.mzpeak -o annotated.mzpeak --sdrf run.sdrf.tsv
 ```
+
+A spectrum whose `time` is null — none of its scans states a start time (stored so since 0.20, §7) —
+lies in no window: `--rt` leaves it out whatever the window, open bounds included, and warns with
+the count (`--rt: N spectra state no time …`).
 
 Wavelength (UV/PDA) spectra have no MS level, so `--ms-level` leaves them out, their facets with
 them, and `--rt` keeps those whose time lies in the window. The archive → mzML export (§4.1) takes the
@@ -915,7 +922,12 @@ Contents:
   through 0.18.0 declared 4.1.258); `UO` and `IMS`,
   which mzdata holds no copy of, stay pinned to one release or commit each.
 - `spectra_metadata.parquet` — per-spectrum descriptors (id, index, MS level,
-  polarity, scan time, precursor info, …).
+  polarity, scan time, precursor info, …). A scan that states no start time (`MS:1000016`; an
+  mzML or imzML may leave it out, and ProteoWizard's `combineIMS` states it on the first of a
+  spectrum's scans only) has a null `scan_start_time` in `spectra_metadata_scans`, where mzdata reads
+  it as 0 and through 0.19 the archive stored that 0; a `scan start time` of 0 the source writes
+  itself stays 0. A spectrum's `time` is the earliest time its scans state, null when none does.
+  An Agilent scan MHDAC gives no retention time is stored null as well (through 0.19: 0).
 - `spectra_data.parquet` / `spectra_peaks.parquet` — signal arrays (chunked/point): profile
   spectra in `spectra_data`, centroid spectra in `spectra_peaks`, by the representation the source
   declares — since 0.10.1 for grid-encoded TOF axes too (§9).
@@ -926,7 +938,8 @@ Contents:
   the source lacks, and lead the facet (`--no-chromatograms` synthesizes none). An mzML or imzML
   whose spectra state no scan start time (`MS:1000016`) gets no synthesized pair: mzdata reads an
   unstated time as 0, and every point of the trace would sit at time 0 (two corpus imaging runs held
-  1,196 and 34,840 such points). If the run has no stored or synthesized chromatograms, both
+  1,196 and 34,840 such points). Where only some MS1 spectra state one, the pair has a point for each
+  of those, at the spectrum's `time`; a spectrum without a time has none (through 0.19 it sat at 0). If the run has no stored or synthesized chromatograms, both
   chromatogram Parquet members contain zero rows and declare a count of zero.
   Version 0.18.0 and earlier could use a single id-less placeholder row. The
   converter recognizes that historical row during inspection and mzML export. A value that is not an
@@ -1150,9 +1163,9 @@ states no `pixel_size_um` (nothing stated, dropped, a Waters single row, an mzML
 proposed for spec PR #25 — and a `provenance` record of what was detected and
 where each value came from: `pixel_size` (`as stated`, `none stated`, `checked, see
 imaging_pixel_size`, or `user supplied (--pixel-size)`), and on the imzML and mzML lanes `time` — `as stated` when every spectrum
-states `MS:1000016`, `stated on N of M spectra; the others are stored as 0` when only some do
-(counted in the source: a stated 0 and no time read alike once stored), or `not stated by the
-source; index is the source list order` when none does (every time is then stored as 0, no
+states `MS:1000016`, `stated on N of M spectra; the others are stored without a time (null)` when
+only some do (through 0.19: `…; the others are stored as 0`), or `not stated by the
+source; index is the source list order` when none does (every time is then stored null — 0 through 0.19 — no
 TIC or base-peak chromatogram is synthesized, §7, and an mzML export of the archive states no
 `scan start time` and sums no such pair, §4.1). A position stated as a scan cvParam (imzML, mzML) is written only as a
 pixel index: x and y both present, integers from 1 to 2³² − 1; any other is removed from its scan,

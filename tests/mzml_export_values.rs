@@ -614,9 +614,9 @@ fn a_spectrum_type_term_is_written_once_on_both_routes() {
 /// A scan that states no start time is exported without one. mzdata's model holds 0 for it and its
 /// writer prints that 0: through rc.1 the fixture's `scan=21`, which states no time, was exported
 /// with `scan start time` 0, and so was every pixel of an imaging run. The direct export reads which
-/// spectra state a time; an archive stores 0 for such a scan and only an imaging archive says that
-/// no time was stated (`imaging.provenance.time`), so its export states none, while the export of
-/// any other archive still writes the stored 0 (the manual's "Different by design").
+/// spectra state a time; since 0.20 an archive stores such a scan's time null, and its export states
+/// none either (through 0.19 it stored 0, and the export of an archive that is not an imaging one
+/// wrote that 0).
 #[test]
 fn a_scan_without_a_start_time_is_exported_without_one() {
     let dir = scratch("start-time");
@@ -627,7 +627,7 @@ fn a_scan_without_a_start_time_is_exported_without_one() {
     };
     let routes = both_routes(Path::new(TINY), &dir, &[]);
     assert_eq!(times(&routes[0].1), [(1, 0), (1, 0), (0, 0), (1, 0)], "direct: scan=21 states no time");
-    assert_eq!(times(&routes[1].1), [(1, 0), (1, 0), (1, 1), (1, 0)], "archive: the 0 it stores for scan=21");
+    assert_eq!(times(&routes[1].1), [(1, 0), (1, 0), (0, 0), (1, 0)], "archive: scan=21's time is stored null and not exported");
     let mut reader = mzdata::io::mzml::MzMLReader::new_indexed(std::io::Cursor::new(routes[0].1.clone().into_bytes()));
     let read: Vec<f64> = reader.iter().map(|s| s.start_time()).collect();
     assert_eq!(read[2], 0.0, "no time reads as mzdata's default");
@@ -654,14 +654,16 @@ fn a_scan_without_a_start_time_is_exported_without_one() {
         assert_eq!((count(&mzml, "<chromatogram"), count(&mzml, "<indexList count=\"1\">")), (0, 1), "{route}: a trace at time 0 nobody stated");
         assert_well_formed(route, &mzml, &log);
     }
-    // Where some spectra state a time and others none (the fixture: 3 of 4), every MS1 spectrum is
-    // summed, the untimed at 0, as in the archive: the two routes hold the same trace.
+    // Where some spectra state a time and others none (the fixture: 3 of 4), the MS1 spectra that
+    // state one are summed and the untimed one has no point, as in the archive: the two routes hold
+    // the same trace.
     let routes = both_routes(Path::new(TINY), &dir, &[]);
     let traces: Vec<Vec<(String, Vec<f64>)>> = routes
         .iter()
         .map(|(_, mzml, _)| chromatograms(mzml).iter().filter(|c| c.id() == "BPC").map(|c| (c.id().to_string(), c.time().unwrap().to_vec())).collect())
         .collect();
     assert!(!traces[0].is_empty() && traces[0][0].1.iter().all(|t| t.is_finite()), "{:?}", traces[0]);
+    assert_eq!(traces[0][0].1, [0.7008333333333333, 5.8905], "no point for scan=21");
     assert_eq!(traces[0], traces[1], "direct and archive");
     let _ = std::fs::remove_dir_all(&dir);
 }

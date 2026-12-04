@@ -631,7 +631,9 @@ fn rt_window_truncates_chromatograms_and_refreshes_point_counts() {
     let dir = scratch("rt_window");
     let src = convert(TINY, &dir);
     let out = dir.join("f.mzpeak");
-    ok(&mzpc(&src, &out, &["--rt", "0-0.0001"]));
+    // The window holds one spectrum, `sample=1 … cycle=22` at 0.7008 min, and the BPC point it
+    // gives. (It was 0-0.0001 around `scan=21`, which states no time and is in no window now.)
+    ok(&mzpc(&src, &out, &["--rt", "0.7-0.71"]));
 
     assert_eq!(table(&out, "spectra_metadata.parquet").num_rows(), 1);
 
@@ -641,7 +643,7 @@ fn rt_window_truncates_chromatograms_and_refreshes_point_counts() {
     let src_point: StructArray = column(&table(&src, "chromatograms_data.parquet"), "point");
     let time = arrow::compute::cast(src_point.column_by_name("time").unwrap(), &arrow::datatypes::DataType::Float64).unwrap();
     let time = time.as_any().downcast_ref::<arrow::array::Float64Array>().unwrap();
-    let want = (0..time.len()).filter(|&r| (0.0..=0.0001).contains(&time.value(r))).count() as u64;
+    let want = (0..time.len()).filter(|&r| (0.7..=0.71).contains(&time.value(r))).count() as u64;
     assert!(want > 0, "the source holds no chromatogram point inside the window");
 
     let data = table(&out, "chromatograms_data.parquet");
@@ -717,7 +719,7 @@ fn mzml_output_applies_the_same_filters() {
     let dir = scratch("mzml");
     let src = convert(TINY, &dir);
     let out = dir.join("f.mzML");
-    for args in [["--ms-level", "2"], ["--rt", "0-0.0001"]] {
+    for args in [["--ms-level", "2"], ["--rt", "0.7-0.71"]] {
         ok(&mzpc(&src, &out, &args));
         let xml = std::fs::read_to_string(&out).unwrap();
         assert_eq!(xml.matches("<spectrum ").count(), 1, "{args:?}");
@@ -753,14 +755,15 @@ fn filtered_archives_read_back() {
 /// the bound a reader iterates to (issue #1, D1), not the number of spectra it holds: a data facet
 /// holds only the spectra with points in it. On tiny, spectrum 1 is the profile spectrum in
 /// spectra_data, and spectra_peaks holds 0 and 3 (2 is an empty centroid spectrum). `--ms-level 1`
-/// keeps 0, 2 and 3 as 0, 1 and 2; `--rt 0-1` keeps 2 and 3 as 0 and 1; `--ms-level 2` keeps 1 as 0.
+/// keeps 0, 2 and 3 as 0, 1 and 2; `--rt 0-1` keeps 3 as 0 (2 states no time, and no window holds
+/// it; through 0.19 it was stored at 0 and kept as 0, with 3 as 1); `--ms-level 2` keeps 1 as 0.
 /// With the sparse indices a rewrite used to keep, these were 4, 4 and 2.
 #[test]
 fn rewritten_data_facets_declare_an_index_bound() {
     let dir = scratch("count_bound");
     let src = convert(TINY, &dir);
     let out = dir.join("f.mzpeak");
-    for (args, data, peaks) in [(["--ms-level", "1"], "0", "3"), (["--rt", "0-1"], "0", "2"), (["--ms-level", "2"], "1", "0")] {
+    for (args, data, peaks) in [(["--ms-level", "1"], "0", "3"), (["--rt", "0-1"], "0", "1"), (["--ms-level", "2"], "1", "0")] {
         ok(&mzpc(&src, &out, &args));
         assert_eq!(footer(&out, "spectra_data.parquet", "spectrum_count").as_deref(), Some(data), "{args:?}: spectra_data");
         assert_eq!(footer(&out, "spectra_peaks.parquet", "spectrum_count").as_deref(), Some(peaks), "{args:?}: spectra_peaks");
@@ -807,8 +810,9 @@ fn rt_parses_open_bounds_and_refuses_bad_ranges() {
     let dir = scratch("parse_rt");
     let src = convert(TINY, &dir);
     let out = dir.join("f.mzpeak");
-    // tiny's spectra sit at 0.0, 0.70, 5.89 and 5.99 min.
-    for (arg, recorded, kept) in [("10-", "rt=10-inf", 0), ("-30", "rt=-inf-30", 4)] {
+    // tiny's spectra sit at 0.70, 5.89 and 5.99 min; `scan=21` states no time, which no window holds,
+    // an open one neither.
+    for (arg, recorded, kept) in [("10-", "rt=10-inf", 0), ("-30", "rt=-inf-30", 3)] {
         ok(&mzpc(&src, &out, &[&format!("--rt={arg}")]));
         let index = String::from_utf8(member(&out, "mzpeak_index.json")).unwrap();
         assert!(index.contains(recorded), "--rt {arg}: expected `{recorded}` in the index:\n{index}");

@@ -336,3 +336,23 @@ mod test {
         }
     }
 }
+
+/// A spectrum's stored `time`: the earliest start time its scans state. A scan whose start time is
+/// not a number states none (mzdata's model holds one for every scan, 0 where nothing stated it;
+/// the converter's lanes turn such a 0 into NaN), and its `scan_start_time` is written null. A
+/// spectrum none of whose scans states a time, or that has no scan, has no time: `None`, written
+/// null. The spec has `time` replicated from the scans facet, the minimum for a spectrum of several
+/// scans.
+pub fn stated_start_time(acquisition: &mzdata::spectrum::Acquisition) -> Option<f64> {
+    acquisition
+        .scans
+        .iter()
+        .map(|scan| scan.start_time)
+        .filter(|t| !t.is_nan())
+        .reduce(f64::min)
+}
+
+/// A scan's start time as the `scan_start_time` column stores it: null where it is not a number.
+pub fn stated_scan_time(scan: &mzdata::spectrum::ScanEvent) -> Option<f64> {
+    (!scan.start_time.is_nan()).then_some(scan.start_time)
+}

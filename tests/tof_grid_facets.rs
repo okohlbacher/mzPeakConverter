@@ -83,6 +83,9 @@ fn write_mzml(path: &Path) {
         d.id = format!("scan={}", i + 1);
         d.ms_level = if cont == SignalContinuity::Profile { 1 } else { 2 };
         d.signal_continuity = cont;
+        // A stated start time: a spectrum without a scan states none, and a time-range query (the
+        // whole run below) holds no spectrum without a time.
+        d.acquisition.scans.push(mzdata::spectrum::ScanEvent { start_time: 0.1 * (i + 1) as f64, ..Default::default() });
         let spec: MultiLayerSpectrum<CentroidPeak, DeconvolutedPeak> = MultiLayerSpectrum::new(d, Some(arrays), None, None);
         w.write(&spec).unwrap();
     }

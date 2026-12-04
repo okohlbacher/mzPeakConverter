@@ -91,8 +91,8 @@ pub struct AgilentReader {
     index: agl::Index,
     file_len: u64,
     tmp_path: PathBuf,
-    /// Scans whose retention time MHDAC could not supply (the host writes NaN); stored as 0.0 and
-    /// reported once when the reader closes.
+    /// Scans whose retention time MHDAC could not supply (the host writes NaN); stored without a
+    /// time (a null `scan_start_time`) and reported once when the reader closes.
     missing_rt: std::cell::Cell<usize>,
     /// The value rewrites the host counted and reported on stderr (see [`Self::transformations`]).
     host_counts: agl::HostCounts,
@@ -369,13 +369,12 @@ impl AgilentReader {
         };
         let mut scan = ScanEvent::default();
         // Agilent reports RT in minutes; mzdata ScanEvent.start_time is also minutes. NaN is the
-        // host's "scan record unavailable": store 0.0 and count it rather than write NaN.
-        scan.start_time = if meta.rt_minutes.is_nan() {
+        // host's "scan record unavailable": the scan states no time, which the writer stores null
+        // (a NaN start time is the converter's mark for one nobody stated); counted.
+        scan.start_time = meta.rt_minutes;
+        if meta.rt_minutes.is_nan() {
             self.missing_rt.set(self.missing_rt.get() + 1);
-            0.0
-        } else {
-            meta.rt_minutes
-        };
+        }
         descr.acquisition.scans.push(scan);
 
         // TODO(IM-MS): Agilent 6560 IM-QTOF stores a drift dimension that MHDAC does not expose;
@@ -389,7 +388,7 @@ impl Drop for AgilentReader {
     fn drop(&mut self) {
         if self.missing_rt.get() > 0 {
             log::warn!(
-                "{} scan(s) had no retention time from MHDAC and were stored with start_time 0.0",
+                "{} scan(s) had no retention time from MHDAC and were stored without a scan start time (null)",
                 self.missing_rt.get()
             );
         }

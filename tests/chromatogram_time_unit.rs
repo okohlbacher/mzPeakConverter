@@ -80,7 +80,8 @@ fn close(a: &[f64], b: &[f64]) -> bool {
 /// The mzML lane: `tiny.pwiz.1.1.mzML`'s `tic` (0-14 s) and `sic` (0-9 s) are in seconds, so they
 /// are stored divided by 60 (chromatograms 1 and 2), the column declares minutes, the synthesized BPC
 /// (0; the source carries its own TIC, so none is synthesized) keeps the spectrum start times it is
-/// built from, and the conversion is declared.
+/// built from — `scan=21` states none and has no point (through 0.19 it sat at 0) — and the conversion
+/// is declared.
 #[test]
 fn the_mzml_lane_stores_chromatogram_times_in_minutes() {
     let dir = scratch("mzml-lane");
@@ -88,7 +89,7 @@ fn the_mzml_lane_stores_chromatogram_times_in_minutes() {
     mzpc(Path::new(TINY), &archive, &[]);
     let (unit, times) = chromatogram_times(&archive, &dir);
     assert_eq!(unit, "UO:0000031", "the column declares minutes, whatever unit the source's chromatograms state");
-    let ms1_minutes = [0.0, 0.7008333333333333, 5.8905];
+    let ms1_minutes = [0.7008333333333333, 5.8905];
     assert!(close(&times[&0], &ms1_minutes), "the synthesized BPC is not in minutes: {:?}", times[&0]);
     let seconds_in_minutes = |n: i32| (0..n).map(|s| f64::from(s) / 60.0).collect::<Vec<f64>>();
     assert!(close(&times[&1], &seconds_in_minutes(15)), "the source's tic, 0-14 s, in minutes: {:?}", times[&1]);
@@ -118,7 +119,8 @@ fn minutes_stay_minutes() {
 }
 
 /// `--rt` is in minutes, and so is every column the converter writes now: `--rt 0-0.05` keeps the
-/// source's `tic` and `sic` up to 3 s, and the synthesized BPC's first spectrum.
+/// source's `tic` and `sic` up to 3 s. The synthesized BPC has no point in it: its earliest is 0.70 min
+/// (through 0.19 `scan=21`, which states no time, sat at 0 there).
 #[test]
 fn rt_window_is_minutes() {
     let dir = scratch("rt");
@@ -129,7 +131,7 @@ fn rt_window_is_minutes() {
     let (unit, times) = chromatogram_times(&filtered, &dir);
     assert_eq!(unit, "UO:0000031");
     let kept: BTreeMap<u64, usize> = times.iter().map(|(c, t)| (*c, t.len())).collect();
-    assert_eq!(kept, BTreeMap::from([(0, 1), (1, 4), (2, 4)]), "tic and sic must keep 0, 1, 2 and 3 s: {times:?}");
+    assert_eq!(kept, BTreeMap::from([(1, 4), (2, 4)]), "tic and sic must keep 0, 1, 2 and 3 s: {times:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

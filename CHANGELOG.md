@@ -4,6 +4,27 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+- A scan that states no start time is stored with a null `scan_start_time` instead of mzdata's
+  default 0 (owner decision; BACKLOG D14). An mzML or imzML scan without `MS:1000016` is found in
+  the source's text (one extra pass, only once a scan with time 0 turns up); a `scan start time` of
+  0 the source writes itself stays 0. A spectrum's `time` is the earliest time its scans state
+  (spectra.md: the minimum), null when none does or the spectrum has no scan — through 0.19 it was
+  the first scan's, 0 without one. Agilent
+  scans MHDAC gives no retention time are null too (were 0). ProteoWizard's `combineIMS` mzMLs
+  state the time on the first of each spectrum's 25 scans only, so the other 24 were stored at 0
+  (`spectrum_time_from_scans`); an imzML usually states no time at all, so every `time` and
+  `scan_start_time` of its archive is now null. Vendor lanes, whose readers give every scan its
+  time, write the same archives as before. Wavelength spectra and chromatograms are unchanged.
+- The synthesized TIC and base-peak chromatograms leave out an MS1 spectrum without a time, where
+  it sat at 0; the direct mzML export's summed pair does the same.
+- `--rt` leaves out a spectrum whose `time` is null, whatever the window, and warns with the count.
+- The archive reader returns a null `scan_start_time` as no time, so the mzML export of a new
+  archive states no `scan start time` there; an archive written through 0.19 (0 stored) reads and
+  exports as before. The imaging marker's `provenance.time` for a partly timed run reads
+  `stated on N of M spectra; the others are stored without a time (null)`.
+
 ## [0.19.3] — 2026-12-03
 
 - Embedded vendor files are listed with entity type `proprietary` (entity-types.md) instead of

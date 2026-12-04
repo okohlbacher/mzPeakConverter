@@ -1333,7 +1333,7 @@ impl StructVisitor<(u64, u64, &mzdata::spectrum::ScanEvent)> for ScanBuilder {
         };
         self.source_index.append_value(*si);
         self.scan_index.append_value(*sci);
-        self.scan_start_time.append_value(item.start_time);
+        self.scan_start_time.append_option(crate::spectrum::stated_scan_time(item));
         self.preset_scan_configuration.append_option(
             item.scan_configuration()
                 .map(|i| i.to_u64().unwrap() as u32),
@@ -2780,7 +2780,8 @@ impl SpectrumDetailsBuilder {
         self.index.append_value(index);
         self.id.append_value(item.id());
         self.ms_level.append_value(item.ms_level());
-        self.time.append_value(item.start_time());
+        // The earliest time the scans state, null when none does (`stated_start_time`).
+        self.time.append_option(crate::spectrum::stated_start_time(item.acquisition()));
         self.polarity.append_option(match item.polarity() {
             ScanPolarity::Positive => Some(1),
             ScanPolarity::Negative => Some(-1),

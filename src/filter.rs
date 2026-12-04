@@ -1140,6 +1140,8 @@ fn compute_survivors<T: ChunkReader + 'static>(facet: ParquetRecordBatchReaderBu
 
     let ms_set: BTreeSet<u8> = opts.ms_levels.iter().copied().collect();
 
+    // Spectra without a stored time, which `--rt` leaves out whatever its window.
+    let mut untimed = 0usize;
     for batch in reader {
         let batch = batch?;
         let spectrum = facet_view(&batch, "spectrum")
@@ -1184,8 +1186,10 @@ fn compute_survivors<T: ChunkReader + 'static>(facet: ParquetRecordBatchReaderBu
             let level = ms.map(|m| m.value(row)).unwrap_or(0);
             let mut keep = true;
             if let Some((lo, hi)) = opts.rt {
-                let t = time.map(|t| t.value(row)).unwrap_or(f64::NAN);
-                keep &= t >= lo && t <= hi;
+                // A null time is one the spectrum does not state: no window holds it.
+                let t = time.filter(|t| t.is_valid(row)).map(|t| t.value(row));
+                untimed += usize::from(t.is_none());
+                keep &= t.is_some_and(|t| t >= lo && t <= hi);
             }
             if !ms_set.is_empty() {
                 keep &= ms_set.contains(&level);
@@ -1206,6 +1210,11 @@ fn compute_survivors<T: ChunkReader + 'static>(facet: ParquetRecordBatchReaderBu
         }
     }
 
+    if untimed > 0 {
+        log::warn!(
+            "--rt: {untimed} spectra state no time (a null `time`); no time window holds them and they are left out"
+        );
+    }
     // A fragment is dangling if its precursor_id resolves to a known spectrum that is NOT a survivor.
     // (Unresolvable precursor_ids are ignored — we cannot tell whether they dangle.)
     let dangling = surviving_frag_pids

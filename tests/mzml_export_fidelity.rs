@@ -104,7 +104,8 @@ fn chromatogram_precursor(chroms: &[Chromatogram], id: &str) -> (f32, Option<Str
 /// in spectrum order, 5.8905, 5.9905, 0.0, 0.7008 min, through 0.16.0. Now in time order, each
 /// point keeping its intensity. Since 0.17.0 it is `BPC`, a point per MS1 spectrum (the MS2 one at
 /// 5.9905 min is not in it) from the signal written (the fixture's toy arrays peak at 15, whatever
-/// base peak intensity the spectra state), as a conversion synthesizes it into an archive.
+/// base peak intensity the spectra state), as a conversion synthesizes it into an archive. Since
+/// 0.20 the empty `scan=21`, which states no time, has no point (it sat at 0.0).
 #[test]
 fn the_summed_base_peak_chromatogram_is_in_time_order() {
     let dir = scratch("direct-bic");
@@ -113,8 +114,8 @@ fn the_summed_base_peak_chromatogram_is_in_time_order() {
     let chroms = chromatograms(&mzml);
     assert_eq!(chroms.iter().map(|c| c.id()).collect::<Vec<_>>(), ["tic", "sic", "BPC"]);
     let bpc = chroms.iter().find(|c| c.id() == "BPC").expect("the summed base-peak chromatogram");
-    assert_eq!(times(bpc), [0.0, 0.7008333333333333, 5.8905]);
-    assert_eq!(intensities(bpc), [0.0, 15.0, 15.0]);
+    assert_eq!(times(bpc), [0.7008333333333333, 5.8905]);
+    assert_eq!(intensities(bpc), [15.0, 15.0]);
     // The archive's own, synthesized at conversion: the same trace.
     let archive = dir.join("tiny.mzpeak");
     convert(Path::new(TINY), &archive, &[], &[]);
@@ -161,7 +162,7 @@ fn an_archive_export_carries_the_stored_chromatograms_and_sorts_what_it_sums() {
         assert_eq!((&times(c), &intensities(c)), (t, i), "{id}: not the archive's arrays");
     }
     let bpc = chroms.iter().find(|c| c.id() == "BPC").unwrap();
-    assert_eq!(times(bpc), [0.0, 0.7008333333333333, 5.8905], "a point per MS1 spectrum exported");
+    assert_eq!(times(bpc), [0.7008333333333333, 5.8905], "a point per MS1 spectrum exported that states a time");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -3959,9 +3959,13 @@ fn write_mzml_spectrum<W: Write>(
     spec: &mut MultiLayerSpectrum,
     stated: mzml_unstated::Zeros,
 ) -> io::Result<()> {
-    // Before the marks: a time nobody stated is not a number after them.
-    let time = spec.start_time();
-    let time = if stated.states_time(time) { time } else { f64::NAN };
+    // Before the marks: a time nobody stated is not a number after them. The spectrum's time is the
+    // earliest its scans state, as the archive's `time` is (`stated_start_time`); NaN when none does.
+    let time = spec.description().acquisition.scans.iter()
+        .map(|scan| scan.start_time)
+        .filter(|&t| !t.is_nan() && stated.states_time(t))
+        .reduce(f64::min)
+        .unwrap_or(f64::NAN);
     let descr = spec.description_mut();
     for scan in descr.acquisition.scans.iter_mut() {
         mzpeak_prototyping::param::normalize_faims_scan(scan);
@@ -4664,11 +4668,12 @@ fn write_source_chromatograms_mzml<W: std::io::Write, I: Iterator<Item = Chromat
 
 /// A chromatogram summed over the MS1 spectra written ([`write_mzml_spectrum`]), once the run is
 /// complete: the point of a spectrum that states no start time carries NaN. When no point has a
-/// time, nothing is written — nobody stated where any of them lies, every point would sit at time
-/// 0, and a conversion to an archive synthesizes no pair for such a run either (`states_scan_times`:
-/// the 1,196 pixels of the Thaliana imaging run, which state `ms level` 1 and no time), so the
-/// direct export, the archive and the archive's export agree. When some spectra state a time, the
-/// others sit at 0, as the archive stores them and as its synthesized pair has them.
+/// time, nothing is written — nobody stated where any of them lies, and a conversion to an archive
+/// synthesizes no pair for such a run either (`states_scan_times`: the 1,196 pixels of the Thaliana
+/// imaging run, which state `ms level` 1 and no time), so the direct export, the archive and the
+/// archive's export agree. When some spectra state a time, the others have no point, as the archive
+/// stores their time null and its synthesized pair leaves them out (`Ms1Chroms`); through 0.19 they
+/// sat at 0.
 fn summary_over_stated_times(mut chrom: Chromatogram) -> Option<Chromatogram> {
     let times = chrom.arrays.get(&ArrayType::TimeArray).and_then(|t| t.to_f64().ok().map(|t| t.to_vec()))?;
     if !times.iter().any(|t| t.is_nan()) {
@@ -4681,10 +4686,34 @@ fn summary_over_stated_times(mut chrom: Chromatogram) -> Option<Chromatogram> {
         );
         return None;
     }
-    let stated: Vec<u8> = times.iter().flat_map(|t| if t.is_nan() { 0.0 } else { *t }.to_le_bytes()).collect();
-    let mut array = DataArray::wrap(&ArrayType::TimeArray, BinaryDataArrayType::Float64, stated);
-    array.unit = Unit::Minute;
-    chrom.arrays.add(array);
+    let keep: Vec<bool> = times.iter().map(|t| !t.is_nan()).collect();
+    let mut arrays = BinaryArrayMap::new();
+    for (kind, array) in chrom.arrays.iter() {
+        let values = array.to_f64().ok()?;
+        if values.len() != keep.len() {
+            return Some(chrom);
+        }
+        let kept: Vec<f64> = values.iter().zip(&keep).filter(|(_, k)| **k).map(|(v, _)| *v).collect();
+        let mut out = DataArray::wrap(kind, array.dtype(), Vec::new());
+        match array.dtype() {
+            BinaryDataArrayType::Float32 => {
+                out.update_buffer(&kept.iter().map(|&v| v as f32).collect::<Vec<f32>>()).ok()?;
+            }
+            _ => {
+                out = DataArray::wrap(kind, BinaryDataArrayType::Float64, Vec::new());
+                out.update_buffer(&kept).ok()?;
+            }
+        }
+        out.unit = array.unit;
+        out.params = array.params.clone();
+        arrays.add(out);
+    }
+    log::info!(
+        "{} MS1 spectra state no scan start time (MS:1000016): they have no point in the {} chromatogram",
+        keep.iter().filter(|k| !**k).count(),
+        if chrom.id() == "TIC" { "TIC" } else { "base-peak" }
+    );
+    chrom.arrays = arrays;
     Some(chrom)
 }
 
@@ -4867,6 +4896,7 @@ fn convert_file_tof_grid(
     let mut scan_refs = if matches!(reader, MZReaderType::MzML(_)) { mzml_products::read(read_path, None)? } else { Default::default() };
     let external_refs = (scan_refs.scan_references || scan_refs.has_external_scans()).then(|| ExternalRefs::new(reader.get_index(), &writer));
     let mut usi_written = 0usize;
+    let mut source_times = source_refs.is_some().then(|| mzml_unstated::SourceTimes::new(read_path));
     for mut entry in reader.iter() {
         if cap.is_some_and(|m| n >= m) {
             if let Some(a) = tdf_points.as_mut() {
@@ -4887,6 +4917,9 @@ fn convert_file_tof_grid(
             usi_written += refs.apply(entry.description_mut(), stated);
         }
         timed += usize::from(entry.description().acquisition.scans.iter().any(|sc| sc.start_time != 0.0));
+        if let Some(t) = source_times.as_mut() {
+            t.mark(entry.description_mut());
+        }
         // The source's points, before the grid route re-shapes the arrays. What the route hands
         // the writer carries no peak set, so the intensities are counted below, by route.
         let counted = source_tally.observe_points(&entry);
@@ -4925,6 +4958,9 @@ fn convert_file_tof_grid(
         "TOF-grid wrote {n} spectra: {n_gridded} gridded (tof_index), {n_f64} kept f64 m/z; largest grid error {:.3e} ppm",
         grid_error.max_rel_ppm
     );
+    if let Some(t) = &source_times {
+        t.report();
+    }
     if let (true, Some(a)) = (ran_out, tdf_points.as_mut()) {
         source_tally.add_not_handed_over(a.finish(None));
     }
@@ -6374,6 +6410,8 @@ fn convert_file(
     // How many spectra carry a scan start time other than 0, which mzdata also gives a scan that
     // states none.
     let mut timed = 0usize;
+    // The scans of an mzML or imzML that state no start time: stored null ([`mzml_unstated::SourceTimes`]).
+    let mut source_times = scan_lane.then(|| mzml_unstated::SourceTimes::new(read_path));
     // imzML spectra typed MS1 at `ms level` 0, written at level 1 (owner decision D6).
     let mut ms_level_raised = 0usize;
     // The imaging marker's account of the stored signal: whether a continuous-mode imzML's spectra
@@ -6473,6 +6511,10 @@ fn convert_file(
             positioned_level_0 += usize::from(has_position && entry.ms_level() == 0);
         }
         timed += usize::from(entry.description().acquisition.scans.iter().any(|sc| sc.start_time != 0.0));
+        // Before the TIC/BPC collector: a spectrum that states no time has no point there.
+        if let Some(t) = source_times.as_mut() {
+            t.mark(entry.description_mut());
+        }
         if let Some(g) = thermo_windows.as_mut() {
             g.apply(entry.description_mut());
         }
@@ -6508,6 +6550,9 @@ fn convert_file(
         n += 1;
     }
     log::debug!("wrote {n} spectra");
+    if let Some(t) = &source_times {
+        t.report();
+    }
     product_report(&products, cap.is_some() && !ran_out)?;
     if ms_level_raised > 0 {
         log::warn!(
@@ -6625,12 +6670,12 @@ fn convert_file(
                 imaging_applied.push(imaging::USER_SUPPLIED);
             }
             let grid = imaging::grid(list).cloned();
-            // mzdata gives a scan without `MS:1000016` the start time 0, and the writer stores it
-            // (a null time is a question for the core spec): the marker says which it is, and for
+            // mzdata gives a scan without `MS:1000016` the start time 0; the archive stores it null
+            // ([`mzml_unstated::SourceTimes`]). The marker says whether the times are stated, and on
             // how many spectra when only some state one (`time_counts`, above).
             let time = match time_counts {
                 Some((stated, spectra)) if stated > 0 && stated < spectra => {
-                    format!("stated on {stated} of {spectra} spectra; the others are stored as 0")
+                    format!("stated on {stated} of {spectra} spectra; the others are stored without a time (null)")
                 }
                 _ if time_stated => "as stated".to_string(),
                 _ => imaging::TIME_NOT_STATED.to_string(),
@@ -10680,6 +10725,8 @@ fn chromatogram_summary(spec: &MultiLayerSpectrum) -> (f64, f64) {
 #[derive(Default)]
 struct Ms1Chroms {
     time: Vec<f64>,
+    /// MS1 spectra that state no start time: no point of either chromatogram.
+    untimed: usize,
     tic: Vec<f64>,
     bpc: Vec<f64>,
     /// Which spectrum kinds were written: the basis of `file_description.contents` on the native
@@ -10705,8 +10752,13 @@ impl Ms1Chroms {
         if spec.ms_level() != 1 {
             return;
         }
+        // The spectrum's stored `time`; one that states no time has no point (it used to sit at 0).
+        let Some(time) = mzpeak_prototyping::spectrum::stated_start_time(spec.acquisition()) else {
+            self.untimed += 1;
+            return;
+        };
         let (tic, base_intensity) = chromatogram_summary(spec);
-        self.time.push(spec.start_time());
+        self.time.push(time);
         self.tic.push(tic);
         self.bpc.push(base_intensity);
     }
@@ -10720,6 +10772,12 @@ impl Ms1Chroms {
     /// chromatogram ids) holds one ([`free_chromatogram_id`]); each id written is added to `taken`.
     /// Returns how many were written (0 without an MS1 spectrum).
     fn write(&self, writer: &mut MzPeakWriterType<fs::File>, tic: bool, bpc: bool, taken: &mut std::collections::HashSet<String>) -> Result<usize> {
+        if self.untimed > 0 && (tic || bpc) {
+            log::info!(
+                "{} MS1 spectra state no scan start time (MS:1000016): they have no point in the synthesized TIC or base-peak chromatogram",
+                self.untimed
+            );
+        }
         if self.is_empty() {
             return Ok(0);
         }
@@ -13250,6 +13308,9 @@ mod tests {
         let mut descr = SpectrumDescription::default();
         descr.index = index;
         descr.signal_continuity = mzdata::spectrum::SignalContinuity::Profile;
+        // One scan at time 0, as a vendor reader states it: a spectrum without a scan states no
+        // time and has no point in a summed chromatogram.
+        descr.acquisition.scans.push(mzdata::spectrum::ScanEvent::default());
         MultiLayerSpectrum::new(descr, Some(arrays), None, None)
     }
 
