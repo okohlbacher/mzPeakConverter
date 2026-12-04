@@ -122,6 +122,21 @@ try {
         throw "cargo build failed"
     }
 
+    # The .NET glues (SciEX, Shimadzu) are hosted in-process and must match the converter's ABI
+    # (0.19.5 moved SciEX to ABI 4; a stale 0.19.4-era SciexGlue.dll made every native .wiff fall
+    # back to msconvert). Rebuild them with every converter build; they build without vendor DLLs.
+    $dotnet = 'C:\Users\User\dotnet8\dotnet.exe'
+    if ($env:DOTNET_ROOT -and (Test-Path (Join-Path $env:DOTNET_ROOT 'dotnet.exe'))) { $dotnet = Join-Path $env:DOTNET_ROOT 'dotnet.exe' }
+    foreach ($g in @('sciex', 'shimadzu')) {
+        $gdir = Join-Path $repo "glue\$g"
+        if (-not (Test-Path $gdir)) { continue }
+        $glueLog = Join-Path $env:TEMP "mzpc-boxupdate-glue-$g.log"
+        if ((Invoke-Native { & $dotnet build $gdir -c Release *> $glueLog }) -ne 0) {
+            $res.log = (Get-Content $glueLog -Tail 40 -ErrorAction SilentlyContinue) -join "`n"
+            throw "dotnet build of glue/$g failed"
+        }
+    }
+
     $now = Probe $relExe
     if (-not $now) { throw "built, but the exe does not report a version" }
     if ($now -ne $res.want) { throw "version mismatch after build: got $now, wanted $($res.want)" }
