@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- **Output change:** the exact square-root grid model attached to the m/z array (`MS:1003825`; mzML `--tof-grid`,
+  SciEX, Shimadzu and Agilent grid lanes) is named `square root grid interpolation parameters`, its PSI-MS 4.2.18
+  name, instead of `square root grid interpolation`. Readers resolve the term by accession; mzPeakViewer pins the
+  name as a contract and is told.
 Validator review of 0.19.3 (2026-12-05, `HANDOFF-census-reply-review.md`):
 
 - **Output change, imaging:** `metadata.imaging` states `enabled: true`, the imaging profile's

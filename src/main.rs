@@ -5163,14 +5163,14 @@ fn exact_sqrt_grid_policy() -> mzpeak_prototyping::grid::GridPolicyTable {
     .collect()
 }
 
-/// PSI-MS `MS:1003825` "square root grid interpolation" as mzdata represents it on an array:
+/// PSI-MS `MS:1003825` "square root grid interpolation parameters" as mzdata represents it on an array:
 /// `[intercept, slope, scale]`, `m/z = ((c0 + c1·k)²) / scale`. The reference implementation reads
 /// it with `SquareRootLinearGrid::from_param` (parameter order verified against mzdata 0.67.1
 /// `basic_mz_parameters`, 2026-09-23).
 fn sqrt_grid_param(c0: f64, c1: f64) -> mzdata::Param {
     mzdata::Param::builder()
         .curie(mzdata::curie!(MS:1003825))
-        .name("square root grid interpolation")
+        .name("square root grid interpolation parameters")
         .value(mzdata::params::Value::List(Box::new([c0, c1, 1.0].map(mzdata::params::Value::Float))))
         .unit(Unit::MZ)
         .build()

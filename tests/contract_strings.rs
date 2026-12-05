@@ -108,7 +108,7 @@ fn ims_compact_calibration_pinned() {
 #[test]
 fn chunk_grid_models_pinned() {
     pinned(".curie(mzdata::curie!(MS:1003825))");
-    pinned(".name(\"square root grid interpolation\")");
+    pinned(".name(\"square root grid interpolation parameters\")");
     // mzdata's parameter order: [intercept, slope, scale] — the reader evaluates (i·slope + intercept)²/scale.
     pinned("[c0, c1, 1.0].map(mzdata::params::Value::Float)");
     assert_eq!(code().matches("fn sqrt_grid_param(").count(), 1, "one model builder");
