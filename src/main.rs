@@ -7871,14 +7871,15 @@ fn scan_chromatogram_index(path: &Path, list_at: u64) -> io::Result<Chromatogram
 /// `<spectrumList>` declares, the spectra are indexed by a scan of the file instead (mzdata's
 /// `build_index`, the index of a plain mzML). Through 0.19.5 such an offset was followed: one on
 /// another spectrum's element wrote that spectrum in this one's place, one inside a start tag read
-/// nothing and the lane refused the file. One warning per file says what disagreed.
+/// nothing and the lane refused the file. One warning per file says what disagreed. A plain mzML
+/// (no `<indexListOffset>`) is not checked: mzdata indexed it by a scan.
 fn verify_mzml_index(
     reader: &mut MZReaderType<fs::File, CentroidPeak, DeconvolutedPeak>,
     input: &Path,
     read_path: &Path,
 ) {
-    if let MZReaderType::MzML(mzml) = reader {
-        let list = mzml_input_index::index_list_offset(read_path);
+    // A plain mzML states no index: mzdata indexed it by a scan, and there is nothing to check.
+    if let (MZReaderType::MzML(mzml), Some(list)) = (&mut *reader, mzml_input_index::index_list_offset(read_path)) {
         let checked = mzml_input_index::check_offsets(read_path, &mut mzml.spectrum_index, "spectrum").and_then(|spectra| {
             Ok((spectra, mzml_input_index::check_offsets(read_path, &mut mzml.chromatogram_index, "chromatogram")?))
         });
@@ -7890,14 +7891,12 @@ fn verify_mzml_index(
         let declared = declared_spectrum_count(read_path);
         let listed = mzml.spectrum_index.len();
         let short = declared.is_some_and(|d| (listed as u64) < d);
-        let list_lost = list.is_some_and(|l| l.found.is_none());
+        let list_lost = list.found.is_none();
         let mut said: Vec<String> = Vec::new();
-        if let Some(l) = list {
-            match l.found {
-                Some(at) if at != l.stated => said.push(format!("<indexListOffset> {} is {} before <indexList>", l.stated, bytes(at - l.stated))),
-                None => said.push(format!("<indexListOffset> {} names no <indexList>", l.stated)),
-                _ => {}
-            }
+        match list.found {
+            Some(at) if at != list.stated => said.push(format!("<indexListOffset> {} is {} before <indexList>", list.stated, bytes(at - list.stated))),
+            None => said.push(format!("<indexListOffset> {} names no <indexList>", list.stated)),
+            _ => {}
         }
         for (what, t, total) in [("spectrum", spectra, listed), ("chromatogram", chromatograms, mzml.chromatogram_index.len())] {
             if t.bad() > 0 {
