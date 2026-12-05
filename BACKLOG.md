@@ -382,6 +382,27 @@ the handful of items the ledger does not track. Decided by the owner in the 2026
   - Harmonization (2026-09-11): every chromatogram time is stored in minutes, on every lane; a time recorded in seconds or milliseconds (ProteoWizard's mzML chromatograms, HyStar's device traces) is divided into minutes before the schema is sampled and declared as `chromatogram-time-to-minutes`. `--rt` keeps reading a column's declared unit, for the seconds columns of mzML-lane archives built by 0.11.5 and earlier (none published).
   - Harmonization (2026-09-11): a default archive embeds no raw signal file of a BAF, Agilent MassHunter or Waters MassLynx directory (`analysis.baf*`, `*.ami`, `ser`/`fid`; `MSProfile.bin`, `MSPeak.bin`, `IMSFrame.bin`; `_FUNC*.DAT/.IDX`, `_func*.cdt/.ind`), matched by file name in any case; kept by decision: `MSScan.bin`, `MSMassCal.bin`, `*.mcf`, `_FUNC*.STS`, `_CHRO*`, `_mob/`, and the timsTOF `*_bin` on the f64 TDF/TSF lanes.
 
+## USI integration (opened 2026-12-05) — waiting for a spec proposal
+
+Owner decision 2026-12-05: no converter change until the specification has a proposal (Q9a of the FAIR discussion
+paper). Source: spec/FAIR session handoff `~/AI/mzPeak Spec/mzPeak-vault/FAIR/HANDOFF-USI-integration.md`.
+
+State in 0.19.5 (checked 2026-12-05):
+- Rule 1 (msRun = `run.id` = raw root name / folder name for `.d` and Waters `.raw`): already true on Thermo, timsTOF,
+  Waters, SCIEX and Agilent archives. Open: multi-sample WIFF (one archive per sample, D4) must use the sample's run
+  name; record in the log which rule applied.
+- Rule 2 (selector `scan` / `nativeId` in the format's key order / `index` for combined spectra): our USIs already use
+  `scan:N` and `nativeId`; spectrum ids are not checked for uniqueness (add a warning/refusal); combined spectra:
+  0-based vs 1-based `index` is an open PSI question.
+- Rule 3 (collection PXD/MSV, else USI000000): needs `--accession` (also FAIR item 3) and a spec field
+  (`dataset_identifiers` / `metadata.accession`).
+- Rule 4 (outbound references use the referenced run's msRun, not a source-file id): conflicts with the current spec
+  wording we follow since 0.19.3 (`USI000000` + default source file id, spectra.md:197-199, :263-264). Switch to
+  `run.id` once the spec adopts it (output change; Hela combineIMS references also carry ProteoWizard's one-scan-low
+  offset).
+- Evidence: `mzspec:PXD011799:20170131_Lumos_RSLC4_Maurer_Hartl_UW_MFPL_TiO2_TMT_fr9:scan:19`, built from our
+  archive's `run.id` + id, resolves at PRIDE PROXI (READABLE). Peak comparison and the other two SDRF examples not done.
+
 ## FAIR items, converter side (opened 2026-12-02)
 
 From the FAIR review of a reviewer critique (doc "FAIRness in mzPeak",
