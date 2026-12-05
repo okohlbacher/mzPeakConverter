@@ -979,17 +979,25 @@ Contents:
   temperature (°C, K) unit; with no unit, the units in the name's brackets (all of them, and they
   must agree); then the whole words `pressure`, `flow`, `temp`/`temperature`
   (`LoadingPump_Pressure`, `NC_Pump_Flow`), unless the name also says valve, angle, position,
-  setpoint or composition, or holds a `%`. Any other unit (`[%]`, `[µL]`) leaves it untyped. An
-  untyped chromatogram with a precursor is typed by its selections: selected reaction monitoring
-  (`MS:1001473`) with a product, selected ion monitoring (`MS:1001472`) without, declared as
-  `chromatogram-type-from-selections`.
+  setpoint or composition, or holds a `%` — that name blocks every step, a stated unit and
+  HyStar's own trace type included (`Pressure Setpoint - [bar]` stays untyped), and a HyStar type
+  4/6/7 (pressure/flow/temperature) whose unit contradicts it (a type 4 trace in percent) is not
+  that chromatogram. Any other unit (`[%]`, `[µL]`) leaves it untyped. An untyped chromatogram with
+  a precursor or a product (any selection), or without one but with an intensity array in detector
+  counts, is an ion current chromatogram (`MS:1000810`, the parent of the SIC, SIM and SRM types;
+  through 0.19.5 SRM / SIM were guessed and a product alone left it untyped), declared as
+  `chromatogram-type-from-selections` or `chromatogram-type-from-intensity-unit`, and the row
+  itself carries a user parameter `transformation` with that entry as its value, so a reader knows
+  which rows were typed by inference. Every chromatogram row is typed.
 - `vendor_device_traces.parquet` — (since the census fixes after 0.19.2) the traces that stay
   untyped: PSI-MS has no chromatogram type for a solvent composition, a pump displacement, volume or
   setpoint, or a valve angle (`Fraction A - [%]`, `Pump A:Displacement - [µL]`, `Valve A Angle`).
   They are no chromatograms of the archive; this proprietary member (entity type and data kind
   `proprietary`) keeps them, one row per point and value array, the traces keyed by `trace_index`
   (two may share an id): `trace`, `source` (the instrument), `polarity`, `ms_level`, `parameters`
-  (JSON); `array` / `array_accession`, `array_parameters`, `array_processing`, `unit` /
+  (JSON, a list of Draft 6 parameters: `accession` and `unit` as CURIE strings or null, `name`,
+  `value`; through 0.19.5 mzdata's serde form, which is still read); `array` / `array_accession`,
+  `array_parameters` (the same form), `array_processing`, `unit` /
   `unit_accession`, `value_type`; `time_type`, `time_unit_accession`, `time_parameters`,
   `time_processing`; `time` (minutes), `value` (a float array's, 64-bit) or `value_int` (an integer
   array's, exactly). A trace without points keeps one row with `time`, `value` and `value_int`
@@ -1157,7 +1165,10 @@ when stated) columns of `spectra_metadata_scans`, each mapped to its `IMS` term;
 `scan_settings_list` (`IMS:1000042/43` pixel counts always — counted from the largest positions and
 declared `imaging:pixel-count-from-positions` when the input states none, raised to them and declared
 `imaging:pixel-count-raised-to-positions` when a stated count does not bound them); and the
-`metadata.imaging` index block — `is_imaging`, `coordinate_base: 1`, `pixel_count`,
+`metadata.imaging` index block — `enabled: true` (the imaging profile's declaration, profiles/imaging.md;
+since 0.19.6) and `is_imaging: true` (the converter's marker through 0.19.5, kept for readers of those;
+an archive with either is read as imaging, and a `.mzpeak` → `.mzpeak` rewrite of one with
+`is_imaging` alone adds `enabled`), `coordinate_base: 1`, `pixel_count`,
 `pixel_count_source` (`declared`, or `observed_max` when the counts are the largest positions: always
 on the Bruker and Waters lanes), `pixel_size_um` (when both axes have a positive size in a length
 unit: always in micrometres, converted where the grid states nanometres, millimetres or centimetres,

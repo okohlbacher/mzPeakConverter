@@ -4,6 +4,47 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+Validator review of 0.19.3 (2026-12-05, `HANDOFF-census-reply-review.md`):
+
+- **Output change, imaging:** `metadata.imaging` states `enabled: true`, the imaging profile's
+  declaration (profiles/imaging.md, "Marking an archive as imaging"), beside the converter's
+  `is_imaging: true`, kept for readers of earlier archives. Without `enabled` an archive was no
+  imaging archive to the specification and a validator skipped every imaging check (all 8 imzML
+  archives of the corpus). The converter reads either as the marker; the `.mzpeak` → `.mzpeak`
+  rewrite of an archive marked `is_imaging` alone adds `enabled`. `ltpmsi-chilli` and `Test_P15_r2`
+  still get no `IMS:1000046/47`: their imzML states no pixel size (the profile's SHOULD: omit one
+  that cannot be determined; `--pixel-size` supplies it).
+- **mzML export (regression in 0.19.3):** a scan that only refers to another spectrum gets no
+  `scan start time` 0 again when its reference is written as `sourceFileRef` +
+  `externalSpectrumID` (the USI of a ProteoWizard combineIMS frame's scans): the USI rewrite clears
+  `spectrumRef` before the unstated-term marks, whose reference-only exemption looked at
+  `spectrumRef` alone. The export of both Hela `-first-6-frames-combineIMS` archives wrote
+  `scan start time` 0 on 336 reference scans each (0.19.2: none).
+- **Output change, chromatograms:** an untyped chromatogram with any selection (a precursor, a
+  product, or both), or without one but with an intensity array in detector counts, is an ion
+  current chromatogram (`MS:1000810`, true of every ion trace), declared as
+  `chromatogram-type-from-selections` / `chromatogram-type-from-intensity-unit` and marked on its
+  own row by a user parameter `transformation` naming that entry. Through 0.19.5 a precursor made it
+  selected ion monitoring whatever its activation, a precursor and a product selected reaction
+  monitoring — guesses the mzML export then stated as the source's — and a product alone left the
+  row untyped (`chromatogram_must`). Every chromatogram row is now typed. No corpus archive has such
+  a chromatogram.
+- **Output change, device traces:** a trace whose name says setpoint, valve, angle, position or
+  composition, or holds a `%`, is typed by nothing — its stated unit, its bracketed unit and
+  HyStar's trace type included (`Pressure Setpoint - [bar]`, `Flow Setpoint - [uL/min]`,
+  `Temperature Setpoint - [degC]` were pressure / flow / temperature chromatograms); a HyStar trace
+  of type 4/6/7 (pressure/flow/temperature) whose unit contradicts the type (type 4 in percent) is
+  not that chromatogram. Both go to `vendor_device_traces.parquet`. No corpus trace changes.
+- **Output change:** `vendor_device_traces.parquet` stores `parameters` and `array_parameters` as
+  Draft 6 parameters (`accession` / `unit` CURIE strings, `name`, a plain `value`) instead of
+  mzdata's serde form (integer accession, `controlled_vocabulary`, `{"String": …}`); a member in
+  the old form reads as before.
+- The archive reader names a term its column holds that mzdata's enums do not (an ion current
+  chromatogram's `MS:1000810`) by the vocabulary's name: the mzML export wrote
+  `<cvParam accession="MS:1000810" name=""/>`.
+
 ## [0.19.5] — 2026-12-04
 
 - **Output change, lossless: smaller archives (size policy, owner decision 2026-12-04).** Every

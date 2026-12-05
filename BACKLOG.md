@@ -459,6 +459,33 @@ Open:
   (test `scan_windows_are_stored_as_stated_and_none_is_made_up`). Dropping a stated `[0, 0]` as
   ProteoWizard's "unknown" would be a policy change (an owner decision), not a fix.
 
+## Validator review of 0.19.3 (2026-12-05, `HANDOFF-census-reply-review.md` §3–§4)
+
+Fixed on `fix/review-dec5`: the imaging declaration `enabled`, the mzML export's reference-only
+scans written as `sourceFileRef` + `externalSpectrumID`, ion current typing of untyped ion traces
+(marked per row), setpoint/valve/% trace names and unit-contradicting HyStar types, the device-trace
+member's Draft 6 parameters, the export's name of an unmapped chromatogram type. Open:
+
+- **SPS-MS3 keeps one SPS ion (raw lane).** ec04479 index 5 (scan 6): trailer `SPS_Masses
+  548.13,677.45`, one precursor row (677.45); 548.13 survives only in `vendor_scan_trailers_wide`.
+  mzdata's Thermo reader builds one precursor from the reaction; the SPS notches would need one
+  precursor (or selected ion) per `SPS_Masses` entry. Upstream (mzdata) report candidate.
+- **LTQVelos MS3 has 3 precursor rows** (`090701-LTQVelos-unittest-01`): ProteoWizard's MS1-level
+  row (433.19 ±0.5, unlinked) beside the replicated chain row (433.19 ±1.0, linked to index 1); the
+  export gives 3 precursors where the input has 2. The unlinked row could carry `precursor_index` 1.
+- **Device-trace member: the traces' position in the chromatogram list is lost.** The export writes
+  them after the archive's chromatograms. A `chromatogram_list_position` column (or the source
+  ordinal) would put them back.
+- **Thermo master scan 0:** a data-dependent scan (filter ` d `) whose trailer states master scan 0
+  could fall back to the previous lower-level scan instead of no parent; no corpus case.
+- **Upstream report candidates (no converter change):** ProteoWizard's combineIMS `spectrumRef`s
+  are one scan low (0-based TDF scan numbers in `SpectrumList_Bruker.cpp:381-405`, native ids from
+  1; intensity sums show spectrum `merged=0` sums scans 230-254, not 229-253; the converter copies
+  the values losslessly). thermorawfilereader takes a stated `Master Scan Number` 0 as scan 1.
+- **USI msRun (spec):** mzPeak says `USI000000` + the source file id (spectra.md:197-199,
+  :263-264), USI 1.0 the run name with `USI000000` a placeholder for the PXD; the converter follows
+  mzPeak, the validator raises it with the specification.
+
 ## Corpus rebuild with the 0.17.0 release candidates (2026-10-01)
 
 The corpus (200 units) was rebuilt in place with `0.17.0-rc.1` (waves 1–3) and `0.17.0-rc.2`
