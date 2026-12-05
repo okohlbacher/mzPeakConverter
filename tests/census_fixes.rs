@@ -283,31 +283,83 @@ fn external_scan_references_become_usis_and_obsolete_terms_user_parameters() {
 }
 
 /// A chromatogram type mzdata's enum does not name (MS:1000810 ion current chromatogram) is the
-/// row's `chromatogram_type`, not null; an untyped chromatogram with a precursor and a product is a
-/// selected reaction monitoring chromatogram (MS:1001473), declared, the generic term not kept.
+/// row's `chromatogram_type`, not null. An untyped chromatogram with any selection — precursor and
+/// product, precursor alone (with its CID activation), product alone — or, without one, with an
+/// intensity array in detector counts is an ion current chromatogram (MS:1000810), never a SIM or
+/// SRM guess (review 2026-12-05); the generic term is not kept, the archive declares how, and the
+/// inferred row, and only it, carries a `transformation` parameter saying so.
 #[test]
 fn unmapped_and_selection_typed_chromatograms_fill_the_type_column() {
-    let dir = tmp("types");
-    let input = edited_fixture(&dir, "tiny.pwiz.1.1.mzML", "in.mzML", &[
-        (
-            r#"<cvParam cvRef="MS" accession="MS:1000235" name="total ion current chromatogram" value=""/>"#,
-            r#"<cvParam cvRef="MS" accession="MS:1000810" name="ion current chromatogram" value=""/>"#,
-        ),
-        (
-            r#"<cvParam cvRef="MS" accession="MS:1000627" name="selected ion current chromatogram" value=""/>"#,
-            r#"<cvParam cvRef="MS" accession="MS:1000625" name="chromatogram" value=""/>"#,
-        ),
-    ]);
-    let archive = convert(&input, &dir);
-    let ids = strings(&archive, "chromatograms_metadata.parquet", "id");
-    let types = strings(&archive, "chromatograms_metadata.parquet", "chromatogram_type");
-    let of = |id: &str| types[ids.iter().position(|i| i.as_deref() == Some(id)).unwrap_or_else(|| panic!("no {id}: {ids:?}"))].clone();
-    assert_eq!(of("tic").as_deref(), Some("MS:1000810"));
-    assert_eq!(of("sic").as_deref(), Some("MS:1001473"));
-    assert!(types.iter().all(Option::is_some), "{ids:?} {types:?}");
-    let md = index(&archive);
-    let applied: Vec<&str> = md["metadata"]["transformations"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-    assert!(applied.contains(&"chromatogram-type-from-selections"), "{applied:?}");
+    const GENERIC: &str = r#"<cvParam cvRef="MS" accession="MS:1000625" name="chromatogram" value=""/>"#;
+    const SIC: &str = r#"<cvParam cvRef="MS" accession="MS:1000627" name="selected ion current chromatogram" value=""/>"#;
+    const TIC: &str = r#"<cvParam cvRef="MS" accession="MS:1000235" name="total ion current chromatogram" value=""/>"#;
+    let precursor = "          <precursor>\n            <isolationWindow>\n              <cvParam cvRef=\"MS\" accession=\"MS:1000827\" name=\"isolation window target m/z\" value=\"456.69999999999999\" unitCvRef=\"MS\" unitAccession=\"MS:1000040\" unitName=\"m/z\"/>\n            </isolationWindow>\n            <activation>\n              <cvParam cvRef=\"MS\" accession=\"MS:1000133\" name=\"collision-induced dissociation\" value=\"\"/>\n            </activation>\n          </precursor>\n";
+    let product = "          <product>\n            <isolationWindow>\n              <cvParam cvRef=\"MS\" accession=\"MS:1000827\" name=\"isolation window target m/z\" value=\"678.89999999999998\" unitCvRef=\"MS\" unitAccession=\"MS:1000040\" unitName=\"m/z\"/>\n            </isolationWindow>\n          </product>\n";
+    let tic_810 = (TIC, r#"<cvParam cvRef="MS" accession="MS:1000810" name="ion current chromatogram" value=""/>"#);
+    let cases: [(&str, Vec<(&str, &str)>, &str, Option<&str>); 5] = [
+        ("both", vec![tic_810, (SIC, GENERIC)], "chromatogram-type-from-selections", None),
+        ("precursor", vec![tic_810, (SIC, GENERIC), (product, "")], "chromatogram-type-from-selections", None),
+        ("product", vec![tic_810, (SIC, GENERIC), (precursor, "")], "chromatogram-type-from-selections", None),
+        // No selection: the counts unit of the intensity array; `tic` stated its own type.
+        ("counts", vec![tic_810, (SIC, GENERIC), (precursor, ""), (product, "")], "chromatogram-type-from-intensity-unit", None),
+        // The source's own type is kept and nothing is inferred.
+        ("stated", vec![tic_810], "", Some("MS:1000627")),
+    ];
+    for (case, edits, declared, sic_type) in cases {
+        let dir = tmp(&format!("types-{case}"));
+        let input = edited_fixture(&dir, "tiny.pwiz.1.1.mzML", "in.mzML", &edits);
+        let archive = convert(&input, &dir);
+        let ids = strings(&archive, "chromatograms_metadata.parquet", "id");
+        let types = strings(&archive, "chromatograms_metadata.parquet", "chromatogram_type");
+        let row = |id: &str| ids.iter().position(|i| i.as_deref() == Some(id)).unwrap_or_else(|| panic!("{case}: no {id}: {ids:?}"));
+        assert_eq!(types[row("tic")].as_deref(), Some("MS:1000810"), "{case}");
+        assert_eq!(types[row("sic")].as_deref(), Some(sic_type.unwrap_or("MS:1000810")), "{case}");
+        assert!(types.iter().all(Option::is_some), "{case}: {ids:?} {types:?}");
+        // The row-level mark: `transformation` = the declaration, on the inferred row alone.
+        let marks: Vec<Vec<String>> = member(&archive, "chromatograms_metadata.parquet")
+            .iter()
+            .flat_map(|b| {
+                let p = b.column_by_name("parameters").unwrap().as_list::<i64>();
+                (0..p.len())
+                    .map(|i| {
+                        let v = p.value(i);
+                        let s = v.as_struct();
+                        let names = arrow::compute::cast(s.column_by_name("name").unwrap(), &DataType::Utf8).unwrap();
+                        let values = s.column_by_name("value").unwrap();
+                        let names = names.as_string::<i32>();
+                        (0..names.len())
+                            .filter(|&j| names.value(j) == "transformation")
+                            .map(|j| arrow::util::display::array_value_to_string(values, j).unwrap())
+                            .collect()
+                    })
+                    .collect::<Vec<Vec<String>>>()
+            })
+            .collect();
+        assert!(marks[row("tic")].is_empty(), "{case}: {marks:?}");
+        if declared.is_empty() {
+            assert!(marks[row("sic")].is_empty(), "{case}: {marks:?}");
+        } else {
+            assert_eq!(marks[row("sic")].len(), 1, "{case}: {marks:?}");
+            assert!(marks[row("sic")][0].contains(declared), "{case}: {marks:?}");
+        }
+        let md = index(&archive);
+        let applied: Vec<&str> = md["metadata"]["transformations"].as_array().map_or(vec![], |a| a.iter().filter_map(Value::as_str).collect());
+        for entry in ["chromatogram-type-from-selections", "chromatogram-type-from-intensity-unit"] {
+            assert_eq!(applied.contains(&entry), entry == declared, "{case}: {applied:?}");
+        }
+        assert!(!applied.contains(&"chromatogram-untyped-to-proprietary"), "{case}: a product-only trace stays a chromatogram");
+        // The export states the inferred type, never a SIM or SRM the source did not.
+        if !declared.is_empty() {
+            let mzml = dir.join("out.mzML");
+            run(&[archive.as_os_str(), "--to".as_ref(), "mzml".as_ref(), "-o".as_ref(), mzml.as_os_str(), "--force".as_ref()]);
+            let xml = std::fs::read_to_string(&mzml).unwrap();
+            assert!(!xml.contains("MS:1001472") && !xml.contains("MS:1001473"), "{case}");
+            let at = xml.find(r#"id="sic""#).unwrap();
+            let sic = &xml[at..at + xml[at..].find("</chromatogram>").unwrap()];
+            assert!(sic.contains("MS:1000810") && sic.contains(declared), "{case}: {sic}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// `scan_window_lower_below_upper` (info): a scan window is stored as the source states it and

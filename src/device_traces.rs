@@ -51,9 +51,16 @@ use parquet::file::properties::WriterProperties;
 pub const MEMBER: &str = "vendor_device_traces.parquet";
 /// The `transformations` entry of an archive whose untyped chromatograms were written to [`MEMBER`].
 pub const ROUTED: &str = "chromatogram-untyped-to-proprietary";
-/// The `transformations` entry of an archive with an untyped chromatogram typed by its precursor
-/// and product (selected reaction or ion monitoring).
+/// The `transformations` entry of an archive with an untyped chromatogram typed ion current
+/// chromatogram (MS:1000810) because it has a precursor or a product (`type_as_ion_current`);
+/// through 0.19.5, selected reaction or ion monitoring by the two.
 pub const TYPED_BY_SELECTIONS: &str = "chromatogram-type-from-selections";
+/// The `transformations` entry of an archive with an untyped chromatogram, without selections,
+/// typed ion current chromatogram because its intensity array is in detector counts.
+pub const TYPED_BY_INTENSITY_UNIT: &str = "chromatogram-type-from-intensity-unit";
+/// The parameter that marks a chromatogram row whose type was inferred, its value the
+/// `transformations` entry that says how.
+pub const INFERRED_PARAM: &str = "transformation";
 
 /// Whether a chromatogram states a chromatogram type: its typed field, or a parameter whose term
 /// is a child of MS:1000626 (a type mzdata's enum does not name).

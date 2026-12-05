@@ -11142,6 +11142,29 @@ fn legacy_chromatogram_references_follow_the_existing_namespace() {
     assert_eq!(saved.value.to_string(), r#"[null,"both","other trace"]"#);
 }
 
+/// Type an untyped chromatogram that is an ion trace as an ion current chromatogram (MS:1000810):
+/// one with a precursor or a product (any selection), else one whose intensity array is in detector
+/// counts. The type term replaces ProteoWizard's generic `chromatogram` (MS:1000625), and a
+/// `transformation` parameter on the row names the inference ([`device_traces::TYPED_BY_SELECTIONS`]
+/// or [`device_traces::TYPED_BY_INTENSITY_UNIT`]), which it returns; `None` leaves `c` as it was.
+/// mzdata's enum has no ion current chromatogram: the term travels as the parameter alone, which
+/// the writer stores as the row's type ([`device_traces::has_type`] agrees).
+fn type_as_ion_current(c: &mut Chromatogram) -> Option<&'static str> {
+    let d = c.description();
+    let how = if !d.precursor.is_empty() || !d.products.is_empty() {
+        device_traces::TYPED_BY_SELECTIONS
+    } else if c.arrays.get(&ArrayType::IntensityArray).is_some_and(|a| a.unit == mzdata::params::Unit::DetectorCounts) {
+        device_traces::TYPED_BY_INTENSITY_UNIT
+    } else {
+        return None;
+    };
+    let d = c.description_mut();
+    d.params.retain(|p| p.curie() != Some(curie!(MS:1000625)));
+    d.params.insert(0, Param::builder().name("ion current chromatogram").curie(curie!(MS:1000810)).build());
+    d.params.push(Param::new_key_value(device_traces::INFERRED_PARAM, mzdata::params::Value::String(how.to_string())));
+    Some(how)
+}
+
 /// Write the chromatogram facet: every chromatogram the source carries — the device traces a Bruker
 /// `.d` input records in `chromatography-data.sqlite` ([`bruker_traces`]) among them — and, when
 /// `synth` and there were MS1 spectra, a TIC and a base-peak chromatogram summed over those spectra,
@@ -11170,31 +11193,24 @@ fn finish_chromatograms<I: Iterator<Item = Chromatogram>>(
     // without is typed by its unit or name, and one that stays untyped (a solvent composition, a
     // pump volume) goes to the proprietary `vendor_device_traces.parquet` instead
     // ([`device_traces`]). Its id stays taken, so no synthesized summary takes it. A chromatogram
-    // with a precursor is an MS trace whose source left its type out: with a product it is a
-    // selected reaction monitoring chromatogram (MS:1001473), without one a selected ion
-    // monitoring chromatogram (MS:1001472), declared as `chromatogram-type-from-selections`; one
-    // with a product alone stays, untyped as before, since the member has no place for it.
+    // with a precursor or a product, or whose intensity array is in detector counts, is an MS trace
+    // whose source left its type out: it is an ion current chromatogram (MS:1000810, the parent of
+    // the selected ion current, SIM and SRM chromatograms, true of every ion trace), declared as
+    // `chromatogram-type-from-selections` or `chromatogram-type-from-intensity-unit` and marked on
+    // its row by a `transformation` parameter naming that entry ([`type_as_ion_current`]).
+    // Through 0.19.5 a precursor made it SIM, a precursor and a product SRM, whatever the
+    // activation, and a product alone left it untyped (review 2026-12-05).
     let mut ids: std::collections::HashSet<String> = source.iter().map(|(c, _, _)| c.id().to_string()).collect();
-    let mut from_selections = 0usize;
+    let (mut from_selections, mut from_unit) = (0usize, 0usize);
     let (source, mut untyped): (Vec<_>, Vec<_>) = source
         .into_iter()
         .map(|(mut c, rescaled, merged)| {
-            let typed = device_traces::type_by_unit_or_name(&mut c);
-            let d = c.description();
-            let kind = match (typed, d.precursor.is_empty(), d.products.is_empty()) {
-                (true, ..) | (false, true, true) => None,
-                (false, false, false) => Some(ChromatogramType::SelectedReactionMonitoringChromatogram),
-                (false, false, true) => Some(ChromatogramType::SelectedIonMonitoringChromatogram),
-                (false, true, false) => return (true, (c, rescaled, merged)),
+            let typed = device_traces::type_by_unit_or_name(&mut c) || match type_as_ion_current(&mut c) {
+                Some(device_traces::TYPED_BY_SELECTIONS) => { from_selections += 1; true }
+                Some(_) => { from_unit += 1; true }
+                None => false,
             };
-            if let Some(param) = kind.and_then(chromatogram_type_param) {
-                let d = c.description_mut();
-                d.chromatogram_type = kind.unwrap();
-                d.params.retain(|p| p.curie() != Some(curie!(MS:1000625)));
-                d.params.insert(0, param);
-                from_selections += 1;
-            }
-            (typed || kind.is_some(), (c, rescaled, merged))
+            (typed, (c, rescaled, merged))
         })
         .partition(|(kept, _)| *kept);
     let source: Vec<(Chromatogram, bool, bool)> = source.into_iter().map(|(_, t)| t).collect();
@@ -11261,10 +11277,17 @@ fn finish_chromatograms<I: Iterator<Item = Chromatogram>>(
     }
     if from_selections > 0 {
         log::info!(
-            "{from_selections} chromatogram(s) without a chromatogram type but with a precursor are typed by their \
-             selections: selected reaction monitoring with a product, selected ion monitoring without"
+            "{from_selections} chromatogram(s) without a chromatogram type but with a precursor or product are typed \
+             ion current chromatogram (MS:1000810) by their selections"
         );
         declare(&mut applied, device_traces::TYPED_BY_SELECTIONS);
+    }
+    if from_unit > 0 {
+        log::info!(
+            "{from_unit} chromatogram(s) without a chromatogram type or selections but with an intensity array in detector \
+             counts are typed ion current chromatogram (MS:1000810)"
+        );
+        declare(&mut applied, device_traces::TYPED_BY_INTENSITY_UNIT);
     }
     device_traces::stash(input, device_traces::build(&routed)?);
     let carried_note = if synth && !ms1.is_empty() && source_tic + source_bpc > 0 {
