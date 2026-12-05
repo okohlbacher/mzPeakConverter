@@ -936,7 +936,13 @@ fn add_unmapped_term<T: ParamDescribed>(descr: &mut T, term: Result<CURIE, Strin
         return;
     }
     let param = match term {
-        Ok(curie) => mzdata::Param::builder().curie(curie).build(),
+        // VENDORED PATCH (review 2026-12-05): with the vocabulary's name, which the column does not
+        // hold; an mzML export wrote `<cvParam accession="MS:1000810" name=""/>` for an ion current
+        // chromatogram, a type mzdata's enum does not name.
+        Ok(curie) => {
+            let name = crate::param::current_cv_name(&curie, "").map(|n| n.into_owned()).unwrap_or_default();
+            mzdata::Param::builder().curie(curie).name(name).build()
+        }
         Err(text) => {
             let literal = crate::param::LiteralCvParam {
                 name: String::new(),

@@ -15,7 +15,8 @@
 //! One row per point and value array, the traces in the order they came (`trace_index`, the key:
 //! two traces may share an id, as two HyStar sources may share a description). Per trace: `trace`
 //! (its id), `source` (the instrument, HyStar's `Instrument`, when stated), `polarity` (1, -1),
-//! `ms_level`, `parameters` (its other parameters, JSON). Per array: `array` / `array_accession`
+//! `ms_level`, `parameters` (its other parameters, JSON in Draft 6's parameter form: `accession`,
+//! `name`, `value`, `unit`; mzdata's serde form through 0.19.5, still read). Per array: `array` / `array_accession`
 //! (an mzML array name and its PSI-MS term, the accession null for a non-standard array; `array`
 //! null for a trace with no value array), `array_parameters` and `array_processing` (its own
 //! parameters, JSON, and its data processing), `unit` / `unit_accession`, `value_type` (its stored
@@ -135,7 +136,7 @@ pub fn build(traces: &[Chromatogram]) -> Result<Option<Vec<u8>>> {
                 mzdata::spectrum::ScanPolarity::Unknown => None,
             },
             ms_level: c.description().ms_level,
-            parameters: serde_json::to_string(&params).context("encoding a device trace's parameters")?,
+            parameters: params_json(&params).context("encoding a device trace's parameters")?,
         };
         let time_array = c.arrays.get(&ArrayType::TimeArray);
         let time = match time_array {
@@ -186,7 +187,7 @@ impl ArrayColumns {
         Ok(Self {
             dtype: a.dtype.curie().map(|k| k.to_string()),
             unit: a.unit.to_curie().map(|k| (a.unit.for_param().1.to_string(), k.to_string())),
-            parameters: (!params.is_empty()).then(|| serde_json::to_string(&params)).transpose()?,
+            parameters: (!params.is_empty()).then(|| params_json(&params)).transpose()?,
             processing: a.data_processing_reference().map(str::to_string),
         })
     }
@@ -224,6 +225,27 @@ impl Values {
             Self::Int(v) => v.get(i).map_or(Value::None, |x| Value::Int(*x)),
         }
     }
+}
+
+/// Parameters as the member stores them: a JSON list in Draft 6's parameter form, as every index
+/// block states one (`accession` and `unit` CURIE strings or null, `name`, `value` a plain JSON
+/// value). Through 0.19.5 the member held mzdata's serde form (an integer `accession` beside a
+/// `controlled_vocabulary`, a `{"String": …}` value), private to this converter; [`parse_params`]
+/// reads both.
+fn params_json(params: &[Param]) -> serde_json::Result<String> {
+    serde_json::to_string(&params.iter().map(mzpeak_prototyping::param::MetaParam::from).collect::<Vec<_>>())
+}
+
+/// The parameters [`params_json`] wrote, or mzdata's serde form of an archive written through
+/// 0.19.5 (told apart by its `controlled_vocabulary` key).
+fn parse_params(text: &str) -> serde_json::Result<Vec<Param>> {
+    let list: Vec<serde_json::Value> = serde_json::from_str(text)?;
+    if list.iter().any(|p| p.get("controlled_vocabulary").is_some()) {
+        return serde_json::from_str(text);
+    }
+    list.into_iter()
+        .map(|p| serde_json::from_value::<mzpeak_prototyping::param::MetaParam>(p).map(Param::from))
+        .collect()
 }
 
 /// An obsolete term without replacement as a user parameter (census 2026-12-03, `cv_terms_exist`),
@@ -417,7 +439,7 @@ fn read_bytes(bytes: Vec<u8>) -> Result<Vec<Chromatogram>> {
             if traces.last().is_none_or(|(o, ..)| *o != t) {
                 let mut descr = ChromatogramDescription { id: texts[0].value(i).to_string(), ..Default::default() };
                 descr.add_param(Param::builder().name("chromatogram").curie(mzdata::curie!(MS:1000625)).build());
-                let params: Vec<Param> = serde_json::from_str(texts[2].value(i)).with_context(|| format!("{MEMBER}: parameters of {:?}", descr.id))?;
+                let params = parse_params(texts[2].value(i)).with_context(|| format!("{MEMBER}: parameters of {:?}", descr.id))?;
                 descr.params.extend(params);
                 descr.polarity = match (!polarity.is_null(i)).then(|| polarity.value(i)) {
                     Some(1) => mzdata::spectrum::ScanPolarity::Positive,
@@ -495,7 +517,7 @@ fn encoded(kind: &ArrayType, dtype: BinaryDataArrayType, floats: &[f64], ints: &
 /// An array's own parameters (JSON) and data processing, as stored.
 fn restore(a: &mut DataArray, params: Option<&str>, processing: Option<String>) -> Result<()> {
     if let Some(params) = params {
-        let params: Vec<Param> = serde_json::from_str(params).with_context(|| format!("{MEMBER}: array parameters"))?;
+        let params = parse_params(params).with_context(|| format!("{MEMBER}: array parameters"))?;
         a.params = Some(Box::new(params));
     }
     a.set_data_processing_reference(processing.map(Into::into));
@@ -553,6 +575,43 @@ mod tests {
         let got = back(&[trace("Valve A Angle", &[1.0, 2.0], Some(floats(&[10.0, 20.0]))), trace("Valve A Angle", &[3.0], Some(floats(&[30.0])))]);
         let kind = ArrayType::nonstandard("Valve A Angle");
         assert_eq!(got.iter().map(|c| points(c, &kind)).collect::<Vec<_>>(), [(vec![1.0, 2.0], vec![10.0, 20.0]), (vec![3.0], vec![30.0])]);
+    }
+
+    /// The member's `parameters` and `array_parameters` are Draft 6 parameters (accession and unit
+    /// CURIE strings, a plain value), not mzdata's serde form (review 2026-12-05); the member of an
+    /// archive written through 0.19.5, in that form, reads as before.
+    #[test]
+    fn parameters_are_stored_in_draft_6_form_and_the_old_form_reads() {
+        let mut values = floats(&[1.0, 2.0]);
+        values.params = Some(Box::new(vec![Param::builder().name("scan time offset").curie(mzdata::curie!(MS:1000016)).value(1.5).unit(Unit::Minute).build()]));
+        let mut c = trace("Valve A Angle", &[1.0, 2.0], Some(values));
+        c.description_mut().add_param(Param::builder().name("chromatogram title").curie(mzdata::curie!(MS:1000809)).value("Valve A Angle").build());
+        let bytes = build(&[c]).unwrap().unwrap();
+        let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes.clone())).unwrap().build().unwrap();
+        let batch = reader.into_iter().next().unwrap().unwrap();
+        let text = |n: &str| batch.column_by_name(n).unwrap().as_any().downcast_ref::<StringArray>().unwrap().value(0).to_string();
+        let params: serde_json::Value = serde_json::from_str(&text("parameters")).unwrap();
+        assert_eq!(
+            params,
+            serde_json::json!([
+                {"name": "Instrument", "accession": null, "value": "pump", "unit": null},
+                {"name": "chromatogram title", "accession": "MS:1000809", "value": "Valve A Angle", "unit": null},
+            ])
+        );
+        let array_params: serde_json::Value = serde_json::from_str(&text("array_parameters")).unwrap();
+        assert_eq!(array_params, serde_json::json!([{"name": "scan start time", "accession": "MS:1000016", "value": 1.5, "unit": "UO:0000031"}]));
+        let got = read_bytes(bytes).unwrap();
+        let title = got[0].params().iter().find(|p| p.curie() == Some(mzdata::curie!(MS:1000809))).unwrap();
+        assert_eq!(title.value.to_string(), "Valve A Angle");
+        let a = got[0].arrays.get(&ArrayType::nonstandard("Valve A Angle")).unwrap();
+        let p = &a.params.as_ref().unwrap()[0];
+        assert_eq!((p.curie(), p.unit, p.value.to_f64().unwrap()), (Some(mzdata::curie!(MS:1000016)), Unit::Minute, 1.5));
+        // 0.19.3-0.19.5's form (the Urine archive's first trace).
+        let old = r#"[{"name":"chromatogram title","value":{"String":"Fraction A - [%]"},"accession":1000809,"controlled_vocabulary":"MS","unit":"Unknown"},{"name":"Instrument","value":{"String":"Elute Pump"},"accession":null,"controlled_vocabulary":null,"unit":"Unknown"}]"#;
+        let old = parse_params(old).unwrap();
+        assert_eq!((old[0].curie(), old[0].value.to_string()), (Some(mzdata::curie!(MS:1000809)), "Fraction A - [%]".to_string()));
+        assert_eq!((old[1].name.as_str(), old[1].curie(), old[1].value.to_string()), ("Instrument", None, "Elute Pump".to_string()));
+        assert_eq!(parse_params(&params_json(&old).unwrap()).unwrap(), old, "either form, the same parameters");
     }
 
     /// An array's parameters and data processing, the time array's 32-bit type, and the trace's
