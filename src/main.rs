@@ -3515,7 +3515,7 @@ fn filter_mzpeak_to_mzml(input: &Path, output: &Path, opts: &filter::FilterOpts)
     // `IMS:1000050/51` on the scans — gets the converter's pinned entry.
     let cv_list = reader.file_index().metadata.get("cv_list");
     let is_ims = |p: &Param| p.curie().is_some_and(|c| c.controlled_vocabulary == mzdata::params::ControlledVocabulary::IMS);
-    let marked = reader.file_index().metadata.get("imaging").is_some_and(|m| m["is_imaging"] == true);
+    let marked = reader.file_index().metadata.get("imaging").is_some_and(imaging::is_marked);
     let ims = mzml_header::Cv::from_cv_list(cv_list, "IMS").or_else(|| {
         (marked || contents.iter().any(is_ims) || scan_settings.iter().any(|s| s.iter_params().any(is_ims))).then(mzml_header::Cv::ims)
     });
@@ -17096,6 +17096,7 @@ mod tests {
         assert!(ok, "{err}");
         let m = index_metadata(&back);
         assert_eq!(m["imaging"]["is_imaging"], true, "{:#}", m["imaging"]);
+        assert_eq!(m["imaging"]["enabled"], true, "the profile's declaration: {:#}", m["imaging"]);
         assert_eq!(m["imaging"]["provenance"]["detected_from"], "IMS:1000050/51 on the input's scans");
         assert_eq!(m["imaging"]["pixel_count"], serde_json::json!({"x": 3, "y": 3}), "{:#}", m["imaging"]);
         let _ = std::fs::remove_dir_all(&dir);
@@ -17696,6 +17697,7 @@ mod tests {
         let (m, log) = convert("lone", &imzml("lone", &lone));
         assert_eq!(stored_ms_levels(&dir.join("lone.mzpeak"), &dir), vec![1, 2, 2, 2, 2, 2, 2, 2, 2]);
         assert_eq!(m["imaging"]["is_imaging"], true, "{:#}", m["imaging"]);
+        assert_eq!(m["imaging"]["enabled"], true, "the profile's declaration: {:#}", m["imaging"]);
         assert!(m["imaging"].get("mz_range").is_none(), "{:#}", m["imaging"]);
         assert!(log.contains(&format!("{NOT_WRITTEN} (0 positioned spectra are written at ms_level 0")), "{log}");
 
@@ -17711,6 +17713,7 @@ mod tests {
         let (m, log) = convert("level_0", &level_0);
         assert_eq!(stored_ms_levels(&dir.join("level_0.mzpeak"), &dir), vec![0; 9]);
         assert_eq!(m["imaging"]["is_imaging"], true, "{:#}", m["imaging"]);
+        assert_eq!(m["imaging"]["enabled"], true, "the profile's declaration: {:#}", m["imaging"]);
         assert!(m["imaging"].get("mz_range").is_none(), "{:#}", m["imaging"]);
         assert!(log.contains(&format!("{NOT_WRITTEN} (9 positioned spectra are written at ms_level 0")), "{log}");
         let _ = std::fs::remove_dir_all(&dir);

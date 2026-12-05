@@ -746,8 +746,16 @@ fn um_of(p: &Param) -> Option<f64> {
     (um.is_finite() && um > 0.0).then_some(um)
 }
 
+/// Whether a `metadata.imaging` block marks its archive as imaging: the profile's
+/// `enabled: true` (profiles/imaging.md, "Marking an archive as imaging"), or the `is_imaging: true`
+/// every archive through 0.19.5 wrote alone (and still writes beside it, for readers of those).
+pub fn is_marked(block: &serde_json::Value) -> bool {
+    block.get("enabled").is_some_and(|v| v == true) || block.get("is_imaging").is_some_and(|v| v == true)
+}
+
 /// The imaging profile's `metadata.imaging` index block (HUPO-PSI/mzPeak-specification#24): the
-/// marker, the coordinate base, the grid as the viewer reads it and where its counts came from
+/// marker — `enabled: true`, the profile's declaration, and `is_imaging: true`, this converter's
+/// through 0.19.5 —, the coordinate base, the grid as the viewer reads it and where its counts came from
 /// (`pixel_count_source`: [`COUNTS_DECLARED`] or [`COUNTS_OBSERVED_MAX`]; review 2026-09-30 B18),
 /// and where it all came from. `pixel_size_um` needs both axes as a positive length — in
 /// micrometres, converted from nanometres, millimetres or centimetres where the entry states one of
@@ -758,7 +766,7 @@ fn um_of(p: &Param) -> Option<f64> {
 /// [`SOURCE_DECLARED`] family); the block states it as [`SOURCE_UNKNOWN`] whenever it writes no
 /// `pixel_size_um`, whatever the lane says.
 pub fn marker_block(grid: Option<&ScanSettings>, pixel_count_source: &str, lone_x: LoneX, pixel_size_source: &str, provenance: serde_json::Value) -> serde_json::Value {
-    let mut b = serde_json::json!({"is_imaging": true, "coordinate_base": 1, "provenance": provenance});
+    let mut b = serde_json::json!({"enabled": true, "is_imaging": true, "coordinate_base": 1, "provenance": provenance});
     let param = |acc| grid?.params.iter().find(|p| p.curie() == Some(acc));
     let int = |acc| param(acc)?.value.to_i64().ok();
     let um = |acc| um_of(param(acc)?);
@@ -2999,6 +3007,19 @@ mod tests {
     /// written as both sizes under the vocabulary's names — the area's root and a length kept as
     /// stated alike — and the marker reads a lone x the same way, unless the lane says the x is a
     /// measured axis only (the Waters single row).
+    /// The block declares the imaging profile (`enabled`, profiles/imaging.md) and keeps
+    /// `is_imaging` for readers of 0.19.5 and before; either marks a block as imaging.
+    #[test]
+    fn the_marker_declares_the_profile() {
+        let b = marker_block(None, COUNTS_DECLARED, LoneX::AlsoY, SOURCE_DECLARED, serde_json::json!({}));
+        assert_eq!((&b["enabled"], &b["is_imaging"]), (&serde_json::json!(true), &serde_json::json!(true)));
+        assert!(is_marked(&b));
+        assert!(is_marked(&serde_json::json!({"is_imaging": true})), "an archive through 0.19.5");
+        assert!(is_marked(&serde_json::json!({"enabled": true})), "another writer's");
+        assert!(!is_marked(&serde_json::json!({"enabled": false})));
+        assert!(!is_marked(&serde_json::json!({"images": []})));
+    }
+
     #[test]
     fn a_lone_x_that_is_kept_is_written_as_x_and_y() {
         let named = |s: &ScanSettings| -> Vec<(String, String, f64, Unit)> {

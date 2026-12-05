@@ -434,7 +434,7 @@ pub fn run(input: &Path, output: &Path, opts: &FilterOpts) -> Result<()> {
     };
 
     let mut imaging_removed = false;
-    if index.pointer("/metadata/imaging/is_imaging").is_some_and(|v| v == true) {
+    if index.pointer("/metadata/imaging").is_some_and(crate::imaging::is_marked) {
         let scans = find_member(&orig_files, EntityType::Spectrum, DataKind::Scans);
         let positioned = match scans {
             Some(entry) => has_positioned_scan(&archive.read(&entry.name)?, spectra.map(|s| &s.kept))?,
@@ -3623,6 +3623,11 @@ fn carry_index_metadata(
             // An image member `--drop-aux` removed leaves `images[]` with it: it used to stay
             // listed, and a replacement `--image` was listed beside it under the same name.
             let mut block = v.clone();
+            // An archive written through 0.19.5 marks itself `is_imaging` alone: the rewrite
+            // states the profile's declaration, `enabled`, beside it.
+            if crate::imaging::is_marked(&block) && block.get("enabled").is_none() {
+                block["enabled"] = true.into();
+            }
             if let Some(images) = block.get_mut("images").and_then(|i| i.as_array_mut()) {
                 images.retain(|i| !dropped.iter().any(|d| i["archive_path"] == d.as_str()));
             }
@@ -3724,7 +3729,7 @@ fn apply_user_pixel_size(index: &mut serde_json::Value, user: &crate::imaging::U
     let Some(meta) = index.get_mut("metadata").and_then(|m| m.as_object_mut()) else {
         bail!("--pixel-size: {} has no index metadata", input.display());
     };
-    if !meta.get("imaging").is_some_and(|m| m["is_imaging"] == true) {
+    if !meta.get("imaging").is_some_and(crate::imaging::is_marked) {
         bail!(
             "--pixel-size: {} is not an imaging archive (no metadata.imaging marker): there is no pixel grid to size",
             input.display()

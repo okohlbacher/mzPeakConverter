@@ -465,6 +465,21 @@ fn the_rewrite_does_not_carry_an_mz_range_that_is_not_its_archives() {
     assert_eq!(m["filter"]["dropped_index_blocks"], serde_json::json!(["imaging.mz_range"]));
     let stderr = String::from_utf8_lossy(&r.stderr);
     assert!(stderr.contains(&format!("{NOT_CARRIED}: it is not the object")), "{stderr}");
+
+    // The converter's marker states the profile's declaration, `enabled`, beside `is_imaging`; an
+    // archive written through 0.19.5 (`is_imaging` alone) is an imaging archive to the rewrite, which
+    // keeps its pixel grid and states `enabled` too.
+    let m = metadata(&src);
+    assert_eq!((&m["imaging"]["enabled"], &m["imaging"]["is_imaging"]), (&serde_json::json!(true), &serde_json::json!(true)), "{:#}", m["imaging"]);
+    let old = dir.join("old-marker.mzpeak");
+    with_index(&src, &old, |index| {
+        index["metadata"]["imaging"].as_object_mut().unwrap().remove("enabled");
+    });
+    let migrated = dir.join("migrated.mzpeak");
+    ok(&mzpc(&old, &migrated, &["--ms-level", "2"]));
+    let m = metadata(&migrated);
+    assert_eq!((&m["imaging"]["enabled"], &m["imaging"]["is_imaging"]), (&serde_json::json!(true), &serde_json::json!(true)), "{:#}", m["imaging"]);
+    assert_eq!(m["imaging"]["pixel_count"], serde_json::json!({"x": 3, "y": 3}));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1340,7 +1355,7 @@ fn an_image_joins_the_marker_of_an_imaging_archive() {
 
     let imaging = |a: &Path| serde_json::from_slice::<serde_json::Value>(&member(a, "mzpeak_index.json")).unwrap()["metadata"]["imaging"].clone();
     let (was, is) = (imaging(&src), imaging(&out));
-    for key in ["is_imaging", "coordinate_base", "pixel_count", "pixel_count_source", "pixel_size_um", "provenance"] {
+    for key in ["enabled", "is_imaging", "coordinate_base", "pixel_count", "pixel_count_source", "pixel_size_um", "provenance"] {
         assert_eq!(was[key], is[key], "{key}: {is:#}");
     }
     assert_eq!(was["pixel_count"], serde_json::json!({"x": 3, "y": 3}));
