@@ -27,8 +27,7 @@ All notable changes to this project are documented here. The format follows
   mzdata embeds (4.2.11) and, for the terms 4.2.18 adds or names otherwise, from a table generated
   by `tools/gen_psi_ms_names.py` (24 terms, all new in 4.2.18; no term was renamed between the two
   releases). Column mappings are written under the current name of their accession like every
-  parameter, whatever the writer or the input typed. The `MS:1003825` model a `--tof-grid` lane
-  attaches is named "square root grid interpolation parameters". 0.19.5 archives already state
+  parameter, whatever the writer or the input typed. 0.19.5 archives already state
   `MS:1000042` "peak intensity" and `MS:1003821` "polynomial delta coordinate interpolation
   parameters" (the stale names were 0.19.4's); instrument models keep the input's name.
 
