@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.19.6] — 2026-12-05
 
 - **Output change:** the exact square-root grid model attached to the m/z array (`MS:1003825`; mzML `--tof-grid`,
   SciEX, Shimadzu and Agilent grid lanes) is named `square root grid interpolation parameters`, its PSI-MS 4.2.18
