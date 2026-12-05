@@ -362,6 +362,16 @@ the handful of items the ledger does not track. Decided by the owner in the 2026
   framework resolution. A later retarget goes to net10.0: Shimadzu would then lean on Microsoft's
   unsupported BinaryFormatter compatibility package inside a hostfxr component (unverified), or move
   out of process on net48 as the Agilent host did.
+  **Re-decided 2026-12-05 after a full box trial: stay on net8.** Tested (branch `trial/net10`, not merged;
+  report: scratchpad `net10/REPORT.md` of the 2026-12-02 session): A SciEX glue on net10 — works, identical on 7/7
+  SciEX units, same speed; B net8 glue + LatestMajor on .NET 10 — works (3/3), untested on future majors;
+  C Shimadzu on net10 + `System.Runtime.Serialization.Formatters` — works only with an own AssemblyLoadContext (~70
+  lines; vendor LabSolutions.IO 5.0.0.0 targets net461 and hits the in-box BinaryFormatter, used by `Tool.DeepCopy` to
+  clone an in-memory object), identical on 3/3 incl. DIA_Hela_20ng, same speed; D net8 Shimadzu glue on .NET 10 fails
+  (PlatformNotSupportedException); E Shimadzu out of process on net48 — works (3/3), ~1.9x slower on 2.7 GB, +3.4 GB temp
+  file, 1–2 days to productionise. Thermo runs on .NET 10/11 already (LatestMajor). Recommended path when moving:
+  A + C on one .NET 10 install, E as fallback. .NET 10 SDK 10.0.404 / runtime 10.0.15 stays installed on the box at
+  `C:\Users\User\dotnet10` (unused); `C:\Users\User\net10trial` holds 0.02 GB of trial builds and can be deleted.
 - **Decided 2026-09-10 — D1–D15 of the open-issue review.** Each line is the option the fixes take.
   Only D4's choice of samples stays with the owner.
   - D1: a data facet's `<entity>_count` is max(index)+1 in that file, 0 when empty (`spectra_peaks` of centroid-only runs too).
