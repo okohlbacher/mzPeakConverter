@@ -3616,6 +3616,21 @@ fn carry_index_metadata(
     mzpeak_prototyping::param::normalize_wire_metadata(&mut meta);
     mzpeak_prototyping::param::normalize_legacy_software(&mut meta)
         .map_err(anyhow::Error::msg)?;
+    // A rewrite is a new archive: a new UUID, and the input's as the link back to it
+    // ([`crate::archive_id`]). An input written before the identifier existed has none to name.
+    {
+        let source_id = crate::archive_id::of_run(meta.get("run"));
+        if source_id.is_none() {
+            log::info!(
+                "{} carries no archive UUID (mzpeak-convert 0.19.5 and earlier wrote none): the output records no \
+                 `{}` link",
+                input.display(),
+                crate::archive_id::DERIVED_FROM
+            );
+        }
+        let run = meta.entry("run").or_insert_with(|| serde_json::json!({}));
+        crate::archive_id::stamp(run, &crate::archive_id::new_urn()?, source_id.as_deref());
+    }
     for (k, v) in &meta {
         if k == crate::fidelity::BLOCK && signal_rewritten {
             dropped_blocks.push(crate::fidelity::BLOCK);

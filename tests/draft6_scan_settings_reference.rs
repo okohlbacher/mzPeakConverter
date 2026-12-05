@@ -87,13 +87,15 @@ fn scan_settings_reference_survives_cli_import_filter_and_exports() {
     fs::write(&optional, body).unwrap();
     convert(&optional, &optional_archive, &[]);
     assert_eq!(stored_reference(&optional_archive), None);
-    assert!(
-        MzPeakReader::new(&optional_archive)
-            .unwrap()
-            .file_index()
-            .metadata["run"]
-            .get("parameters")
-            .is_none()
+    // No run parameter beyond the archive's own identifier.
+    assert_eq!(
+        without_archive_id(
+            &MzPeakReader::new(&optional_archive)
+                .unwrap()
+                .file_index()
+                .metadata["run"]["parameters"]
+        ),
+        serde_json::json!([])
     );
     convert(&optional_archive, &optional_output, &["--to", "mzml"]);
     assert!(
@@ -232,6 +234,15 @@ fn rewrite_index(source: &Path, output: &Path, edit: impl FnOnce(&mut serde_json
     output.finish().unwrap();
 }
 
+/// The run parameters without the archive's identifier and its derived-from link, which every
+/// archive draws anew (`src/archive_id.rs`).
+fn without_archive_id(params: &serde_json::Value) -> serde_json::Value {
+    params.as_array().unwrap().iter()
+        .filter(|p| !(p["accession"].is_null() && matches!(p["name"].as_str(), Some("archive UUID" | "derived from archive UUID"))))
+        .cloned()
+        .collect()
+}
+
 #[test]
 fn run_parameters_and_legacy_scan_settings_survive_rewrite_and_mzml_export() {
     use sha1::{Digest, Sha1};
@@ -258,7 +269,7 @@ fn run_parameters_and_legacy_scan_settings_survive_rewrite_and_mzml_export() {
         serde_json::to_value(&MzPeakReader::new(path).unwrap().file_index().metadata).unwrap()
     };
     let meta = index(&full);
-    let expected = meta["run"]["parameters"].clone();
+    let expected = without_archive_id(&meta["run"]["parameters"]);
     assert_eq!(expected.as_array().unwrap().len(), 3);
     assert_eq!(
         expected[0],
@@ -345,11 +356,11 @@ fn run_parameters_and_legacy_scan_settings_survive_rewrite_and_mzml_export() {
         let reimport = dir.join(format!("reimport-{i}.mzpeak"));
         convert(&xml, &reimport, &[]);
         let wanted = if i == 0 {
-            &expected
+            expected.clone()
         } else {
-            &rewritten["run"]["parameters"]
+            without_archive_id(&rewritten["run"]["parameters"])
         };
-        assert_eq!(&index(&reimport)["run"]["parameters"], wanted);
+        assert_eq!(without_archive_id(&index(&reimport)["run"]["parameters"]), wanted);
     }
     fs::remove_dir_all(&dir).unwrap();
 }

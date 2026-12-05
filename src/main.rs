@@ -69,6 +69,7 @@ mod thermo_isolation;
 mod thermo_centroids;
 mod run_metadata;
 mod agilent_meta;
+mod archive_id;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod waters_meta;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -3553,8 +3554,13 @@ fn filter_mzpeak_to_mzml(input: &Path, output: &Path, opts: &filter::FilterOpts)
     // A clock the vendor states without a zone is kept in the `acquisition_time` block.
     let wall_clock = acquisition_wall_clock(reader.file_index()).map(str::to_owned);
     prepare_mzml_header(&mut w, input, wall_clock, &run);
+    // Without the archive's identifier and its derived-from link: they name the archive, and an
+    // mzML is another file (`archive_id`; the archive is listed as a source file above).
     run.borrow_mut().as_mut().unwrap().parameters =
-        mzml_run_params::from_index(reader.file_index().metadata.get("run"));
+        mzml_run_params::from_index(reader.file_index().metadata.get("run"))
+            .into_iter()
+            .filter(|p| !archive_id::is_identity_param(p))
+            .collect();
     let mut configurations = MzmlScanConfigurations::of(&w);
     // The scans stored without a configuration — a reference the import dropped — which the reader
     // hands over as configuration 0: marked again, so each is written under the run's default, as
@@ -9079,6 +9085,13 @@ fn finish_archive(
             }
             zip.add_index_metadata(key, &block).with_context(|| format!("writing the {key} index block"))?;
         }
+    }
+    // The archive's own identifier, fresh for every archive ([`archive_id`]): after the lane's run
+    // parameters, so it replaces any an mzML source carried and is never written twice.
+    {
+        let mut run = zip.index().metadata.get("run").cloned().unwrap_or_else(|| serde_json::json!({}));
+        archive_id::stamp(&mut run, &archive_id::new_urn()?, None);
+        zip.add_index_metadata("run", &run).context("writing the archive UUID")?;
     }
     for (key, block) in index_blocks.iter().filter(|(key, _)| key != fidelity::BLOCK && key != FILE_DESCRIPTION_BLOCK && key != "run") {
         zip.add_index_metadata(key, block)

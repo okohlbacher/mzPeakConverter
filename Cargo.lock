@@ -2171,6 +2171,7 @@ dependencies = [
  "thermorawfilereader",
  "tiff",
  "timsrust",
+ "uuid",
  "zip 4.6.1",
  "zstd 0.13.6",
 ]
