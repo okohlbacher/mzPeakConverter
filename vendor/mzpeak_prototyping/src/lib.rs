@@ -3,6 +3,7 @@ pub mod grid;
 pub mod constants;
 pub mod cv_scope;
 pub mod param;
+pub mod psi_ms_names;
 pub mod peak_series;
 pub mod spectrum;
 

@@ -681,9 +681,42 @@ fn sha256_and_size(path: &Path) -> Result<(String, u64)> {
     stream_digest::<Sha256>(path)
 }
 
-/// SHA-1 of a file, hex — the `MS:1000569` digest msconvert records on every source file.
+/// SHA-1 of a file, hex — the `MS:1000569` digest msconvert records on every source file. A digest
+/// [`remember_sha1`] holds for the same path, length and modification time is taken instead of
+/// reading the file again.
 pub(crate) fn sha1_hex(path: &Path) -> Result<String> {
+    if let Some(hex) = remembered_sha1(path) {
+        return Ok(hex);
+    }
     Ok(stream_digest::<sha1::Sha1>(path)?.0)
+}
+
+/// The whole-file SHA-1 a pass over the file computed anyway (the mzML `<fileChecksum>` check,
+/// [`crate::mzml_input_index::check_file_checksum`]), keyed by the path and the file's length and
+/// modification time when it was hashed. One entry: a conversion digests one input.
+static REMEMBERED_SHA1: std::sync::Mutex<Option<(PathBuf, u64, Option<std::time::SystemTime>, String)>> =
+    std::sync::Mutex::new(None);
+
+pub(crate) fn remember_sha1(path: &Path, meta: &std::fs::Metadata, hex: String) {
+    if let Ok(mut slot) = REMEMBERED_SHA1.lock() {
+        *slot = Some((path.to_path_buf(), meta.len(), meta.modified().ok(), hex));
+    }
+}
+
+fn remembered_sha1(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let slot = REMEMBERED_SHA1.lock().ok()?;
+    let (p, len, mtime, hex) = slot.as_ref()?;
+    (p == path && *len == meta.len() && mtime.is_some() && *mtime == meta.modified().ok()).then(|| hex.clone())
+}
+
+/// Lowercase hex of a digest.
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    hex
 }
 
 /// Size + modification time of a source file: enough to tell whether a vendor library rewrote the
@@ -757,12 +790,7 @@ fn stream_digest<D: Digest>(path: &Path) -> Result<(String, u64)> {
         hasher.update(&buf[..n]);
         size += n as u64;
     }
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for b in &digest {
-        hex.push_str(&format!("{b:02x}"));
-    }
-    Ok((hex, size))
+    Ok((hex_lower(&hasher.finalize()), size))
 }
 
 #[cfg(test)]

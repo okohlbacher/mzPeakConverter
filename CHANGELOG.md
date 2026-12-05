@@ -44,6 +44,30 @@ Validator review of 0.19.3 (2026-12-05, `HANDOFF-census-reply-review.md`):
 - The archive reader names a term its column holds that mzdata's enums do not (an ion current
   chromatogram's `MS:1000810`) by the vocabulary's name: the mzML export wrote
   `<cvParam accession="MS:1000810" name=""/>`.
+- **mzML input: the `<indexedmzML>` index is checked before it is followed.** Every mzML lane reads
+  its spectra through the offset index, and mzdata took the stated `<offset>`s as they were. Each
+  spectrum and chromatogram offset must now name its own element: one up to 1 KiB before it is
+  moved to it (ThermoRawFileParser writes every offset and `<indexListOffset>` 3 bytes early,
+  OpenMS its `<indexListOffset>` 1 byte early); when an offset names another element or none, the
+  `<indexListOffset>` names no `<indexList>`, or the index lists fewer spectra than the
+  `<spectrumList>` declares, the spectra are located by a scan of the file. One warning per file
+  says what disagreed. Through 0.19.5 an offset on another spectrum's element wrote that spectrum
+  in its place (a stale index; the spectra came out reordered, exit 0), and one inside a start tag
+  read nothing (the file was refused). Indexes that are exact or only early read as before; the
+  archives are byte-identical. The empty-parameter-group rewrite finds an `<indexList>` a few bytes
+  after the stated offset too, and shifts that index.
+- **mzML input: a `<fileChecksum>` that is not the file's SHA-1 is reported.** The SHA-1 of the file
+  up to and including `<fileChecksum>` (the mzML definition) is compared with the stated value, and
+  a disagreement is a warning (OpenMS writes `0`, Shimadzu LabSolutions hashes one byte too many).
+  The value is never used: the input's `MS:1000569` is, as before, the SHA-1 of its own bytes, now
+  taken from the same pass instead of a second read.
+- **CV names follow the PSI-MS release `cv_list` declares (4.2.18).** Names come from the vocabulary
+  mzdata embeds (4.2.11) and, for the terms 4.2.18 adds or names otherwise, from a table generated
+  by `tools/gen_psi_ms_names.py` (24 terms, all new in 4.2.18; no term was renamed between the two
+  releases). Column mappings are written under the current name of their accession like every
+  parameter, whatever the writer or the input typed. 0.19.5 archives already state
+  `MS:1000042` "peak intensity" and `MS:1003821` "polynomial delta coordinate interpolation
+  parameters" (the stale names were 0.19.4's); instrument models keep the input's name.
 
 ## [0.19.5] — 2026-12-04
 

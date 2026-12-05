@@ -433,12 +433,21 @@ pub fn demote_obsolete_json(value: &mut serde_json::Value) {
 /// DELIBERATE DEVIATION (Draft 6 param.md:14, mzPeakConverter #4): the name the vocabulary gives
 /// `curie`, when `name` is another one. Inputs copy names from older releases ("Thermo RAW file",
 /// "pixel size x"); the accession is what a term means, so the writer states its current name.
-/// PSI-MS names come from the vocabulary mzdata embeds. `None` when the names agree (ASCII case
-/// aside), or the term is not known.
+/// PSI-MS names are those of the release `cv_list` declares ([`MIN_PSI_MS_RELEASE`]): the
+/// vocabulary mzdata embeds, and for the terms that release names otherwise or adds, the generated
+/// [`crate::psi_ms_names`] table. `None` when the names agree (ASCII case aside), or the term is not
+/// known.
 pub fn current_cv_name(curie: &CURIE, name: &str) -> Option<std::borrow::Cow<'static, str>> {
     use mzdata::params::{ControlledVocabulary, MSVocabulary};
     let current: std::borrow::Cow<'static, str> = match curie.controlled_vocabulary {
         ControlledVocabulary::MS => {
+            // The release `cv_list` declares names some terms otherwise than (or beyond) the one
+            // mzdata embeds: its name, from the generated table. Instrument models are not listed.
+            let renamed = crate::psi_ms_names::NAMES;
+            if let Ok(i) = renamed.binary_search_by_key(&curie.accession, |&(accession, _)| accession) {
+                let current = renamed[i].1;
+                return (!current.eq_ignore_ascii_case(name)).then_some(current.into());
+            }
             let term = MSVocabulary::init_static().get_by_index(curie)?;
             if term.name.eq_ignore_ascii_case(name) {
                 return None;
@@ -1790,7 +1799,13 @@ pub(crate) fn translate_parquet_statistics(
     )
 }
 
+/// VENDORED PATCH (Draft 6 param.md:14): a column mapping is written under the current name of its
+/// accession ([`current_cv_name`]), as every metadata parameter is; the names are typed in the writer
+/// and taken from input parameters, and through 0.19.4 two of them were a release behind the
+/// `cv_list` (`MS:1000042` "intensity", `MS:1003821` without "parameters"). Reading keeps the name
+/// as written.
 #[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "CurrentlyNamedColumn")]
 pub struct MetadataColumn {
     /// A human-readable name for the parameter
     pub name: String,
@@ -1824,6 +1839,30 @@ pub struct MetadataColumn {
 
 fn optional_term_marker<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
     Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// [`MetadataColumn`] as written: the same fields, the name the vocabulary's current one.
+#[derive(Serialize)]
+struct CurrentlyNamedColumn {
+    name: String,
+    #[serde(serialize_with = "dot_path_ser")]
+    path: Vec<String>,
+    #[serde(serialize_with = "opt_curie_serialize")]
+    accession: Option<CURIE>,
+    #[serde(serialize_with = "path_or_curie_serialize")]
+    unit: PathOrCURIE,
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
+    term_marker: bool,
+}
+
+impl From<MetadataColumn> for CurrentlyNamedColumn {
+    fn from(c: MetadataColumn) -> Self {
+        let name = match c.accession.as_ref().and_then(|a| current_cv_name(a, &c.name)) {
+            Some(current) => current.into_owned(),
+            None => c.name,
+        };
+        Self { name, path: c.path, accession: c.accession, unit: c.unit, term_marker: c.term_marker }
+    }
 }
 
 impl MetadataColumn {
