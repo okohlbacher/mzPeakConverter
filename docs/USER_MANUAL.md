@@ -1166,7 +1166,7 @@ when stated) columns of `spectra_metadata_scans`, each mapped to its `IMS` term;
 declared `imaging:pixel-count-from-positions` when the input states none, raised to them and declared
 `imaging:pixel-count-raised-to-positions` when a stated count does not bound them); and the
 `metadata.imaging` index block — `enabled: true` (the imaging profile's declaration, profiles/imaging.md;
-since 0.19.6) and `is_imaging: true` (the converter's marker through 0.19.5, kept for readers of those;
+in the release after 0.19.5) and `is_imaging: true` (the converter's marker through 0.19.5, kept for readers of those;
 an archive with either is read as imaging, and a `.mzpeak` → `.mzpeak` rewrite of one with
 `is_imaging` alone adds `enabled`), `coordinate_base: 1`, `pixel_count`,
 `pixel_count_source` (`declared`, or `observed_max` when the counts are the largest positions: always
