@@ -1,9 +1,9 @@
 cask "mzpeak-convert" do
   arch arm: "aarch64", intel: "x86_64"
 
-  version "0.19.5"
-  sha256 arm:   "fd338fbe56a34474ca51cf7b1897f53d533c4a025074573a3ac4ee5900ea0fc3",
-         intel: "534511496d96d6e9bf01515d193ab7939834ad76add548a3afe08c6b4156ba95"
+  version "0.19.6"
+  sha256 arm:   "956e6fb434d41c49695143998619730dc8516451d80f9da82c718b712baa8718",
+         intel: "33622f401ba50b0bb1ca12c4c8c15b4eab9eff666be8c420ce33ac2c5d0f392e"
 
   url "https://github.com/okohlbacher/mzPeakConverter/releases/download/v#{version}/" \
       "mzpeak-convert-#{version}-#{arch}-apple-darwin.tar.gz"
