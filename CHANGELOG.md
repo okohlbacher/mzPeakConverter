@@ -68,6 +68,18 @@ Validator review of 0.19.3 (2026-12-05, `HANDOFF-census-reply-review.md`):
   parameter, whatever the writer or the input typed. 0.19.5 archives already state
   `MS:1000042` "peak intensity" and `MS:1003821` "polynomial delta coordinate interpolation
   parameters" (the stale names were 0.19.4's); instrument models keep the input's name.
+- **Output change: every archive carries its own identifier** (FAIR item 2, owner decision
+  2026-12-05). Each archive written gets a fresh random UUID (version 4) as
+  `urn:uuid:<lowercase hyphenated>` in a user parameter `archive UUID` of `metadata.run.parameters`
+  (no accession; the specification has no field for it yet, `metadata.id` is proposed). It
+  identifies the archive, not its data: two conversions of one file differ, and every `.mzpeak` →
+  `.mzpeak` rewrite (`--rt`, `--ms-level`, `--mz`, `--keep-aux`/`--drop-aux`, `--add-file`,
+  `--mzqc`, a plain repack) draws a new one and records its input's as `derived from archive UUID`;
+  an input without one (0.19.5 and earlier) gets no link, and the rewrite says so once. The mzML
+  export writes neither parameter, and a conversion replaces any its source carried, so an archive
+  never holds two. No two runs are byte-identical any more (they already differed in the ZIP
+  timestamps); `MZPC_ARCHIVE_UUID` fixes the value for the test suite only. New dependency: `uuid`
+  (`v4`), already in the tree through `cfb` and `mzdata`.
 
 ## [0.19.5] — 2026-12-04
 

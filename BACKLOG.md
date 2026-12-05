@@ -422,7 +422,11 @@ slot, JSON-LD `@context`, structural CV terms, licence slot, RO-Crate) are propo
 1. Versioned OBO PURLs in `cv_list`: PSI-MS is written as a GitHub raw URL
    (`https://raw.githubusercontent.com/HUPO-PSI/psi-ms-CV/v4.2.18/psi-ms.obo`); write
    `http://purl.obolibrary.org/obo/ms/4.2.18/psi-ms.obo` (resolves, 302) as the spec example does. Low effort.
-2. A per-archive UUID (URN) in the index, e.g. as a `run.parameters` entry until the spec names a slot. Low.
+2. ~~A per-archive UUID (URN) in the index, e.g. as a `run.parameters` entry until the spec names a slot. Low.~~
+   **Done (Unreleased, 2026-12-05):** a random v4 `urn:uuid:` per archive as the user parameter
+   `archive UUID` in `metadata.run.parameters`, and `derived from archive UUID` on every `.mzpeak` →
+   `.mzpeak` rewrite (`src/archive_id.rs`, `tests/archive_uuid.rs`, manual §7). Still open: the spec
+   field proposal for PSI (e.g. `metadata.id`), after which the parameter moves there.
 3. `--accession <PXD…|DOI|MSV…>`: write `MS:1001919` (ProteomeXchange accession number), `MS:1001922`
    (DOI) or `MS:1002487` (MassIVE dataset identifier) into `run.parameters`; corpus descriptors could
    pass the PXD they come from. Low.

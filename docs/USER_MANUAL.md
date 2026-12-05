@@ -307,7 +307,8 @@ wherever both lanes read the source through the same reader. Through
 source file, this tool as the only software — and a run of two analyzers named an `IC2` it did not
 declare. Different by design, in the header: the archive itself is listed as a source file
 (`mzpeak_archive`, with its SHA-1) after the files the archive lists (an imzML's `.ibd` among them),
-never as the default; the processing chain and list hold the archive's conversion (above); a
+never as the default; the run's `archive UUID` and `derived from archive UUID` parameters (§7) are
+not written, since they name the archive and not this file; the processing chain and list hold the archive's conversion (above); a
 timsTOF `.d` is read by mzdata's TDF reader for `--to mzml` and natively for an archive, so its
 direct export lists mzdata's entries beside the vendor directory's (software `TIMS_SDK` and
 `ACQ_SW` after `timsTOF`, sample `SAMPLE_1` with a `TDF:AnalysisId`, a configuration of five
@@ -929,6 +930,19 @@ Contents:
   than 4.2.18, the release the Bruker grid terms `MS:1004030/31` were checked against (archives
   through 0.18.0 declared 4.1.258); `UO` and `IMS`,
   which mzdata holds no copy of, stay pinned to one release or commit each.
+  **The archive's identifier.** Every archive written carries a fresh random UUID (version 4),
+  as `urn:uuid:<lowercase hyphenated>`, in a user parameter (no accession) of
+  `metadata.run.parameters`:
+  `{"name": "archive UUID", "accession": null, "unit": null, "value": "urn:uuid:…"}`. It is
+  unique, not persistent: it names this one archive, not the run or the source file, so two
+  conversions of the same file have two UUIDs, a copy keeps its UUID, and any rewrite gets a new
+  one. A `.mzpeak` → `.mzpeak` rewrite (§4.2, every option of that lane and a plain repack) also
+  records the UUID of the archive it read as `derived from archive UUID`, the link back to its
+  input; an input from 0.19.5 or earlier has no UUID, and then the link is left out (logged
+  once). The mzML export (§4.1) writes neither parameter: an mzML is another file, and it already
+  names the archive it came from as a source file with its SHA-1; a conversion replaces any such
+  parameter its source states. The specification has no field for an archive identifier yet
+  (a `metadata.id` is proposed); until it does, `metadata.run.parameters` is where a reader finds it.
 - `spectra_metadata.parquet` — per-spectrum descriptors (id, index, MS level,
   polarity, scan time, precursor info, …). A scan that states no start time (`MS:1000016`; an
   mzML or imzML may leave it out, and ProteoWizard's `combineIMS` states it on the first of a
@@ -2190,6 +2204,7 @@ instead.
 | `MZPC_ENCODING_PRESCAN=0` | Every chunked lane: skip the sample-based m/z choice (§8, *The default m/z encoding*) and write numpress-linear as versions before 0.17.0 did (delta under `--no-numpress`; the native TSF lane the point layout without its trial — exact on any data, so its `analysis.tsf_bin` stays dropped on this path too). Native Waters lane: skip the whole encoding pre-scan and write the fixed encodings — numpress m/z (or delta under `--no-numpress`), float32 byte-stream-split intensity, dictionary ion mobility (`env_flag` spellings) | yes — the archive then has no `encoding_prescan` block |
 | `MZPC_TOF_GRID_PPM=<ppm>` | `--tof-grid` reconstruction tolerance (default 5.0). The lane is bounded-lossy and this number **is** the bound — raising it above the instrument's mass accuracy is not defensible. Logged as a warning when set | yes — `transformations` carries `tof-grid:<ppm>ppm`, and the `tof_calibration` block its `roundtrip_tolerance_ppm` |
 | `MZPC_TOF_GRID_C1=<step>` | `--tof-grid`: force the sqrt-space step instead of inferring it (`c1 = quantum / (2·√mz_max)`) | the fitted `{c0,c1}` is stored; the fact that `c1` was forced is not |
+| `MZPC_ARCHIVE_UUID=<uuid>` | **Test suite only.** Every archive the process writes takes this UUID (bare or `urn:uuid:`, any case; written lower case) as its `archive UUID` (§7) instead of a random one; a value that is not a UUID fails the run. Never set it for real archives: an identifier that is not drawn at random is not unique | yes — it *is* the `archive UUID` |
 | `MZPC_MAX_SPECTRA=<n>` | Stop after `n` spectra. **Deliberately truncating**: it also disables the "all source spectra written" completeness check, so the archive is a partial one that exits 0. Diagnostics only; the WARN stays. `--lossless` is refused while it is set | yes — every mzPeak lane that honours the cap writes `metadata.partial` = `{partial: true, max_spectra, source_declared, spectra_written, cause: "MZPC_MAX_SPECTRA"}` when the cap bit (0.9.13); a cap larger than the file writes no marker |
 
 **Performance / diagnostic.** No effect on the values written (bytes only where noted); zero cost
