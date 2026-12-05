@@ -249,25 +249,45 @@ fn unit(s: &Source) -> (Unit, f64) {
 /// chromatogram, as ProteoWizard already rules for a temperature (the corpus TDF run's Agilent pump
 /// traces are all user-defined). Solvent composition and everything else stay unknown, which the
 /// writer stores as a null `chromatogram_type`.
+///
+/// A pressure, flow or temperature type, whether HyStar's `Type` or the unit's, is given only to a
+/// trace whose name does not say it holds no measured quantity ([`names_no_measurement`]: a
+/// setpoint, a valve, a `%`) and, for `Type` 4, 6 or 7, whose unit does not contradict it: a
+/// `Type` 4 trace in percent is no pressure chromatogram (review 2026-12-05).
 fn chromatogram_type(s: &Source) -> ChromatogramType {
+    use ChromatogramType as C;
     const PRESSURE: [i64; 5] = [3, 24, 25, 26, 27];
     const FLOW: [i64; 3] = [2, 14, 15];
     const TEMPERATURE: [i64; 2] = [5, 30];
+    let physical = |kind: C, units: &[Unit]| {
+        let (u, _) = unit(s);
+        if names_no_measurement(&s.description.to_lowercase()) || !(u == Unit::Unknown || units.contains(&u)) { C::Unknown } else { kind }
+    };
     match s.kind {
-        1 if s.description.starts_with("BPC") => ChromatogramType::BasePeakChromatogram,
-        1 => ChromatogramType::TotalIonCurrentChromatogram,
-        3 => ChromatogramType::AbsorptionChromatogram,
-        4 => ChromatogramType::PressureChromatogram,
-        6 => ChromatogramType::FlowRateChromatogram,
-        7 => ChromatogramType::TemperatureChromatogram,
-        9999 if PRESSURE.contains(&s.unit) => ChromatogramType::PressureChromatogram,
-        9999 if FLOW.contains(&s.unit) => ChromatogramType::FlowRateChromatogram,
-        9999 if TEMPERATURE.contains(&s.unit) => ChromatogramType::TemperatureChromatogram,
+        1 if s.description.starts_with("BPC") => C::BasePeakChromatogram,
+        1 => C::TotalIonCurrentChromatogram,
+        3 => C::AbsorptionChromatogram,
+        4 => physical(C::PressureChromatogram, &[Unit::Pascal, Unit::Psi]),
+        6 => physical(C::FlowRateChromatogram, &[Unit::MicrolitersPerMinute]),
+        7 => physical(C::TemperatureChromatogram, &[Unit::Celsius, Unit::Kelvin]),
+        9999 if PRESSURE.contains(&s.unit) => physical(C::PressureChromatogram, &[Unit::Pascal, Unit::Psi]),
+        9999 if FLOW.contains(&s.unit) => physical(C::FlowRateChromatogram, &[Unit::MicrolitersPerMinute]),
+        9999 if TEMPERATURE.contains(&s.unit) => physical(C::TemperatureChromatogram, &[Unit::Celsius, Unit::Kelvin]),
         // NoneUnit or UnknownUnit: no unit contradicts the name (PXD079300's Thermo pump traces,
         // `LoadingPump_Pressure`, `NC_Pump_Flow`, state UnknownUnit).
         _ if matches!(s.unit, 0 | 7) => type_by_unit_or_name(Unit::Unknown, &s.description),
-        _ => ChromatogramType::Unknown,
+        _ => C::Unknown,
     }
+}
+
+/// Whether a trace's (lower-case) name says its values are no measured pressure, flow or
+/// temperature: it holds a `%`, or one of its words is `valve`, `angle`, `position`, `setpoint` or
+/// `composition` (`Back pressure valve angle`, `Flow Setpoint - [uL/min]`).
+fn names_no_measurement(name: &str) -> bool {
+    name.contains('%')
+        || name
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| matches!(w, "valve" | "angle" | "position" | "setpoint" | "composition"))
 }
 
 /// A device trace's PSI-MS chromatogram type from its unit, else from its name (census
@@ -278,11 +298,17 @@ fn chromatogram_type(s: &Source) -> ChromatogramType {
 /// the same way, every one of them (`Fraction A - [%]`, `Pump A:Displacement - [µL]` stay untyped,
 /// and so does a name whose brackets disagree; an empty `[]` states none). Then the name's words:
 /// `pressure`, `flow` or `flowrate`, `temp` or `temperature`, each a whole word (`LoadingPump_Pressure`,
-/// `NC_Pump_Flow`, `ColumnOven_Temp`; not `Template`). A name that also says it is a valve, an
-/// angle, a position, a setpoint or a composition, or holds a `%`, is not typed by its words (`Back
-/// pressure valve angle`, `Flow Setpoint`).
+/// `NC_Pump_Flow`, `ColumnOven_Temp`; not `Template`). A name that says it is a valve, an angle, a
+/// position, a setpoint or a composition, or holds a `%`, is typed by nothing, its unit and its
+/// brackets included (`Back pressure valve angle`, `Flow Setpoint - [uL/min]`, `Pressure Setpoint`
+/// in Pa): a setpoint is no measurement ([`names_no_measurement`]; through 0.19.5 the unit steps
+/// came first and typed it).
 pub fn type_by_unit_or_name(unit: Unit, name: &str) -> ChromatogramType {
     use ChromatogramType as C;
+    let name = name.to_lowercase();
+    if names_no_measurement(&name) {
+        return C::Unknown;
+    }
     match unit {
         Unit::Pascal | Unit::Psi => return C::PressureChromatogram,
         Unit::MicrolitersPerMinute => return C::FlowRateChromatogram,
@@ -290,7 +316,6 @@ pub fn type_by_unit_or_name(unit: Unit, name: &str) -> ChromatogramType {
         Unit::Unknown => {}
         _ => return C::Unknown,
     }
-    let name = name.to_lowercase();
     let mut bracketed = None;
     let mut rest = name.as_str();
     while let Some((_, after)) = rest.split_once('[') {
@@ -311,13 +336,7 @@ pub fn type_by_unit_or_name(unit: Unit, name: &str) -> ChromatogramType {
     if let Some(kind) = bracketed {
         return kind;
     }
-    if name.contains('%') {
-        return C::Unknown;
-    }
     let words: Vec<&str> = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    if words.iter().any(|w| matches!(*w, "valve" | "angle" | "position" | "setpoint" | "composition")) {
-        return C::Unknown;
-    }
     let has = |options: &[&str]| words.iter().any(|w| options.contains(w));
     match (has(&["pressure"]), has(&["flow", "flowrate"]), has(&["temp", "temperature"])) {
         (true, false, false) => C::PressureChromatogram,
@@ -577,9 +596,37 @@ mod tests {
             (9999, 0, "Pump A [bar] (note [x])", C::Unknown),
             (9999, 0, "Pump A - [bar]", C::PressureChromatogram),
             (9999, 0, "Flow and pressure", C::Unknown),
+            // Review 2026-12-05: a setpoint, valve or `%` is typed by nothing, its unit and
+            // HyStar's `Type` included, and a `Type` 4/6/7 whose unit contradicts it is untyped.
+            (9999, 3, "Pressure Setpoint - [bar]", C::Unknown),
+            (9999, 0, "Pressure Setpoint - [bar]", C::Unknown),
+            (4, 0, "Pressure Setpoint - [bar]", C::Unknown),
+            (9999, 2, "Flow Setpoint - [uL/min]", C::Unknown),
+            (6, 2, "Flow Setpoint - [uL/min]", C::Unknown),
+            (9999, 5, "Temperature Setpoint - [degC]", C::Unknown),
+            (7, 5, "Temperature Setpoint - [degC]", C::Unknown),
+            (4, 4, "Pump B", C::Unknown),
+            (4, 4, "Pressure", C::Unknown),
+            (4, 3, "Pressure", C::PressureChromatogram),
+            (4, 0, "Pressure", C::PressureChromatogram),
+            (6, 3, "Flow", C::Unknown),
+            (7, 2, "Column oven", C::Unknown),
+            (9999, 27, "Valve pressure", C::Unknown),
         ] {
-            assert_eq!(chromatogram_type(&src(kind, code, description)), want, "Type {kind}, Unit {code}");
+            assert_eq!(chromatogram_type(&src(kind, code, description)), want, "Type {kind}, Unit {code}, {description:?}");
         }
+        // A stated unit no longer types a setpoint either (the mzML lane's untyped chromatograms).
+        for (unit, name) in [
+            (U::Pascal, "Pressure Setpoint - [bar]"),
+            (U::MicrolitersPerMinute, "Flow Setpoint - [uL/min]"),
+            (U::Celsius, "Temperature Setpoint - [degC]"),
+            (U::Pascal, "Pump A % B"),
+            (U::Psi, "Valve A"),
+        ] {
+            assert_eq!(type_by_unit_or_name(unit, name), C::Unknown, "{unit:?} {name:?}");
+        }
+        assert_eq!(type_by_unit_or_name(U::Pascal, "Pump A"), C::PressureChromatogram);
+        assert_eq!(type_by_unit_or_name(U::Celsius, "Column oven"), C::TemperatureChromatogram);
     }
 
     /// Overlapping chunks, as on PXD079300 (every Thermo pump sample stored three times, out of
