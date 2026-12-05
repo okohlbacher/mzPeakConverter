@@ -137,8 +137,10 @@ fn mark_scans(descr: &mut SpectrumDescription, stated: Zeros, injection_times: b
         // A scan that only refers to another spectrum, with both times 0: the writer states neither
         // time (`write_scan_list`), and a NaN here would make it state both. An archive hands such a
         // scan's unstated start time over as NaN (its null): it is 0 again for the writer, which
-        // then states neither, as the export of an archive that stored 0 did.
-        if scan.spectrum_reference.is_some() && (scan.start_time == 0.0 || scan.start_time.is_nan()) && scan.injection_time == 0.0 {
+        // then states neither, as the export of an archive that stored 0 did. A reference the export
+        // writes as `sourceFileRef` + `externalSpectrumID` (`external_scan_references`, which clears
+        // `spectrum_reference` first) is one too, as the writer's own test says (`had_ref`).
+        if is_reference(scan) && (scan.start_time == 0.0 || scan.start_time.is_nan()) && scan.injection_time == 0.0 {
             scan.start_time = 0.0;
             continue;
         }
@@ -149,6 +151,14 @@ fn mark_scans(descr: &mut SpectrumDescription, stated: Zeros, injection_times: b
             scan.injection_time = f32::NAN;
         }
     }
+}
+
+/// Whether `scan` refers to another spectrum, by `spectrumRef` or by the carried
+/// `sourceFileRef` + `externalSpectrumID` pair mzdata's writer turns into those attributes.
+fn is_reference(scan: &mzdata::spectrum::ScanEvent) -> bool {
+    use mzdata::io::mzml::{SCAN_EXTERNAL_SPECTRUM_ID, SCAN_SOURCE_FILE_REF};
+    let carried = |name: &str| scan.params().iter().any(|p| p.name == name && !p.is_controlled());
+    scan.spectrum_reference.is_some() || (carried(SCAN_SOURCE_FILE_REF) && carried(SCAN_EXTERNAL_SPECTRUM_ID))
 }
 
 /// The conversion of an mzML or imzML into an archive: which scans state no start time. mzdata's
@@ -1029,6 +1039,42 @@ mod tests {
         mark_spectrum(&mut descr, Zeros::NONE);
         assert!(descr.acquisition.scans[0].start_time.is_nan());
         assert_eq!(descr.acquisition.scans[0].injection_time, 5.0);
+    }
+
+    /// A reference the export rewrites as `sourceFileRef` + `externalSpectrumID` (the USI of a
+    /// combineIMS frame's scan) is a reference-only scan too: no `scan start time` 0 is written for
+    /// it, with the archive's null (NaN) or a stored 0 alike (0.19.3: 336 per Hela frame-1 export).
+    #[test]
+    fn an_external_reference_only_scan_stays_without_times() {
+        use mzdata::io::mzml::{SCAN_EXTERNAL_SPECTRUM_ID, SCAN_SOURCE_FILE_REF};
+        // An archive's export vouches for a 0 (`Zeros::TIME`): an archive written through 0.19.3
+        // stored the 0, one since 0.19.4 a null; the direct lane vouches for none.
+        for (start, stated) in [(f64::NAN, Zeros::TIME), (0.0, Zeros::TIME), (0.0, Zeros::NONE)] {
+            let mut spec = spectra().remove(1);
+            let d = spec.description_mut();
+            d.acquisition.scans.truncate(1);
+            let mut scan = ScanEvent::default();
+            scan.start_time = start;
+            scan.add_param(Param::new_key_value(SCAN_SOURCE_FILE_REF, "SF1"));
+            scan.add_param(Param::new_key_value(SCAN_EXTERNAL_SPECTRUM_ID, "frame=1 scan=230"));
+            d.acquisition.scans.push(scan);
+            mark_spectrum(d, stated);
+            let last = d.acquisition.scans.last().unwrap();
+            assert_eq!((last.start_time, last.injection_time), (0.0, 0.0));
+            let out = Shared::default();
+            let mut w = mzdata::io::mzml::MzMLWriter::new(UnstatedTerms::new(out.clone()));
+            w.set_spectrum_count(1);
+            w.write(&spec).unwrap();
+            w.chromatogram_count = 0;
+            w.wrote_summaries = true;
+            w.close().unwrap();
+            drop(w);
+            let doc = String::from_utf8(out.0.take()).unwrap();
+            let at = doc.find("externalSpectrumID=").expect(&doc);
+            let scan_xml = &doc[at..at + doc[at..].find("</scan>").unwrap()];
+            assert!(!scan_xml.contains("MS:1000016"), "{scan_xml}");
+            assert!(!scan_xml.contains("MS:1000927"), "{scan_xml}");
+        }
     }
 
     #[test]

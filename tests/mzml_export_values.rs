@@ -905,6 +905,10 @@ fn corpus_hela_combine_ims_keeps_its_mobility_arrays() {
     for (route, mzml, log) in both_routes(&source, &dir, &[]) {
         assert_eq!((count(&mzml, "MS:1003006"), count(&mzml, "MS:1000523"), count(&mzml, "MS:1000521")), want, "{route}");
         assert_eq!(count(&mzml, "MS:1000927"), count(&text, "MS:1000927"), "{route}: ion injection time");
+        // The 336 reference-only scans state no time, also once the reference is written as
+        // `sourceFileRef` + `externalSpectrumID` (0.19.3's archive route: `scan start time` 0 on each).
+        assert_eq!(count(&mzml, "MS:1000016"), count(&text, "MS:1000016"), "{route}: scan start time");
+        assert!(!mzml.contains(r#"name="scan start time" value="0""#), "{route}: a scan start time of 0");
         assert_well_formed(route, &mzml, &log);
     }
     assert!(arrays_of(&source) == arrays_of(&dir.join("direct.mzML")), "the direct export's arrays are not the source's");
