@@ -89,6 +89,7 @@ mod mzml_contact;
 mod mis_registration;
 mod mzml_header;
 mod mzml_index;
+mod mzml_input_index;
 mod mzml_isolation;
 mod mzml_products;
 mod mzml_refs;
@@ -2543,7 +2544,7 @@ fn report_inspect(input: &Path, skip_native: Option<&str>) -> Result<()> {
     let mut reader = MZReaderType::<_, CentroidPeak, DeconvolutedPeak>::open_path(open_path)
         .with_context(|| format!("opening {}", input.display()))
         .map_err(|e| reader_open_error(input, open_path, e))?;
-    recover_chromatogram_index(&mut reader, input, open_path);
+    verify_mzml_index(&mut reader, input, open_path);
     println!("format:        {}", reader_format(&reader));
     println!("spectra:       {}", reader.len());
     println!("chromatograms: {}", reader.count_chromatograms());
@@ -2975,6 +2976,7 @@ fn convert_to_mzml(
     ) = if input.is_file() {
             let gz = gunzip_to_temp(input)?;
             let plain: &Path = gz.as_ref().map(|g| g.file.as_path()).unwrap_or(input);
+            check_mzml_file_checksum(input, plain);
             let utf8 = transcode_to_utf8(plain)?;
             let utf8_path: &Path = utf8.as_ref().map(|g| g.file.as_path()).unwrap_or(plain);
             let sanitized = sanitize_param_groups(utf8_path)?.map(SanitizedTemp);
@@ -2994,7 +2996,7 @@ fn convert_to_mzml(
     let mut reader = MZReaderType::<_, CentroidPeak, DeconvolutedPeak>::open_path(&read_path)
         .with_context(|| format!("opening {}", input.display()))
         .map_err(|e| reader_open_error(input, &read_path, e))?;
-    recover_chromatogram_index(&mut reader, input, &read_path);
+    verify_mzml_index(&mut reader, input, &read_path);
     // A TDF with a ModelType-2 m/z calibration is read on timsrust's chord, as the archive lanes
     // read it since 0.14.0 (`convert_file`); through 0.16.0 this lane kept mzdata's ModelType-1
     // reading of the row and wrote every m/z an order of magnitude low (SBA415: 21.03 for 270.18).
@@ -5983,6 +5985,7 @@ fn convert_file(
             // until the stream is decompressed. `input` itself stays the provenance path.
             let gz = gunzip_to_temp(input)?;
             let plain: &Path = gz.as_ref().map(|g| g.file.as_path()).unwrap_or(input);
+            check_mzml_file_checksum(input, plain);
             let utf8 = transcode_to_utf8(plain)?;
             let utf8_path: PathBuf = utf8
                 .as_ref()
@@ -6015,7 +6018,7 @@ fn convert_file(
         bail!("--intensity-rel-error requires mzML or Thermo RAW input");
     }
     // Before the TOF-grid branch below, which is handed this reader.
-    recover_chromatogram_index(&mut reader, input, read_path);
+    verify_mzml_index(&mut reader, input, read_path);
     // mzdata applies a TDF's MzCalibration rows by default and reads every row as ModelType 1; a
     // ModelType-2 row's C3/C4 then become a cubic term and an m/z shift (m/z 270 → 21 on the SBA415
     // run). Until mzdata handles the model type, such a file is read on timsrust's two-point chord —
@@ -7859,6 +7862,104 @@ fn scan_chromatogram_index(path: &Path, list_at: u64) -> io::Result<Chromatogram
     Ok(scan)
 }
 
+/// Check the offset index mzdata read from an `<indexedmzML>` against the file before any spectrum
+/// is read through it ([`mzml_input_index`]), then give it every chromatogram
+/// ([`recover_chromatogram_index`]). Each spectrum and chromatogram offset must name its own element:
+/// one up to [`mzml_input_index::WINDOW`] bytes early (ThermoRawFileParser writes them 3 bytes into
+/// the indentation) is moved to it. When an offset names no element of its own, the
+/// `<indexListOffset>` finds no `<indexList`, or the index lists fewer spectra than the
+/// `<spectrumList>` declares, the spectra are indexed by a scan of the file instead (mzdata's
+/// `build_index`, the index of a plain mzML). Through 0.19.5 such an offset was followed: one on
+/// another spectrum's element wrote that spectrum in this one's place, one inside a start tag read
+/// nothing and the lane refused the file. One warning per file says what disagreed.
+fn verify_mzml_index(
+    reader: &mut MZReaderType<fs::File, CentroidPeak, DeconvolutedPeak>,
+    input: &Path,
+    read_path: &Path,
+) {
+    if let MZReaderType::MzML(mzml) = reader {
+        let list = mzml_input_index::index_list_offset(read_path);
+        let checked = mzml_input_index::check_offsets(read_path, &mut mzml.spectrum_index, "spectrum").and_then(|spectra| {
+            Ok((spectra, mzml_input_index::check_offsets(read_path, &mut mzml.chromatogram_index, "chromatogram")?))
+        });
+        let (spectra, chromatograms) = checked.unwrap_or_else(|e| {
+            log::warn!("{}: its offset index could not be checked ({e}); the spectra are located by a scan", input.display());
+            let unread = mzml_input_index::Tally { missing: 1, ..Default::default() };
+            (unread, Default::default())
+        });
+        let declared = declared_spectrum_count(read_path);
+        let listed = mzml.spectrum_index.len();
+        let short = declared.is_some_and(|d| (listed as u64) < d);
+        let list_lost = list.is_some_and(|l| l.found.is_none());
+        let mut said: Vec<String> = Vec::new();
+        if let Some(l) = list {
+            match l.found {
+                Some(at) if at != l.stated => said.push(format!("<indexListOffset> {} is {} before <indexList>", l.stated, bytes(at - l.stated))),
+                None => said.push(format!("<indexListOffset> {} names no <indexList>", l.stated)),
+                _ => {}
+            }
+        }
+        for (what, t, total) in [("spectrum", spectra, listed), ("chromatogram", chromatograms, mzml.chromatogram_index.len())] {
+            if t.bad() > 0 {
+                let mut parts = Vec::new();
+                if t.shifted > 0 {
+                    parts.push(format!("{} up to {} before their element, corrected", t.shifted, bytes(t.max_shift)));
+                }
+                if t.missing > 0 {
+                    parts.push(format!("{} naming no element of theirs", t.missing));
+                }
+                said.push(format!("{} of {total} {what} offsets do not point at their element ({})", t.bad(), parts.join("; ")));
+            }
+        }
+        if short {
+            said.push(format!("the index lists {listed} spectra, the spectrumList declares {}", declared.unwrap_or_default()));
+        }
+        let rescan = spectra.missing > 0 || list_lost || short;
+        fn bytes(n: u64) -> String {
+            if n == 1 { "1 byte".to_string() } else { format!("{n} bytes") }
+        }
+        if rescan {
+            mzml.spectrum_index = mzdata::io::OffsetIndex::new("spectrum".to_string());
+            let _ = mzml.build_index();
+        }
+        if !said.is_empty() {
+            log::warn!(
+                "{}: its indexedmzML index disagrees with the file: {}; {}",
+                input.display(),
+                said.join("; "),
+                if rescan {
+                    format!("the {} spectra were located by a scan of the file instead", mzml.spectrum_index.len())
+                } else {
+                    "every element was found".to_string()
+                }
+            );
+        }
+    }
+    recover_chromatogram_index(reader, input, read_path);
+}
+
+/// Warn when an `<indexedmzML>`'s `<fileChecksum>` is not the SHA-1 of the file it closes
+/// ([`mzml_input_index::check_file_checksum`]). `plain` is the document as its writer wrote it: the
+/// decompressed copy of a gzipped input, before any rewrite. Nothing else follows from it: the
+/// source file's `MS:1000569` is always the SHA-1 of the input's own bytes, never this value.
+fn check_mzml_file_checksum(input: &Path, plain: &Path) {
+    let is_mzml = plain.extension().is_some_and(|e| e.eq_ignore_ascii_case("mzML"));
+    if !is_mzml || !plain.is_file() {
+        return;
+    }
+    match mzml_input_index::check_file_checksum(plain) {
+        Ok(Some(m)) => log::warn!(
+            "{}: its <fileChecksum> {} is not the SHA-1 of the file up to and including <fileChecksum> ({}); \
+             the writer's checksum is not used: the source file's SHA-1 is computed from the file itself",
+            input.display(),
+            if m.stated.is_empty() { "(empty)".to_string() } else { m.stated },
+            m.computed
+        ),
+        Ok(None) => {}
+        Err(e) => log::warn!("{}: its <fileChecksum> was not checked: {e}", input.display()),
+    }
+}
+
 /// Give mzdata a chromatogram index that reaches every chromatogram of an mzML. mzdata reads an
 /// mzML's chromatograms only through the `<indexList>` of an `<indexedmzML>`, so a plain `<mzML>`
 /// yielded none (614 chromatograms over 68 corpus archives, SRM and device traces among them), and
@@ -8177,21 +8278,13 @@ fn expand_empty_param_groups(header: &str) -> String {
     out
 }
 
-/// Where an `<indexedmzML>`'s `<indexList>` starts, when its `<indexListOffset>` says so truthfully.
-/// `None` for a plain mzML, and for an index already stale, which no shift repairs.
+/// Where an `<indexedmzML>`'s `<indexList>` starts: at its `<indexListOffset>` or a little after it
+/// (ThermoRawFileParser states it 3 bytes early, OpenMS 1; [`mzml_input_index::index_list_offset`]).
+/// `None` for a plain mzML, and for a `<indexListOffset>` that names no `<indexList>`: the body is
+/// then copied with the index as it is, and the reader's check of the offsets
+/// ([`verify_mzml_index`]) locates the spectra by a scan.
 fn index_list_start(input: &Path) -> Option<u64> {
-    let mut f = fs::File::open(input).ok()?;
-    let len = f.metadata().ok()?.len();
-    f.seek(SeekFrom::Start(len.saturating_sub(4096))).ok()?;
-    let mut end = Vec::new();
-    f.read_to_end(&mut end).ok()?;
-    let end = String::from_utf8_lossy(&end);
-    let value = &end[end.rfind("<indexListOffset>")? + "<indexListOffset>".len()..];
-    let at: u64 = value[..value.find('<')?].trim().parse().ok()?;
-    f.seek(SeekFrom::Start(at)).ok()?;
-    let mut tag = [0u8; 11];
-    f.read_exact(&mut tag).ok()?;
-    (tag.starts_with(b"<indexList") && (tag[10] == b'>' || tag[10].is_ascii_whitespace())).then_some(at)
+    mzml_input_index::index_list_offset(input)?.found
 }
 
 /// Shift every byte position an `<indexedmzML>` tail (from `<indexList` on) states by `delta`: each
